@@ -1,5 +1,25 @@
 import AppKit
+import ApplicationServices
 import QuartzCore
+
+@MainActor
+final class AXWindowHandle: NSObject {
+    let pid: pid_t
+    let appID: String
+    let appName: String
+    let title: String
+    let isMinimized: Bool
+    let element: AXUIElement
+
+    init(pid: pid_t, appID: String, appName: String, title: String, isMinimized: Bool, element: AXUIElement) {
+        self.pid = pid
+        self.appID = appID
+        self.appName = appName
+        self.title = title
+        self.isMinimized = isMinimized
+        self.element = element
+    }
+}
 
 struct FolderLocation: Equatable {
     let blockIndex: Int
@@ -23,6 +43,7 @@ final class BarButton: NSButton {
         return nil
     }
     weak var tileView: NSView?
+    var axWindow: AXWindowHandle?
     var hoverTitle: String?
     var onHoverChange: ((BarButton, Bool) -> Void)?
     var onLeftMouseDown: ((BarButton, NSEvent) -> Void)?
@@ -424,6 +445,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var renderedPosition: DockPosition = .bottom
     var drawerPlate: BlockPlateView?
     weak var drawerBarButton: BarButton?
+    var minimizedPlate: BlockPlateView?
+    var minimizedSignature: [String] = []
     weak var trashButton: BarButton?
     var trashWatchSource: DispatchSourceFileSystemObject?
     var nameBalloonPanel: NSPanel?
@@ -482,14 +505,18 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
         let workspace = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
-                     NSWorkspace.didActivateApplicationNotification] {
+                     NSWorkspace.didActivateApplicationNotification, NSWorkspace.didDeactivateApplicationNotification,
+                     NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification] {
             workspace.addObserver(self, selector: #selector(appsChanged), name: name, object: nil)
         }
         NotificationCenter.default.addObserver(self, selector: #selector(layoutBar),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         let timer = Timer.scheduledTimer(timeInterval: 300, target: self, selector: #selector(refreshUsage), userInfo: nil, repeats: true)
         timer.tolerance = 15
+        let minTimer = Timer.scheduledTimer(timeInterval: 4, target: self, selector: #selector(refreshMinimizedWindows), userInfo: nil, repeats: true)
+        minTimer.tolerance = 1
         startWatchingTrash()
+        refreshMinimizedWindows()
         panel.orderFrontRegardless()
     }
 
@@ -670,6 +697,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         if orientationChanged {
             bar.arrangedSubviews.forEach { $0.removeFromSuperview() }
             drawerPlate = nil
+            minimizedPlate = nil
+            minimizedSignature = []
         }
         if drawerPlate == nil {
             let plate = makeDrawerBlockView(position: position)
@@ -677,8 +706,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             bar.insertArrangedSubview(plate, at: 0)
         }
 
-        // 방향이 같으면 바뀐 블록만 새로 만든다(맨 앞 0번 앱 서랍 칸은 고정).
-        let currentBlockViews = Array(bar.arrangedSubviews.dropFirst(1))
+        // 방향이 같으면 바뀐 블록만 새로 만든다(맨 앞 0번 앱 서랍 칸·최소화 창 칸은 분리 관리).
+        let currentBlockViews = bar.arrangedSubviews.dropFirst(1).filter { $0 !== minimizedPlate }
         var old = (orientationChanged || needsInitialDrawer) ? [] : Array(zip(shown, currentBlockViews))
         let views = blocks.map { block in
             if let index = old.firstIndex(where: { $0.0 == block }) { return old.remove(at: index).1 }
@@ -699,8 +728,139 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         shown = blocks
         renderedPosition = position
+        positionMinimizedPlate()
         layoutBar()
         refreshOpenFolderIfNeeded()
+        refreshMinimizedWindows()
+    }
+
+    // MARK: 열린 창 · 최소화 창 (손쉬운 사용 권한이 있을 때 동작)
+
+    func queryAppWindows(pid: pid_t, appID: String, appName: String) -> [AXWindowHandle] {
+        guard AXIsProcessTrusted() else { return [] }
+        let appEl = AXUIElementCreateApplication(pid)
+        var rawWindows: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWindows) == .success,
+              let list = rawWindows as? [AXUIElement] else { return [] }
+        var result: [AXWindowHandle] = []
+        for win in list {
+            var subroleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(win, kAXSubroleAttribute as CFString, &subroleRef) == .success,
+               let subrole = subroleRef as? String,
+               subrole != kAXStandardWindowSubrole as String {
+                continue
+            }
+            var titleRef: CFTypeRef?
+            let title = (AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleRef) == .success
+                         ? (titleRef as? String) : nil) ?? ""
+            var minRef: CFTypeRef?
+            let minimized = (AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minRef) == .success
+                             ? ((minRef as? NSNumber)?.boolValue ?? false) : false)
+            result.append(AXWindowHandle(pid: pid, appID: appID, appName: appName, title: title, isMinimized: minimized, element: win))
+        }
+        return result
+    }
+
+    func focusAXWindow(_ handle: AXWindowHandle) {
+        if handle.isMinimized {
+            AXUIElementSetAttributeValue(handle.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        }
+        AXUIElementPerformAction(handle.element, kAXRaiseAction as CFString)
+        if let app = NSRunningApplication(processIdentifier: handle.pid) {
+            if app.isHidden { app.unhide() }
+            app.activate(options: [.activateAllWindows])
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.refreshMinimizedWindows()
+        }
+    }
+
+    @objc func selectContextWindow(_ sender: NSMenuItem) {
+        guard let handle = sender.representedObject as? AXWindowHandle else { return }
+        focusAXWindow(handle)
+    }
+
+    @objc func restoreMinimizedWindow(_ sender: BarButton) {
+        hideNameBalloon()
+        guard let handle = sender.axWindow else { return }
+        focusAXWindow(handle)
+    }
+
+    func positionMinimizedPlate() {
+        guard let minPlate = minimizedPlate else { return }
+        if minPlate.superview === bar {
+            bar.removeArrangedSubview(minPlate)
+            minPlate.removeFromSuperview()
+        }
+        // 휴지통 블록 바로 앞(휴지통이 없으면 맨 끝)에 배치
+        let trashIndex = shown.firstIndex(where: { $0.type == .trash }).map { $0 + 1 }
+        let insertAt = min(trashIndex ?? bar.arrangedSubviews.count, bar.arrangedSubviews.count)
+        bar.insertArrangedSubview(minPlate, at: insertAt)
+    }
+
+    func makeMinimizedTileIcon(appIcon: NSImage?) -> NSImage {
+        NSImage(size: NSSize(width: 96, height: 96), flipped: true) { rect in
+            let card = rect.insetBy(dx: 8, dy: 12)
+            let path = NSBezierPath(roundedRect: card, xRadius: 12, yRadius: 12)
+            NSColor.windowBackgroundColor.withAlphaComponent(0.92).setFill()
+            path.fill()
+            NSColor.labelColor.withAlphaComponent(0.25).setStroke()
+            path.lineWidth = 2
+            path.stroke()
+            if let appIcon {
+                appIcon.draw(in: NSRect(x: 42, y: 42, width: 44, height: 44), from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
+            }
+            return true
+        }
+    }
+
+    @objc func refreshMinimizedWindows() {
+        guard !isDragging, !isExternalDragging else { return }
+        var minimized: [AXWindowHandle] = []
+        if AXIsProcessTrusted() {
+            for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && !app.isTerminated {
+                let id = app.bundleIdentifier ?? "pid:\(app.processIdentifier)"
+                let name = app.localizedName ?? id
+                let wins = queryAppWindows(pid: app.processIdentifier, appID: id, appName: name).filter(\.isMinimized)
+                minimized.append(contentsOf: wins)
+            }
+        }
+        let sig = minimized.map { "\($0.pid):\($0.title)" }
+        guard sig != minimizedSignature else { return }
+        minimizedSignature = sig
+
+        if let existing = minimizedPlate {
+            bar.removeArrangedSubview(existing)
+            existing.removeFromSuperview()
+            minimizedPlate = nil
+        }
+        if !minimized.isEmpty {
+            let position = config.appearance.position
+            let tiles: [NSView] = minimized.prefix(8).map { handle in
+                let running = NSRunningApplication(processIdentifier: handle.pid)
+                let icon = running?.bundleURL.map { NSWorkspace.shared.icon(forFile: $0.path) } ?? running?.icon
+                let button = BarButton(title: "", target: self, action: #selector(restoreMinimizedWindow(_:)))
+                button.axWindow = handle
+                button.isBordered = false
+                button.image = makeMinimizedTileIcon(appIcon: icon)
+                button.imagePosition = .imageOnly
+                button.imageScaling = .scaleProportionallyUpOrDown
+                let labelTitle = handle.title.isEmpty ? handle.appName : "\(handle.appName) — \(handle.title)"
+                button.hoverTitle = labelTitle
+                button.onHoverChange = { [weak self] btn, entered in self?.handleButtonHover(btn, entered: entered) }
+                button.setAccessibilityLabel("최소화된 창: \(labelTitle)")
+                let width = button.widthAnchor.constraint(equalToConstant: config.appearance.iconSize)
+                iconWidths.add(width)
+                width.isActive = true
+                button.heightAnchor.constraint(equalTo: button.widthAnchor).isActive = true
+                return makeTileContainer(button: button, running: false, position: position)
+            }
+            let row = stack(tiles, position.isVertical ? .vertical : .horizontal, spacing: 6, align: .centerY)
+            let plate = BlockPlateView(content: row, isVertical: position.isVertical, isEmptyApps: false, opacity: config.appearance.opacity)
+            minimizedPlate = plate
+            positionMinimizedPlate()
+        }
+        layoutBar()
     }
 
     func makeAppDrawerIcon() -> NSImage {
@@ -1714,6 +1874,51 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     @objc func showContextAppInFinder(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
         revealAppInFinder(appID: id)
+    }
+
+    @objc func toggleContextAppLoginItem(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let url = appURL(for: id) else { return }
+        let appPath = url.path
+        let appName = url.deletingPathExtension().lastPathComponent
+        // System Events 로 해당 앱의 로그인 항목 유무를 보고 추가/삭제한다(클릭 시에만 실행).
+        let script = """
+        on run argv
+            set targetPath to item 1 of argv
+            set targetName to item 2 of argv
+            tell application "System Events"
+                set matched to (every login item whose path is targetPath)
+                if (count of matched) > 0 then
+                    delete matched
+                    return "removed"
+                else
+                    make login item at end with properties {name:targetName, path:targetPath, hidden:false}
+                    return "added"
+                end if
+            end tell
+        end run
+        """
+        DispatchQueue.global(qos: .utility).async {
+            let result = Result { try runCommand(["/usr/bin/osascript", "-e", script, appPath, appName], timeout: 5) }
+            DispatchQueue.main.async {
+                if case .failure(let error) = result {
+                    self.reportError("로그인 시 열기 변경 실패 (자동화 권한 확인 필요)", error)
+                }
+            }
+        }
+    }
+
+    @objc func showAllContextAppWindows(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let app = runningApp(for: id) else { return }
+        if app.isHidden { app.unhide() }
+        if AXIsProcessTrusted() {
+            let wins = queryAppWindows(pid: app.processIdentifier, appID: id, appName: app.localizedName ?? id)
+            for win in wins where win.isMinimized {
+                AXUIElementSetAttributeValue(win.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            }
+        }
+        app.activate(options: [.activateAllWindows])
     }
 
     @objc func hideContextApp(_ sender: NSMenuItem) {
@@ -2882,8 +3087,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         case .open: #selector(openContextApp(_:))
         case .showInFinder: #selector(showContextAppInFinder(_:))
         case .toggleKeepInDock: isPinned ? #selector(unpinContextApp(_:)) : #selector(pinContextApp(_:))
+        case .toggleLoginItem: #selector(toggleContextAppLoginItem(_:))
         case .createFolder: #selector(createFolderForContextApp(_:))
         case .extractFromFolder: #selector(extractContextAppFromFolder(_:))
+        case .showAllWindows: #selector(showAllContextAppWindows(_:))
         case .hide: #selector(hideContextApp(_:))
         case .unhide: #selector(unhideContextApp(_:))
         case .hideOthers: #selector(hideOtherContextApps(_:))
@@ -2926,6 +3133,27 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         if let appItemMenu = targetMenu as? AppIconMenu {
             let running = runningApp(for: appItemMenu.appID)
             let url = appURL(for: appItemMenu.appID)
+            if let running {
+                if AXIsProcessTrusted() {
+                    let wins = queryAppWindows(pid: running.processIdentifier, appID: appItemMenu.appID, appName: running.localizedName ?? appItemMenu.appID)
+                    if !wins.isEmpty {
+                        for win in wins.prefix(12) {
+                            let labelText = win.title.isEmpty ? "(제목 없음)" : win.title
+                            let prefix = win.isMinimized ? "◇ " : ""
+                            let winItem = NSMenuItem(title: prefix + labelText, action: #selector(selectContextWindow(_:)), keyEquivalent: "")
+                            winItem.target = self
+                            winItem.representedObject = win
+                            targetMenu.addItem(winItem)
+                        }
+                        targetMenu.addItem(.separator())
+                    }
+                } else {
+                    let hint = NSMenuItem(title: "열린 창 목록 (손쉬운 사용 권한 필요)", action: nil, keyEquivalent: "")
+                    hint.isEnabled = false
+                    targetMenu.addItem(hint)
+                    targetMenu.addItem(.separator())
+                }
+            }
             let spec = appContextMenuSpec(
                 appID: appItemMenu.appID,
                 isPinned: appItemMenu.isPinned,

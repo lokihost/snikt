@@ -823,13 +823,14 @@ do {
     let hiddenSpec = appContextMenuSpec(appID: "com.apple.Safari", isPinned: false, inFolder: false, isRunning: true, isHidden: true, hasURL: true, configEditable: true)
     let stoppedSpec = appContextMenuSpec(appID: "com.apple.Safari", isPinned: true, inFolder: false, isRunning: false, isHidden: false, hasURL: true, configEditable: true)
     let finderSpec = appContextMenuSpec(appID: finderBundleID, isPinned: true, inFolder: false, isRunning: true, isHidden: false, hasURL: true, configEditable: true)
-    check("실행 중 앱 우클릭: 종료·⌥강제 종료·가리기·⌥기타 가리기·옵션(Dock 에서 제거·Finder 에서 보기)",
-          runningSpec.actions.map(\.action) == [.hide, .hideOthers, .quit, .forceQuit]
+    check("실행 중 앱 우클릭: 종료·⌥강제 종료·가리기·⌥기타 가리기·모든 윈도우·옵션(Dock 에서 제거·로그인 시 열기·Finder 에서 보기)",
+          runningSpec.actions.map(\.action) == [.showAllWindows, .hide, .hideOthers, .quit, .forceQuit]
           && runningSpec.actions.first(where: { $0.action == .forceQuit })?.isAlternate == true
           && runningSpec.actions.first(where: { $0.action == .hideOthers })?.isAlternate == true
           && runningSpec.options.map(\.action).contains(.toggleKeepInDock)
+          && runningSpec.options.map(\.action).contains(.toggleLoginItem)
           && runningSpec.options.map(\.action).contains(.showInFinder)
-          && hiddenSpec.actions.first?.action == .unhide
+          && hiddenSpec.actions.map(\.action).contains(.unhide)
           && stoppedSpec.actions.map(\.action) == [.open]
           && !finderSpec.actions.map(\.action).contains(.quit)
           && finderSpec.options.first(where: { $0.action == .toggleKeepInDock })?.isEnabled == false)

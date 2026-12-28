@@ -441,8 +441,10 @@ enum AppContextMenuAction: Equatable {
     case open
     case showInFinder
     case toggleKeepInDock
+    case toggleLoginItem
     case createFolder
     case extractFromFolder
+    case showAllWindows
     case hide
     case unhide
     case hideOthers
@@ -490,6 +492,7 @@ func appContextMenuSpec(
         ))
     }
     if hasURL {
+        options.append(AppContextMenuEntry("로그인 시 열기 전환", action: .toggleLoginItem))
         options.append(AppContextMenuEntry("Finder 에서 보기", action: .showInFinder))
     }
     if !inFolder && canPutAppInFolder(appID) {
@@ -498,6 +501,7 @@ func appContextMenuSpec(
 
     var actions: [AppContextMenuEntry] = []
     if isRunning {
+        actions.append(AppContextMenuEntry("모든 윈도우 보기", action: .showAllWindows))
         actions.append(AppContextMenuEntry(isHidden ? "보이기" : "가리기", action: isHidden ? .unhide : .hide))
         actions.append(AppContextMenuEntry("기타 가리기", action: .hideOthers, isAlternate: true))
         if appID != finderBundleID {
