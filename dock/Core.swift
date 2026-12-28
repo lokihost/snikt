@@ -434,7 +434,81 @@ func blocksToShow(_ blocks: [Block], running: [String], installed: (String) -> B
 
 // MARK: 아이콘·폴더 편집·끌기 판정
 
-let unremovableApps: Set<String> = ["com.apple.finder"]
+let finderBundleID = "com.apple.finder"
+let unremovableApps: Set<String> = [finderBundleID]
+
+enum AppContextMenuAction: Equatable {
+    case open
+    case showInFinder
+    case toggleKeepInDock
+    case createFolder
+    case extractFromFolder
+    case hide
+    case unhide
+    case hideOthers
+    case quit
+    case forceQuit
+}
+
+struct AppContextMenuEntry: Equatable {
+    let title: String
+    let action: AppContextMenuAction
+    let isAlternate: Bool
+    let isChecked: Bool
+    let isEnabled: Bool
+
+    init(_ title: String, action: AppContextMenuAction, isAlternate: Bool = false, isChecked: Bool = false, isEnabled: Bool = true) {
+        self.title = title
+        self.action = action
+        self.isAlternate = isAlternate
+        self.isChecked = isChecked
+        self.isEnabled = isEnabled
+    }
+}
+
+/// 앱 아이콘 우클릭 메뉴의 옵션 하위 메뉴와 실행 제어 항목을 구성한다.
+func appContextMenuSpec(
+    appID: String,
+    isPinned: Bool,
+    inFolder: Bool,
+    isRunning: Bool,
+    isHidden: Bool,
+    hasURL: Bool,
+    configEditable: Bool
+) -> (options: [AppContextMenuEntry], actions: [AppContextMenuEntry]) {
+    var options: [AppContextMenuEntry] = []
+    if inFolder {
+        options.append(AppContextMenuEntry("폴더에서 빼기", action: .extractFromFolder, isEnabled: configEditable))
+    }
+    if canPinApp(appID) {
+        let canToggle = isPinned ? canRemovePinnedApp(appID) : true
+        options.append(AppContextMenuEntry(
+            isPinned ? "Dock 에서 제거" : "Dock 에 유지",
+            action: .toggleKeepInDock,
+            isChecked: isPinned,
+            isEnabled: configEditable && canToggle
+        ))
+    }
+    if hasURL {
+        options.append(AppContextMenuEntry("Finder 에서 보기", action: .showInFinder))
+    }
+    if !inFolder && canPutAppInFolder(appID) {
+        options.append(AppContextMenuEntry("새 폴더에 넣기", action: .createFolder, isEnabled: configEditable))
+    }
+
+    var actions: [AppContextMenuEntry] = []
+    if isRunning {
+        actions.append(AppContextMenuEntry(isHidden ? "보이기" : "가리기", action: isHidden ? .unhide : .hide))
+        actions.append(AppContextMenuEntry("기타 가리기", action: .hideOthers, isAlternate: true))
+        if appID != finderBundleID {
+            actions.append(AppContextMenuEntry("종료", action: .quit))
+            actions.append(AppContextMenuEntry("강제 종료", action: .forceQuit, isAlternate: true))
+        }
+    } else {
+        actions.append(AppContextMenuEntry("열기", action: .open, isEnabled: hasURL))
+    }
+    return (options, actions)
+}
 
 func canPinApp(_ id: String) -> Bool { !id.isEmpty && !id.hasPrefix("pid:") }
 func canRemovePinnedApp(_ id: String) -> Bool { !unremovableApps.contains(id) }
@@ -502,6 +576,7 @@ func resolvePinnedTargetIndex(_ target: PinnedTarget, in items: [PinnedItem]) ->
             }) {
                 return found
             }
+            return nil
         }
         if items.indices.contains(index), case .folder = items[index] {
             return index
@@ -511,22 +586,50 @@ func resolvePinnedTargetIndex(_ target: PinnedTarget, in items: [PinnedItem]) ->
 }
 
 /// 고정 항목(앱 또는 폴더)을 지정한 apps 블록의 특정 항목 앞(nil 이면 끝)으로 옮긴다.
-func movePinnedItem(_ source: PinnedTarget, in blocks: [Block], toBlock targetBlock: Int, before beforeTarget: PinnedTarget? = nil) -> [Block] {
+func movePinnedItem(_ source: PinnedTarget, in blocks: [Block], fromBlock sourceBlock: Int? = nil, toBlock targetBlock: Int, before beforeTarget: PinnedTarget? = nil) -> [Block] {
     guard blocks.indices.contains(targetBlock), blocks[targetBlock].type == .apps else { return blocks }
     switch source {
     case .app(let id):
         guard canPinApp(id) else { return blocks }
         if beforeTarget == .app(id), (blocks[targetBlock].apps ?? []).contains(.app(id)) { return blocks }
+        var effectiveBefore = beforeTarget
+        if let beforeTarget, case .folder = beforeTarget,
+           let targetItems = blocks[targetBlock].apps,
+           let beforeIdx = resolvePinnedTargetIndex(beforeTarget, in: targetItems),
+           case .folder(let targetFolder) = targetItems[beforeIdx],
+           targetFolder.apps.contains(id) {
+            let remaining = targetFolder.apps.filter { $0 != id }
+            if remaining.count >= 2 {
+                effectiveBefore = .folder(index: beforeIdx, firstAppID: remaining.first)
+            } else if let sole = remaining.first {
+                effectiveBefore = .app(sole)
+            } else if beforeIdx + 1 < targetItems.count {
+                switch targetItems[beforeIdx + 1] {
+                case .app(let nextID): effectiveBefore = .app(nextID)
+                case .folder(let nextF): effectiveBefore = .folder(index: beforeIdx + 1, firstAppID: nextF.apps.first)
+                }
+            } else {
+                effectiveBefore = nil
+            }
+        }
         var next = removeAppEverywhere(id, from: blocks)
         var items = next[targetBlock].apps ?? []
-        let insertAt = beforeTarget.flatMap { resolvePinnedTargetIndex($0, in: items) } ?? items.count
+        let insertAt = effectiveBefore.flatMap { resolvePinnedTargetIndex($0, in: items) } ?? items.count
         items.insert(.app(id), at: insertAt)
         next[targetBlock].apps = items
         return next
     case .folder(let srcIdx, let firstAppID):
-        guard let srcBlock = blocks.indices.first(where: { b in
-            blocks[b].type == .apps && resolvePinnedTargetIndex(.folder(index: srcIdx, firstAppID: firstAppID), in: blocks[b].apps ?? []) != nil
-        }),
+        let resolvedSrcBlock: Int? = if let sourceBlock {
+            (blocks.indices.contains(sourceBlock)
+             && blocks[sourceBlock].type == .apps
+             && resolvePinnedTargetIndex(.folder(index: srcIdx, firstAppID: firstAppID), in: blocks[sourceBlock].apps ?? []) != nil)
+                ? sourceBlock : nil
+        } else {
+            blocks.indices.first(where: { b in
+                blocks[b].type == .apps && resolvePinnedTargetIndex(.folder(index: srcIdx, firstAppID: firstAppID), in: blocks[b].apps ?? []) != nil
+            })
+        }
+        guard let srcBlock = resolvedSrcBlock,
         let resolvedSrc = resolvePinnedTargetIndex(.folder(index: srcIdx, firstAppID: firstAppID), in: blocks[srcBlock].apps ?? []),
         case .folder(let folder) = blocks[srcBlock].apps?[resolvedSrc] else {
             return blocks
@@ -782,6 +885,67 @@ func classifyDrop(point: CGPoint, barFrame: CGRect, appsBlocks: [AppsBlockDropAr
         return .remove
     }
     return .cancel
+}
+
+struct StickyOntoTarget: Equatable {
+    let blockIndex: Int
+    let target: PinnedTarget
+    let coord: CGFloat
+    let length: CGFloat
+}
+
+/// 빈칸(placeholder)이 열리며 아이콘이 밀려도 폴더 놓기("위") 판정이 튕기지 않도록
+/// 기준 배치(빈칸 없는 자리)와 현재 보이는 배치를 함께 써서 판정한다.
+func classifyDropWithBaseline(
+    point: CGPoint,
+    barFrame: CGRect,
+    baselineBlocks: [AppsBlockDropArea],
+    liveBlocks: [AppsBlockDropArea]? = nil,
+    stickyOnto: StickyOntoTarget? = nil,
+    removable: Bool,
+    position: DockPosition = .bottom,
+    canFolderDrop: Bool = true,
+    removeThreshold: CGFloat = 60
+) -> (result: DockDropResult, stickyOnto: StickyOntoTarget?) {
+    let dx: CGFloat = position.isVertical ? -18 : -10
+    let dy: CGFloat = position.isVertical ? -10 : -18
+    let pointCoord = position.isVertical ? point.y : point.x
+
+    if canFolderDrop, let sticky = stickyOnto,
+       let block = baselineBlocks.first(where: { $0.blockIndex == sticky.blockIndex }),
+       block.frame.insetBy(dx: dx, dy: dy).contains(point) {
+        let inSticky = isInsideIconCenterHalf(coord: pointCoord, mid: sticky.coord, length: sticky.length)
+        let inBaselineSlot = block.icons.first(where: { $0.target == sticky.target && $0.acceptsFolderDrop }).map { slot in
+            isInsideIconCenterHalf(coord: pointCoord, mid: position.isVertical ? slot.midY : slot.midX, length: slot.length)
+        } ?? false
+        if inSticky || inBaselineSlot {
+            return (.onto(blockIndex: sticky.blockIndex, target: sticky.target), sticky)
+        }
+    }
+
+    let baselineResult = classifyDrop(point: point, barFrame: barFrame, appsBlocks: baselineBlocks,
+                                      removable: removable, position: position,
+                                      canFolderDrop: canFolderDrop, removeThreshold: removeThreshold)
+    if case .onto(let blockIndex, let target) = baselineResult,
+       let block = baselineBlocks.first(where: { $0.blockIndex == blockIndex }),
+       let slot = block.icons.first(where: { $0.target == target }) {
+        let mid = position.isVertical ? slot.midY : slot.midX
+        return (baselineResult, StickyOntoTarget(blockIndex: blockIndex, target: target, coord: mid, length: slot.length))
+    }
+
+    if canFolderDrop, let liveBlocks {
+        for block in liveBlocks where block.frame.insetBy(dx: dx, dy: dy).contains(point) {
+            for slot in block.icons where slot.acceptsFolderDrop {
+                let mid = position.isVertical ? slot.midY : slot.midX
+                if isInsideIconCenterHalf(coord: pointCoord, mid: mid, length: slot.length) {
+                    return (.onto(blockIndex: block.blockIndex, target: slot.target),
+                            StickyOntoTarget(blockIndex: block.blockIndex, target: slot.target, coord: mid, length: slot.length))
+                }
+            }
+        }
+    }
+
+    return (baselineResult, nil)
 }
 
 // MARK: 폴더 펼친 판 배치·모션
@@ -1469,10 +1633,10 @@ func performDockRestore(restoreURL: URL,
     }
 }
 
-/// 설정 크기로 놓았을 때 화면을 넘는 길이(overflow)를 아이콘 수로 나눠 줄인다. 하한 24pt.
+/// 표시용 크기로 놓았을 때 화면을 넘는 길이(overflow)를 아이콘 수로 나눠 줄인다. 하한 24pt.
 // ponytail: 24pt 까지만 줄인다. 그래도 넘칠 만큼 앱이 많으면 양끝이 잘린다 — 필요해지면 스크롤.
 func iconSize(base: CGFloat = Appearance.defaultIconSize, count: Int, overflow: CGFloat) -> CGFloat {
-    let clampedBase = Appearance.clampIconSize(base)
+    let clampedBase = min(Appearance.maxIconSize, max(Appearance.minDisplayIconSize, base))
     guard count > 0, overflow > 0 else { return clampedBase }
     return max(Appearance.minDisplayIconSize, clampedBase - (overflow / CGFloat(count)).rounded(.up))
 }
@@ -1482,7 +1646,7 @@ func fittedIconSize(base: CGFloat, count: Int, measuredLength: CGFloat,
                     screen: CGRect, visible: CGRect, position: DockPosition,
                     replaceSystemDock: Bool) -> CGFloat {
     let maxLen = maxBarLength(screen: screen, visible: visible, position: position, replaceSystemDock: replaceSystemDock)
-    return iconSize(base: base, count: count, overflow: measuredLength - maxLen)
+    return iconSize(base: Appearance.clampIconSize(base), count: count, overflow: measuredLength - maxLen)
 }
 
 // MARK: 사용량

@@ -745,6 +745,96 @@ try FileManager.default.removeItem(at: drawerTempDir)
 try FileManager.default.removeItem(at: folder)
 
 // 명령 실행
+// 리뷰 #4198 회귀 시험 (must 2, should 3, should 4)
+do {
+    let f1 = AppFolder(name: "F1", apps: ["com.a", "com.b"])
+    let f2 = AppFolder(name: "F2", apps: ["com.c", "com.d"])
+    let twoBlockFolders = [
+        Block(type: .apps, apps: [.app("com.x"), .folder(f1)]),
+        Block(type: .apps, apps: [.app("com.y"), .folder(f2), .app("com.z")]),
+    ]
+    let movedF2 = movePinnedItem(.folder(index: 1, firstAppID: "com.c"), in: twoBlockFolders, toBlock: 1, before: .app("com.y"))
+    check("리뷰 must 2: 앱 블록 둘 이상에서 두 번째 블록 폴더 이동 시 첫 블록 폴더가 아닌 해당 폴더만 이동",
+          movedF2[0].apps == [.app("com.x"), .folder(f1)]
+          && movedF2[1].apps == [.folder(f2), .app("com.y"), .app("com.z")])
+
+    let dissolvingBlocks = [
+        Block(type: .apps, apps: [.app("com.x"), .folder(f1), .app("com.y"), .app("com.z")]),
+    ]
+    let extractedABefore = movePinnedItem(.app("com.a"), in: dissolvingBlocks, toBlock: 0, before: .folder(index: 1, firstAppID: "com.a"))
+    let extractedBBefore = movePinnedItem(.app("com.b"), in: dissolvingBlocks, toBlock: 0, before: .folder(index: 1, firstAppID: "com.a"))
+    check("리뷰 should 3: 2개짜리 폴더에서 앱을 꺼내 그 폴더 바로 앞에 놓으면 끝이 아닌 원래 자리에 놓임",
+          extractedABefore[0].apps == [.app("com.x"), .app("com.a"), .app("com.b"), .app("com.y"), .app("com.z")]
+          && extractedBBefore[0].apps == [.app("com.x"), .app("com.b"), .app("com.a"), .app("com.y"), .app("com.z")])
+
+    check("리뷰 should 4: 32pt 아래로 줄어든 표시 크기에서 추가 축소 시 32pt 로 되커지지 않고 계속 축소(하한 24pt)",
+          iconSize(base: 26, count: 10, overflow: 10) == 25
+          && iconSize(base: 26, count: 10, overflow: 50) == 24)
+
+    // 리뷰 must 1: 빈칸이 열려 대상이 25pt 밀려도(원래 중심 멈춤 / 밀린 보이는 중심 추적) 네 방향 모두 "위(.onto)" 로 안정 판정
+    let baseH = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 100, y: 10, width: 220, height: 60), icons: [
+        .init(appID: "com.apple.Notes", midX: 190, midY: 40, length: 44),
+        .init(appID: "com.apple.Photos", midX: 240, midY: 40, length: 44),
+    ])]
+    let shiftedH = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 75, y: 10, width: 270, height: 60), icons: [
+        .init(appID: "com.apple.Notes", midX: 215, midY: 40, length: 44),
+        .init(appID: "com.apple.Photos", midX: 265, midY: 40, length: 44),
+    ])]
+    let hBar = CGRect(x: 75, y: 10, width: 270, height: 60)
+    // 경로 A: 가장자리에서 빈칸 생성 → 원래 중심(190) 이동 → 놓기
+    let stepA1 = classifyDropWithBaseline(point: CGPoint(x: 170, y: 40), barFrame: hBar, baselineBlocks: baseH, liveBlocks: shiftedH, stickyOnto: nil, removable: true, position: .bottom)
+    let stepA2 = classifyDropWithBaseline(point: CGPoint(x: 190, y: 40), barFrame: hBar, baselineBlocks: baseH, liveBlocks: shiftedH, stickyOnto: stepA1.stickyOnto, removable: true, position: .bottom)
+    let stepA3 = classifyDropWithBaseline(point: CGPoint(x: 190, y: 40), barFrame: hBar, baselineBlocks: baseH, liveBlocks: nil, stickyOnto: stepA2.stickyOnto, removable: true, position: .bottom)
+    // 경로 B: 빈칸 생성 → 밀려난 보이는 중심(215) 추적 → 빈칸 닫힌 뒤 같은 자리 놓기
+    let stepB1 = classifyDropWithBaseline(point: CGPoint(x: 215, y: 40), barFrame: hBar, baselineBlocks: baseH, liveBlocks: shiftedH, stickyOnto: stepA1.stickyOnto, removable: true, position: .bottom)
+    let stepB2 = classifyDropWithBaseline(point: CGPoint(x: 215, y: 40), barFrame: hBar, baselineBlocks: baseH, liveBlocks: nil, stickyOnto: stepB1.stickyOnto, removable: true, position: .bottom)
+
+    // 세로 배치(left)에서도 동일 확인
+    let baseV = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 10, y: 200, width: 60, height: 220), icons: [
+        .init(appID: "com.apple.Notes", midX: 40, midY: 320, length: 44),
+        .init(appID: "com.apple.Photos", midX: 40, midY: 270, length: 44),
+    ])]
+    let shiftedV = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 10, y: 175, width: 60, height: 270), icons: [
+        .init(appID: "com.apple.Notes", midX: 40, midY: 295, length: 44),
+        .init(appID: "com.apple.Photos", midX: 40, midY: 245, length: 44),
+    ])]
+    let vBar = CGRect(x: 10, y: 175, width: 60, height: 270)
+    let vStep1 = classifyDropWithBaseline(point: CGPoint(x: 40, y: 320), barFrame: vBar, baselineBlocks: baseV, liveBlocks: shiftedV, stickyOnto: nil, removable: true, position: .left)
+    let vStep2 = classifyDropWithBaseline(point: CGPoint(x: 40, y: 295), barFrame: vBar, baselineBlocks: baseV, liveBlocks: shiftedV, stickyOnto: nil, removable: true, position: .left)
+    let vStep3 = classifyDropWithBaseline(point: CGPoint(x: 40, y: 295), barFrame: vBar, baselineBlocks: baseV, liveBlocks: nil, stickyOnto: vStep2.stickyOnto, removable: true, position: .left)
+
+    check("리뷰 must 1: 빈칸이 열린 상태에서 대상 원래 중심·밀린 보이는 중심 모두 폴더 놓기(.onto)로 안정 판정",
+          stepA1.result == .move(blockIndex: 0, beforeAppID: "com.apple.Notes")
+          && stepA2.result == .onto(blockIndex: 0, target: .app("com.apple.Notes"))
+          && stepA3.result == .onto(blockIndex: 0, target: .app("com.apple.Notes"))
+          && stepB1.result == .onto(blockIndex: 0, target: .app("com.apple.Notes"))
+          && stepB2.result == .onto(blockIndex: 0, target: .app("com.apple.Notes"))
+          && vStep1.result == .onto(blockIndex: 0, target: .app("com.apple.Notes"))
+          && vStep2.result == .onto(blockIndex: 0, target: .app("com.apple.Notes"))
+          && vStep3.result == .onto(blockIndex: 0, target: .app("com.apple.Notes")))
+
+    // 리뷰 must 2 (fromBlock 지정)
+    let movedF2Explicit = movePinnedItem(.folder(index: 1, firstAppID: "com.c"), in: twoBlockFolders, fromBlock: 1, toBlock: 1, before: .app("com.y"))
+    check("리뷰 must 2: fromBlock 명시 시 해당 블록 폴더만 이동",
+          movedF2Explicit == movedF2)
+
+    // 기본 Dock 우클릭 메뉴(종료·강제 종료·가리기/보이기·옵션) 검증
+    let runningSpec = appContextMenuSpec(appID: "com.apple.Safari", isPinned: true, inFolder: false, isRunning: true, isHidden: false, hasURL: true, configEditable: true)
+    let hiddenSpec = appContextMenuSpec(appID: "com.apple.Safari", isPinned: false, inFolder: false, isRunning: true, isHidden: true, hasURL: true, configEditable: true)
+    let stoppedSpec = appContextMenuSpec(appID: "com.apple.Safari", isPinned: true, inFolder: false, isRunning: false, isHidden: false, hasURL: true, configEditable: true)
+    let finderSpec = appContextMenuSpec(appID: finderBundleID, isPinned: true, inFolder: false, isRunning: true, isHidden: false, hasURL: true, configEditable: true)
+    check("실행 중 앱 우클릭: 종료·⌥강제 종료·가리기·⌥기타 가리기·옵션(Dock 에서 제거·Finder 에서 보기)",
+          runningSpec.actions.map(\.action) == [.hide, .hideOthers, .quit, .forceQuit]
+          && runningSpec.actions.first(where: { $0.action == .forceQuit })?.isAlternate == true
+          && runningSpec.actions.first(where: { $0.action == .hideOthers })?.isAlternate == true
+          && runningSpec.options.map(\.action).contains(.toggleKeepInDock)
+          && runningSpec.options.map(\.action).contains(.showInFinder)
+          && hiddenSpec.actions.first?.action == .unhide
+          && stoppedSpec.actions.map(\.action) == [.open]
+          && !finderSpec.actions.map(\.action).contains(.quit)
+          && finderSpec.options.first(where: { $0.action == .toggleKeepInDock })?.isEnabled == false)
+}
+
 check("셸을 거치지 않음", try runCommand(["/bin/echo", "$HOME;", "a b"]) == Data("$HOME; a b\n".utf8))
 check("큰 출력", try runCommand(["/usr/bin/seq", "200000"]).count > 1_000_000)
 check("상대 경로 거부", message { _ = try runCommand(["echo"]) }?.contains("절대경로") == true)

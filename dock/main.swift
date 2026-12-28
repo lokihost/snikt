@@ -396,6 +396,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var isDragging = false
     var isExternalDragging = false
     var pendingAppsRefresh = false
+    var externalBaselineDropAreas: [AppsBlockDropArea]?
+    var externalStickyOnto: StickyOntoTarget?
     var dropPlaceholder: NSView?
     var dropPlaceholderMainConstraint: NSLayoutConstraint?
     var retiringPlaceholders = Set<ObjectIdentifier>()
@@ -416,6 +418,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var folderTitleEditor: NSTextField?
     var isEditingFolderTitle = false
     var cancelledFolderRename = false
+    var pendingFolderRefresh = false
     var folderCellButtons: [BarButton] = []
     var folderGlobalMonitor: Any?
     var folderLocalMonitor: Any?
@@ -557,12 +560,15 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                                        screen: screen.frame, visible: screen.visibleFrame,
                                        position: position, replaceSystemDock: config.replaceSystemDock)
         if effective != preferred {
-            applyIconMetrics(effective)
-            let remeasured = position.isVertical ? bar.fittingSize.height : bar.fittingSize.width
-            if remeasured > maxLen, effective > Appearance.minDisplayIconSize {
-                effective = iconSize(base: effective, count: max(activeIcons.count, 1), overflow: remeasured - maxLen)
+            for _ in 0..<8 {
                 applyIconMetrics(effective)
+                let remeasured = position.isVertical ? bar.fittingSize.height : bar.fittingSize.width
+                guard remeasured > maxLen, effective > Appearance.minDisplayIconSize else { break }
+                let next = iconSize(base: effective, count: max(scalableCount, 1), overflow: remeasured - maxLen)
+                if next >= effective { break }
+                effective = next
             }
+            applyIconMetrics(effective)
         }
 
         let size = bar.fittingSize
@@ -1151,6 +1157,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         var started = false
         var ghost: (panel: NSPanel, removeBadge: NSView, badgeLabel: NSTextField)?
         var finalDrop: DockDropResult = .cancel
+        var baselineAreas: [AppsBlockDropArea] = []
         let iconW = currentIconWidth()
 
         panel.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { event, stop in
@@ -1161,6 +1168,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 if !started {
                     guard canDrag && isDragStart(from: startScreen, to: screenPos) else { return }
                     started = true
+                    self.suppressNextFolderToggle = nil
                     self.closeExpandedFolder()
                     self.isDragging = true
                     if self.hasHiddenAppsBlock() { self.refreshApps(forDragTransition: true) }
@@ -1170,12 +1178,13 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                     g.panel.setFrameOrigin(NSPoint(x: screenPos.x - g.panel.frame.width / 2, y: screenPos.y - iconW / 2 - 20))
                     g.panel.orderFrontRegardless()
                     self.layoutBar()
+                    baselineAreas = self.appsDropAreas(excluding: button.tileView)
                 }
                 if let g = ghost {
                     g.panel.setFrameOrigin(NSPoint(x: screenPos.x - g.panel.frame.width / 2, y: screenPos.y - iconW / 2 - 20))
                 }
                 let drop = classifyDrop(point: screenPos, barFrame: self.panel.frame,
-                                        appsBlocks: self.appsDropAreas(excluding: button.tileView),
+                                        appsBlocks: baselineAreas,
                                         removable: false, position: self.config.appearance.position,
                                         canFolderDrop: false)
                 finalDrop = drop
@@ -1196,7 +1205,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                     return
                 }
                 finalDrop = classifyDrop(point: screenPos, barFrame: self.panel.frame,
-                                         appsBlocks: self.appsDropAreas(excluding: button.tileView),
+                                         appsBlocks: baselineAreas,
                                          removable: false, position: self.config.appearance.position,
                                          canFolderDrop: false)
             default:
@@ -1214,9 +1223,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
         switch finalDrop {
         case .move(let targetBlock, let beforeAppID):
-            editBlocks { movePinnedItem(loc.pinnedTarget, in: $0, toBlock: targetBlock, before: beforeAppID.map(PinnedTarget.app)) }
+            editBlocks { movePinnedItem(loc.pinnedTarget, in: $0, fromBlock: loc.blockIndex, toBlock: targetBlock, before: beforeAppID.map(PinnedTarget.app)) }
         case .moveBeforeTarget(let targetBlock, let before):
-            editBlocks { movePinnedItem(loc.pinnedTarget, in: $0, toBlock: targetBlock, before: before) }
+            editBlocks { movePinnedItem(loc.pinnedTarget, in: $0, fromBlock: loc.blockIndex, toBlock: targetBlock, before: before) }
         case .onto, .remove, .cancel:
             finishDragWithoutEdit()
         }
@@ -1230,6 +1239,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         var started = false
         var ghost: (panel: NSPanel, removeBadge: NSView, badgeLabel: NSTextField)?
         var finalDrop: DockDropResult = .cancel
+        var baselineAreas: [AppsBlockDropArea] = []
+        var stickyOnto: StickyOntoTarget?
         let iconW = currentIconWidth()
 
         panel.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { event, stop in
@@ -1240,6 +1251,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 if !started {
                     guard canDrag && isDragStart(from: startScreen, to: screenPos) else { return }
                     started = true
+                    self.suppressNextFolderToggle = nil
                     self.closeExpandedFolder()
                     self.isDragging = true
                     if self.hasHiddenAppsBlock() { self.refreshApps(forDragTransition: true) }
@@ -1249,27 +1261,43 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                     g.panel.setFrameOrigin(NSPoint(x: screenPos.x - g.panel.frame.width / 2, y: screenPos.y - iconW / 2 - 20))
                     g.panel.orderFrontRegardless()
                     self.layoutBar()
+                    baselineAreas = self.appsDropAreas(excluding: button.tileView)
                 }
                 if let g = ghost {
                     g.panel.setFrameOrigin(NSPoint(x: screenPos.x - g.panel.frame.width / 2, y: screenPos.y - iconW / 2 - 20))
                 }
-                let drop = classifyDrop(point: screenPos, barFrame: self.panel.frame,
-                                        appsBlocks: self.appsDropAreas(excluding: button.tileView),
-                                        removable: isRemovable, position: self.config.appearance.position,
-                                        canFolderDrop: allowFolderOnto)
-                finalDrop = drop
-                self.applyBarDropVisualFeedback(drop, ghost: ghost)
+                let liveAreas = self.dropPlaceholder != nil ? self.appsDropAreas(excluding: button.tileView) : nil
+                let classified = classifyDropWithBaseline(
+                    point: screenPos, barFrame: self.panel.frame,
+                    baselineBlocks: baselineAreas, liveBlocks: liveAreas, stickyOnto: stickyOnto,
+                    removable: isRemovable, position: self.config.appearance.position,
+                    canFolderDrop: allowFolderOnto
+                )
+                stickyOnto = classified.stickyOnto
+                finalDrop = classified.result
+                self.applyBarDropVisualFeedback(classified.result, ghost: ghost)
             case .leftMouseUp:
                 stop.pointee = true
                 if !started {
                     let local = button.convert(event.locationInWindow, from: nil)
-                    if button.bounds.contains(local) { self.openApp(button) }
+                    if button.bounds.contains(local) {
+                        if event.modifierFlags.contains(.command) {
+                            self.revealAppInFinder(appID: button.appID, fallbackURL: button.url)
+                        } else {
+                            self.openApp(button)
+                        }
+                    }
                     return
                 }
-                finalDrop = classifyDrop(point: screenPos, barFrame: self.panel.frame,
-                                         appsBlocks: self.appsDropAreas(excluding: button.tileView),
-                                         removable: isRemovable, position: self.config.appearance.position,
-                                         canFolderDrop: allowFolderOnto)
+                let liveAreas = self.dropPlaceholder != nil ? self.appsDropAreas(excluding: button.tileView) : nil
+                let classified = classifyDropWithBaseline(
+                    point: screenPos, barFrame: self.panel.frame,
+                    baselineBlocks: baselineAreas, liveBlocks: liveAreas, stickyOnto: stickyOnto,
+                    removable: isRemovable, position: self.config.appearance.position,
+                    canFolderDrop: allowFolderOnto
+                )
+                stickyOnto = classified.stickyOnto
+                finalDrop = classified.result
             default:
                 break
             }
@@ -1308,8 +1336,15 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     func externalClassify(urls: [URL], at point: NSPoint) -> DockDropResult {
         let ids = urls.compactMap { Bundle(url: $0)?.bundleIdentifier }.filter(canPinApp)
         let allowFolder = !ids.isEmpty && ids.allSatisfy(canPutAppInFolder)
-        return classifyDrop(point: point, barFrame: panel.frame, appsBlocks: appsDropAreas(),
-                            removable: false, position: config.appearance.position, canFolderDrop: allowFolder)
+        let baseline = externalBaselineDropAreas ?? appsDropAreas()
+        let live = dropPlaceholder != nil ? appsDropAreas() : nil
+        let classified = classifyDropWithBaseline(
+            point: point, barFrame: panel.frame,
+            baselineBlocks: baseline, liveBlocks: live, stickyOnto: externalStickyOnto,
+            removable: false, position: config.appearance.position, canFolderDrop: allowFolder
+        )
+        externalStickyOnto = classified.stickyOnto
+        return classified.result
     }
 
     func handleExternalDrag(urls: [URL], at point: NSPoint) -> NSDragOperation {
@@ -1318,6 +1353,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             isExternalDragging = true
             closeExpandedFolder()
             if hasHiddenAppsBlock() { refreshApps(forDragTransition: true) }
+            layoutBar()
+            externalBaselineDropAreas = appsDropAreas()
+            externalStickyOnto = nil
         }
         let drop = externalClassify(urls: urls, at: point)
         switch drop {
@@ -1329,7 +1367,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             clearDropPlaceholder(animate: true)
             setHighlightedDropTarget(blockIndex: blockIndex, target: target)
         case .remove, .cancel:
-            if let first = appsDropAreas().first {
+            if let first = (externalBaselineDropAreas ?? appsDropAreas()).first {
                 showDropPlaceholder(blockIndex: first.blockIndex, before: nil)
             }
         }
@@ -1339,6 +1377,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     func handleExternalExit() {
         clearDropPlaceholder(animate: true)
         clearHighlightedDropTarget()
+        externalBaselineDropAreas = nil
+        externalStickyOnto = nil
         guard isExternalDragging else { return }
         isExternalDragging = false
         finishDragWithoutEdit()
@@ -1350,6 +1390,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         clearDropPlaceholder(animate: false)
         purgeRetiringPlaceholders()
         clearHighlightedDropTarget()
+        externalBaselineDropAreas = nil
+        externalStickyOnto = nil
         isExternalDragging = false
         guard configError == nil else { finishDragWithoutEdit(); return false }
         let ids = urls.compactMap { Bundle(url: $0)?.bundleIdentifier }.filter(canPinApp)
@@ -1420,6 +1462,85 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         editBlocks { extractAppFromFolder(id, in: $0) }
     }
 
+    func runningApp(for id: String) -> NSRunningApplication? {
+        NSWorkspace.shared.runningApplications.first { app in
+            guard app.activationPolicy == .regular && !app.isTerminated else { return false }
+            let bundleID = app.bundleIdentifier ?? "pid:\(app.processIdentifier)"
+            return bundleID == id
+        }
+    }
+
+    func appURL(for id: String, fallback: URL? = nil) -> URL? {
+        runningApp(for: id)?.bundleURL
+            ?? fallback
+            ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
+    }
+
+    func revealAppInFinder(appID: String, fallbackURL: URL? = nil) {
+        guard let url = appURL(for: appID, fallback: fallbackURL) else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    @objc func openContextApp(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        if appDrawer.isOpen { appDrawer.close(animate: true) }
+        if let app = runningApp(for: id) {
+            if app.isHidden { app.unhide() }
+            app.activate(options: [.activateAllWindows])
+            return
+        }
+        guard let url = appURL(for: id) else { return }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            if let error { NSLog("앱을 열지 못함: %@", error.localizedDescription) }
+        }
+    }
+
+    @objc func showContextAppInFinder(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        revealAppInFinder(appID: id)
+    }
+
+    @objc func hideContextApp(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let app = runningApp(for: id) else { return }
+        app.hide()
+    }
+
+    @objc func unhideContextApp(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let app = runningApp(for: id) else { return }
+        app.unhide()
+        app.activate(options: [.activateAllWindows])
+    }
+
+    @objc func hideOtherContextApps(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        if let target = runningApp(for: id) {
+            if target.isHidden { target.unhide() }
+            target.activate(options: [.activateAllWindows])
+        }
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && !app.isTerminated {
+            let bundleID = app.bundleIdentifier ?? "pid:\(app.processIdentifier)"
+            if bundleID != id {
+                app.hide()
+            }
+        }
+    }
+
+    @objc func quitContextApp(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              id != finderBundleID,
+              let app = runningApp(for: id) else { return }
+        app.terminate()
+    }
+
+    @objc func forceQuitContextApp(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              id != finderBundleID,
+              let app = runningApp(for: id) else { return }
+        app.forceTerminate()
+    }
+
     @objc func openContextFolder(_ sender: NSMenuItem) {
         guard let loc = sender.representedObject as? FolderLocation else { return }
         if let btn = findFolderButton(for: loc) {
@@ -1471,6 +1592,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     func refreshOpenFolderIfNeeded() {
         guard let currentLoc = openFolderLocation, folderPanel != nil else { return }
+        if isEditingFolderTitle {
+            pendingFolderRefresh = true
+            return
+        }
+        pendingFolderRefresh = false
         guard let (_, updatedLoc) = findShownFolder(for: currentLoc),
               let anchor = findFolderButton(for: updatedLoc) else {
             closeExpandedFolder()
@@ -1485,6 +1611,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         isEditingFolderTitle = false
         cancelledFolderRename = false
+        pendingFolderRefresh = false
         removeFolderMonitors()
         let closingPanel = folderPanel
         folderPanel = nil
@@ -1608,13 +1735,19 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
               let loc = openFolderLocation,
               let editor = folderTitleEditor else { return }
         isEditingFolderTitle = false
+        let hadPendingRefresh = pendingFolderRefresh
+        pendingFolderRefresh = false
         let nextName = editor.stringValue
         folderTitleEditor?.isHidden = true
         folderTitleButton?.isHidden = false
         let trimmed = nextName.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalName = trimmed.isEmpty ? AppFolder.defaultName : trimmed
         folderTitleButton?.title = finalName
+        let prevShown = shown
         editBlocks { renameFolder(to: finalName, in: $0, blockIndex: loc.blockIndex, target: loc.pinnedTarget) }
+        if hadPendingRefresh && shown == prevShown && folderPanel != nil {
+            refreshOpenFolderIfNeeded()
+        }
     }
 
     func openExpandedFolder(for loc: FolderLocation, anchorButton: BarButton, animate: Bool) {
@@ -1847,6 +1980,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             case extractOut
         }
         var outcome: FolderDragOutcome = .none
+        var baselineAreas: [AppsBlockDropArea] = []
+        var stickyOnto: StickyOntoTarget?
 
         fp.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { event, stop in
             guard let event else { return }
@@ -1856,8 +1991,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 if !started {
                     guard canDrag && isDragStart(from: startScreen, to: screenPos) else { return }
                     started = true
+                    self.suppressNextFolderToggle = nil
                     self.commitFolderTitleIfEditing()
                     self.isDragging = true
+                    baselineAreas = self.appsDropAreas()
                     button.tileView?.alphaValue = 0.3
                     let g = self.makeDragGhost(image: button.image, size: 48, badgeTitle: "폴더에서 빼기")
                     ghost = g
@@ -1868,16 +2005,22 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                     g.panel.setFrameOrigin(NSPoint(x: screenPos.x - g.panel.frame.width / 2, y: screenPos.y - 44))
                 }
                 if fp.frame.insetBy(dx: -12, dy: -12).contains(screenPos) {
+                    stickyOnto = nil
                     self.clearDropPlaceholder(animate: true)
                     self.clearHighlightedDropTarget()
                     ghost?.removeBadge.isHidden = true
                     ghost?.panel.alphaValue = 1
                     outcome = .reorderInFolder(beforeAppID: self.folderBeforeAppID(at: screenPos, excluding: button))
                 } else {
-                    let barDrop = classifyDrop(point: screenPos, barFrame: self.panel.frame,
-                                               appsBlocks: self.appsDropAreas(),
-                                               removable: false, position: self.config.appearance.position,
-                                               canFolderDrop: allowFolderOnto)
+                    let liveAreas = self.dropPlaceholder != nil ? self.appsDropAreas() : nil
+                    let classified = classifyDropWithBaseline(
+                        point: screenPos, barFrame: self.panel.frame,
+                        baselineBlocks: baselineAreas, liveBlocks: liveAreas, stickyOnto: stickyOnto,
+                        removable: false, position: self.config.appearance.position,
+                        canFolderDrop: allowFolderOnto
+                    )
+                    stickyOnto = classified.stickyOnto
+                    let barDrop = classified.result
                     switch barDrop {
                     case .move, .moveBeforeTarget, .onto:
                         self.applyBarDropVisualFeedback(barDrop, ghost: ghost)
@@ -1987,6 +2130,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func launchApp(_ sender: BarButton) {
+        if let running = runningApp(for: sender.appID), running.isHidden {
+            running.unhide()
+            running.activate(options: [.activateAllWindows])
+        }
         guard let url = sender.url else {
             NSWorkspace.shared.runningApplications.first { "pid:\($0.processIdentifier)" == sender.appID }?.activate()
             return
@@ -2514,7 +2661,33 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 }
 
 @MainActor extension AppDelegate: NSMenuDelegate {
+    private func makeAppContextMenuItem(_ entry: AppContextMenuEntry, appID: String, isPinned: Bool) -> NSMenuItem {
+        let selector: Selector = switch entry.action {
+        case .open: #selector(openContextApp(_:))
+        case .showInFinder: #selector(showContextAppInFinder(_:))
+        case .toggleKeepInDock: isPinned ? #selector(unpinContextApp(_:)) : #selector(pinContextApp(_:))
+        case .createFolder: #selector(createFolderForContextApp(_:))
+        case .extractFromFolder: #selector(extractContextAppFromFolder(_:))
+        case .hide: #selector(hideContextApp(_:))
+        case .unhide: #selector(unhideContextApp(_:))
+        case .hideOthers: #selector(hideOtherContextApps(_:))
+        case .quit: #selector(quitContextApp(_:))
+        case .forceQuit: #selector(forceQuitContextApp(_:))
+        }
+        let item = NSMenuItem(title: entry.title, action: selector, keyEquivalent: "")
+        item.target = self
+        item.representedObject = appID
+        item.state = entry.isChecked ? .on : .off
+        item.isEnabled = entry.isEnabled
+        if entry.isAlternate {
+            item.isAlternate = true
+            item.keyEquivalentModifierMask = [.option]
+        }
+        return item
+    }
+
     func menuNeedsUpdate(_ targetMenu: NSMenu) {
+        suppressNextFolderToggle = nil
         targetMenu.removeAllItems()
         if let folderMenu = targetMenu as? FolderIconMenu {
             let openItem = NSMenuItem(title: "폴더 열기", action: #selector(openContextFolder), keyEquivalent: "")
@@ -2524,54 +2697,34 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             targetMenu.addItem(.separator())
         }
         if let appItemMenu = targetMenu as? AppIconMenu {
-            if appItemMenu.inFolder != nil {
-                let extractItem = NSMenuItem(title: "폴더에서 빼기", action: #selector(extractContextAppFromFolder), keyEquivalent: "")
-                extractItem.target = self
-                extractItem.representedObject = appItemMenu.appID
-                extractItem.isEnabled = configError == nil
-                targetMenu.addItem(extractItem)
-                if canRemovePinnedApp(appItemMenu.appID) {
-                    let removeItem = NSMenuItem(title: "Dock 에서 삭제", action: #selector(unpinContextApp), keyEquivalent: "")
-                    removeItem.target = self
-                    removeItem.representedObject = appItemMenu.appID
-                    removeItem.isEnabled = configError == nil
-                    targetMenu.addItem(removeItem)
+            let running = runningApp(for: appItemMenu.appID)
+            let url = appURL(for: appItemMenu.appID)
+            let spec = appContextMenuSpec(
+                appID: appItemMenu.appID,
+                isPinned: appItemMenu.isPinned,
+                inFolder: appItemMenu.inFolder != nil,
+                isRunning: running != nil,
+                isHidden: running?.isHidden ?? false,
+                hasURL: url != nil,
+                configEditable: configError == nil
+            )
+            if !spec.options.isEmpty {
+                let optionsItem = NSMenuItem(title: "옵션", action: nil, keyEquivalent: "")
+                let optionsSubmenu = NSMenu(title: "옵션")
+                optionsSubmenu.autoenablesItems = false
+                for entry in spec.options {
+                    optionsSubmenu.addItem(makeAppContextMenuItem(entry, appID: appItemMenu.appID, isPinned: appItemMenu.isPinned))
                 }
-                targetMenu.addItem(.separator())
-            } else if !appItemMenu.isPinned && canPinApp(appItemMenu.appID) {
-                let item = NSMenuItem(title: "Dock 에 추가", action: #selector(pinContextApp), keyEquivalent: "")
-                item.target = self
-                item.representedObject = appItemMenu.appID
-                item.isEnabled = configError == nil
-                targetMenu.addItem(item)
-                if canPutAppInFolder(appItemMenu.appID) {
-                    let folderItem = NSMenuItem(title: "새 폴더에 넣기", action: #selector(createFolderForContextApp), keyEquivalent: "")
-                    folderItem.target = self
-                    folderItem.representedObject = appItemMenu.appID
-                    folderItem.isEnabled = configError == nil
-                    targetMenu.addItem(folderItem)
-                }
-                targetMenu.addItem(.separator())
-            } else if appItemMenu.isPinned {
-                var added = false
-                if canPutAppInFolder(appItemMenu.appID) {
-                    let folderItem = NSMenuItem(title: "새 폴더에 넣기", action: #selector(createFolderForContextApp), keyEquivalent: "")
-                    folderItem.target = self
-                    folderItem.representedObject = appItemMenu.appID
-                    folderItem.isEnabled = configError == nil
-                    targetMenu.addItem(folderItem)
-                    added = true
-                }
-                if canRemovePinnedApp(appItemMenu.appID) {
-                    let item = NSMenuItem(title: "Dock 에서 삭제", action: #selector(unpinContextApp), keyEquivalent: "")
-                    item.target = self
-                    item.representedObject = appItemMenu.appID
-                    item.isEnabled = configError == nil
-                    targetMenu.addItem(item)
-                    added = true
-                }
-                if added { targetMenu.addItem(.separator()) }
+                optionsItem.submenu = optionsSubmenu
+                targetMenu.addItem(optionsItem)
             }
+            if !spec.actions.isEmpty {
+                if !spec.options.isEmpty { targetMenu.addItem(.separator()) }
+                for entry in spec.actions {
+                    targetMenu.addItem(makeAppContextMenuItem(entry, appID: appItemMenu.appID, isPinned: appItemMenu.isPinned))
+                }
+            }
+            targetMenu.addItem(.separator())
         }
         if targetMenu === usageMenu && !providers.isEmpty {
             let hidden = Set(config.hiddenProviders)
