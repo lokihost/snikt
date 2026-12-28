@@ -17,19 +17,24 @@ func show(_ blocks: [Block], _ running: [String], needsUsage: Bool = false) -> [
 }
 let work = Block(type: .apps, title: " 일 ", apps: ["a", "b", "a", "missing"])
 let play = Block(type: .apps, title: "", apps: ["c"])
-check("설정 순서, apps 여러 개, 이름표, 중복·미설치 제외, running 은 나머지만",
+check("설정 순서, apps 여러 개, 이름표, 중복·미설치 제외, running 은 나머지만, trash 자동 추가",
       show([Block(type: .usage), work, Block(type: .running), play], ["c", "d", "b", "d"]) == [
     ShownBlock(type: .usage),
     ShownBlock(type: .apps, title: "일", apps: [AppEntry(id: "a", running: false), AppEntry(id: "b", running: true)]),
     ShownBlock(type: .running, apps: [AppEntry(id: "d", running: true)]),
     ShownBlock(type: .apps, apps: [AppEntry(id: "c", running: true)]),
+    ShownBlock(type: .trash),
 ])
-check("빈 블록은 안 그림", show([Block(type: .apps, title: "빈"), Block(type: .apps, apps: ["missing"]), play, Block(type: .running)], ["c"]).map(\.type) == [.apps])
+check("빈 블록은 안 그림", show([Block(type: .apps, title: "빈"), Block(type: .apps, apps: ["missing"]), play, Block(type: .running)], ["c"]).map(\.type) == [.apps, .trash])
 check("running·usage·trash 는 하나씩", show([Block(type: .running), Block(type: .usage), Block(type: .trash), Block(type: .running), Block(type: .usage), Block(type: .trash)], ["a"]).map(\.type) == [.running, .usage, .trash])
-check("기본 배치에는 trash 없음", !Config().blocks.contains(where: { $0.type == .trash }))
-check("그릴 것이 없으면 usage", show([], []).map(\.type) == [.usage])
-check("설정 오류 안내 자리", show([play], [], needsUsage: true).map(\.type) == [.apps, .usage]
-    && show([Block(type: .usage)], [], needsUsage: true).count == 1)
+check("기본 배치에 trash 가 맨 오른쪽에 포함됨", Config().blocks.last?.type == .trash)
+check("trash 배치: 없으면 맨 오른쪽, 있으면 지정 자리, 두 번 적히면 처음 자리만",
+      show([play, Block(type: .usage)], []).map(\.type) == [.apps, .usage, .trash]
+      && show([Block(type: .trash), play, Block(type: .usage)], []).map(\.type) == [.trash, .apps, .usage]
+      && show([play, Block(type: .trash), Block(type: .usage), Block(type: .trash)], []).map(\.type) == [.apps, .trash, .usage])
+check("그릴 것이 없으면 usage 와 trash", show([], []).map(\.type) == [.usage, .trash])
+check("설정 오류 안내 자리", show([play], [], needsUsage: true).map(\.type) == [.apps, .usage, .trash]
+    && show([Block(type: .usage)], [], needsUsage: true).map(\.type) == [.usage, .trash])
 
 // 배치
 let screen = CGRect(x: 0, y: 0, width: 1000, height: 800)

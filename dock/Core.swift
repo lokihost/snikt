@@ -17,6 +17,7 @@ struct Config: Codable, Equatable {
         Block(type: .apps, apps: ["com.apple.finder", "com.apple.Safari", "com.apple.systempreferences"]),
         Block(type: .running),
         Block(type: .usage),
+        Block(type: .trash),
     ]
     var usageCommand: [String] = []
     var icons: [String: String] = [:]  // provider → 아이콘 파일 경로
@@ -66,7 +67,8 @@ struct ShownBlock: Equatable {
 }
 
 /// 설정 순서대로 그릴 블록. 빈 블록은 뺀다. running 은 어느 apps 블록에도 없는 앱만 담고,
-/// running 과 usage 는 처음 것만 쓴다. 그릴 것이 없거나 needsUsage 면 안내를 보일 usage 를 붙인다.
+/// running·usage·trash 는 처음 것만 쓴다. 그릴 것이 없거나 needsUsage 면 안내를 보일 usage 를 붙이고,
+/// trash 는 설정에 없어도 항상 맨 오른쪽에 붙인다.
 func blocksToShow(_ blocks: [Block], running: [String], installed: (String) -> Bool, needsUsage: Bool = false) -> [ShownBlock] {
     let live = Set(running)
     let pinned = Set(blocks.filter { $0.type == .apps }.flatMap { $0.apps ?? [] })
@@ -91,6 +93,7 @@ func blocksToShow(_ blocks: [Block], running: [String], installed: (String) -> B
         }
     }
     if (needsUsage || shown.isEmpty) && !shown.contains(where: { $0.type == .usage }) { shown.append(ShownBlock(type: .usage)) }
+    if !shown.contains(where: { $0.type == .trash }) { shown.append(ShownBlock(type: .trash)) }
     return shown
 }
 

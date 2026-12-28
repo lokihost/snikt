@@ -52,7 +52,7 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
 - `apps`: 고른 앱 묶음. `apps` 에 번들 ID 를 적고, 이름표가 필요하면 `title` 을 적습니다. 여러 개 만들 수 있습니다. 설치되지 않은 앱은 건너뜁니다.
 - `running`: 어느 `apps` 블록에도 없는 실행 중 앱. 하나만 그립니다.
 - `usage`: AI 사용량. 하나만 그립니다.
-- `trash`: 휴지통 아이콘. 누르면 Finder 로 휴지통을 엽니다. 기본 배치에는 들어 있지 않으므로 필요할 때 `blocks` 에 `{"type": "trash"}` 를 추가합니다.
+- `trash`: 휴지통 아이콘. 누르면 Finder 로 휴지통을 엽니다. `blocks` 에 적지 않아도 기본으로 막대 맨 오른쪽에 항상 보이며, 위치를 옮기고 싶을 때만 원하는 자리에 `{"type": "trash"}` 를 적습니다(하나만 표시).
 
 앱의 번들 ID 는 `mdls -name kMDItemCFBundleIdentifier /Applications/앱이름.app` 으로 볼 수 있습니다.
 
