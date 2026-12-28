@@ -833,6 +833,333 @@ func edgeOffsetRect(_ frame: CGRect, toward position: DockPosition, distance: CG
     }
 }
 
+// MARK: 앱 서랍 (전체 화면 격자 · 검색 · 정리 · drawer.json)
+
+struct DrawerAppInfo: Equatable, Sendable {
+    let bundleID: String
+    let name: String
+    let searchTerms: [String]
+    let url: URL
+
+    init(bundleID: String, name: String, searchTerms: [String]? = nil, url: URL) {
+        self.bundleID = bundleID
+        self.name = name
+        if let searchTerms {
+            self.searchTerms = searchTerms
+        } else {
+            let stem = url.deletingPathExtension().lastPathComponent
+            self.searchTerms = stem.caseInsensitiveCompare(name) == .orderedSame ? [name] : [name, stem]
+        }
+        self.url = url
+    }
+}
+
+func defaultDrawerSearchRoots(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> [URL] {
+    [
+        URL(fileURLWithPath: "/Applications"),
+        URL(fileURLWithPath: "/System/Applications"),
+        homeDirectory.appendingPathComponent("Applications"),
+    ]
+}
+
+/// 지정한 루트 폴더와 그 바로 아래(1단계) 하위 폴더에서 .app 을 수집한다. 같은 번들 ID 는 첫 항목만 남긴다.
+func discoverDrawerApps(roots: [URL],
+                        inspectBundle: (URL) -> (bundleID: String, name: String, rawName: String)?) -> [DrawerAppInfo] {
+    let fm = FileManager.default
+    var seen = Set<String>()
+    var found: [DrawerAppInfo] = []
+
+    func collectApp(at url: URL) {
+        guard let info = inspectBundle(url), !info.bundleID.isEmpty, seen.insert(info.bundleID).inserted else { return }
+        var terms = [info.name]
+        if info.rawName.caseInsensitiveCompare(info.name) != .orderedSame {
+            terms.append(info.rawName)
+        }
+        found.append(DrawerAppInfo(bundleID: info.bundleID, name: info.name, searchTerms: terms, url: url))
+    }
+
+    for root in roots {
+        guard let entries = try? fm.contentsOfDirectory(at: root,
+                                                        includingPropertiesForKeys: [.isDirectoryKey],
+                                                        options: [.skipsHiddenFiles]) else { continue }
+        let sortedEntries = entries.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        var subdirs: [URL] = []
+        for entry in sortedEntries {
+            if entry.pathExtension.lowercased() == "app" {
+                collectApp(at: entry)
+            } else if (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                subdirs.append(entry)
+            }
+        }
+        for sub in subdirs {
+            guard let children = try? fm.contentsOfDirectory(at: sub,
+                                                             includingPropertiesForKeys: nil,
+                                                             options: [.skipsHiddenFiles]) else { continue }
+            let sortedChildren = children.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            for child in sortedChildren where child.pathExtension.lowercased() == "app" {
+                collectApp(at: child)
+            }
+        }
+    }
+
+    return found.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+}
+
+func discoverDrawerApps(roots: [URL] = defaultDrawerSearchRoots()) -> [DrawerAppInfo] {
+    discoverDrawerApps(roots: roots) { url in
+        guard let bundle = Bundle(url: url),
+              let bid = bundle.bundleIdentifier, !bid.isEmpty else { return nil }
+        let rawStem = url.deletingPathExtension().lastPathComponent
+        var display = FileManager.default.displayName(atPath: url.path)
+        if display.lowercased().hasSuffix(".app") {
+            display = String(display.dropLast(4))
+        }
+        if display.isEmpty { display = rawStem }
+        return (bid, display, rawStem)
+    }
+}
+
+struct DrawerConfig: Codable, Equatable, Sendable {
+    var items: [PinnedItem] = []
+
+    /// 파일이 없으면 nil 을 돌려주고, 깨진 파일은 덮어쓰지 않고 오류를 던진다.
+    static func load(from url: URL) throws -> DrawerConfig? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let data = try Data(contentsOf: url)
+        return try JSONDecoder().decode(DrawerConfig.self, from: data)
+    }
+
+    /// 기존 파일이 있을 때 먼저 해석해 깨진 파일이면 덮어쓰지 않고 중단한다. 최상위 모르는 키는 보존한다.
+    static func save(items: [PinnedItem], to url: URL) throws {
+        var raw: [String: Any] = [:]
+        if FileManager.default.fileExists(atPath: url.path) {
+            let existingData = try Data(contentsOf: url)
+            _ = try JSONDecoder().decode(DrawerConfig.self, from: existingData)
+            guard let existingObj = try JSONSerialization.jsonObject(with: existingData) as? [String: Any] else {
+                throw Failure("서랍 설정 최상위가 JSON 객체가 아닙니다.")
+            }
+            raw = existingObj
+        }
+        let encodedItems = try JSONEncoder().encode(items)
+        raw["items"] = try JSONSerialization.jsonObject(with: encodedItems)
+        let out = try JSONSerialization.data(withJSONObject: raw, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try out.write(to: url, options: .atomic)
+    }
+}
+
+/// 저장된 서랍 순서와 현재 설치된 앱 목록을 맞춘다.
+/// 빠진 앱은 걸러내고(폴더에 1개 남으면 폴더 해제, 0개면 제거), 새로 설치된 앱은 끝에 붙인다.
+func reconciledDrawerItems(saved: [PinnedItem], discoveredIDs: [String]) -> [PinnedItem] {
+    let available = Set(discoveredIDs)
+    var placed = Set<String>()
+    var result: [PinnedItem] = []
+
+    for item in saved {
+        switch item {
+        case .app(let id):
+            if available.contains(id), placed.insert(id).inserted {
+                result.append(.app(id))
+            }
+        case .folder(var folder):
+            folder.apps = folder.apps.filter { available.contains($0) && placed.insert($0).inserted }
+            if let resolved = dissolvedFolderItem(folder) {
+                result.append(resolved)
+            }
+        }
+    }
+
+    for id in discoveredIDs where placed.insert(id).inserted {
+        result.append(.app(id))
+    }
+    return result
+}
+
+struct DrawerGridMetrics: Equatable, Sendable {
+    static let maxColumns = 7
+    static let maxRows = 5
+
+    let columns: Int
+    let rows: Int
+    let cellSize: CGSize
+    let gridOrigin: CGPoint
+    let gridSize: CGSize
+
+    var pageCapacity: Int { columns * rows }
+}
+
+/// 기본 7열 × 5행이며, 화면이 작으면 들어갈 수 있도록 열·행 수를 줄인다.
+func drawerGridMetrics(screenSize: CGSize,
+                       topInset: CGFloat = 108,
+                       bottomInset: CGFloat = 112,
+                       sideInset: CGFloat = 72) -> DrawerGridMetrics {
+    let minCellW: CGFloat = 132
+    let minCellH: CGFloat = 118
+    let usableW = max(minCellW * 3, screenSize.width - sideInset * 2)
+    let usableH = max(minCellH * 2, screenSize.height - topInset - bottomInset)
+
+    let columns = min(DrawerGridMetrics.maxColumns, max(3, Int((usableW / minCellW).rounded(.down))))
+    let rows = min(DrawerGridMetrics.maxRows, max(2, Int((usableH / minCellH).rounded(.down))))
+
+    let maxGridW = min(usableW, CGFloat(columns) * 168)
+    let maxGridH = min(usableH, CGFloat(rows) * 146)
+    let cellW = (maxGridW / CGFloat(columns)).rounded(.down)
+    let cellH = (maxGridH / CGFloat(rows)).rounded(.down)
+    let gridW = cellW * CGFloat(columns)
+    let gridH = cellH * CGFloat(rows)
+    let originX = ((screenSize.width - gridW) / 2).rounded()
+    let originY = (topInset + (usableH - gridH) / 2).rounded()
+
+    return DrawerGridMetrics(
+        columns: columns,
+        rows: rows,
+        cellSize: CGSize(width: cellW, height: cellH),
+        gridOrigin: CGPoint(x: originX, y: originY),
+        gridSize: CGSize(width: gridW, height: gridH)
+    )
+}
+
+/// flipped 좌표계(원점 왼쪽 위) 기준 한 쪽 안 슬롯의 셀 사각형.
+func drawerCellFrame(slotIndex: Int, metrics: DrawerGridMetrics) -> CGRect {
+    let col = slotIndex % metrics.columns
+    let row = slotIndex / metrics.columns
+    return CGRect(
+        x: metrics.gridOrigin.x + CGFloat(col) * metrics.cellSize.width,
+        y: metrics.gridOrigin.y + CGFloat(row) * metrics.cellSize.height,
+        width: metrics.cellSize.width,
+        height: metrics.cellSize.height
+    )
+}
+
+/// 항목을 한 쪽 용량(열 × 행) 단위로 나눈다. 비어 있어도 빈 첫 쪽 1개는 유지한다.
+func paginateDrawerItems<T>(_ items: [T], pageCapacity: Int) -> [[T]] {
+    let cap = max(1, pageCapacity)
+    guard !items.isEmpty else { return [[]] }
+    var pages: [[T]] = []
+    var index = 0
+    while index < items.count {
+        let end = min(items.count, index + cap)
+        pages.append(Array(items[index..<end]))
+        index = end
+    }
+    return pages
+}
+
+/// 검색어 부분 일치(대소문자·발음 구별 기호 무시). 서랍 배치 순서를 유지하며 폴더 안 앱도 함께 검색한다.
+func filterDrawerApps(items: [PinnedItem], catalog: [String: DrawerAppInfo], query: String) -> [DrawerAppInfo] {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return [] }
+    var orderedIDs: [String] = []
+    for item in items {
+        switch item {
+        case .app(let id): orderedIDs.append(id)
+        case .folder(let folder): orderedIDs.append(contentsOf: folder.apps)
+        }
+    }
+    return orderedIDs.compactMap { catalog[$0] }.filter { info in
+        info.searchTerms.contains {
+            $0.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        }
+    }
+}
+
+enum DrawerDropAction: Equatable, Sendable {
+    case reorder(toGlobalIndex: Int)
+    case intoFolder(targetGlobalIndex: Int)
+}
+
+/// 서랍 한 쪽(flipped 좌표)에서 포인터 위치로 아이콘 위(중심 50% 폴더 만들기·넣기)와 사이(순서 이동)를 판정한다.
+func classifyDrawerDrop(flippedPoint: CGPoint,
+                        pageIndex: Int,
+                        pageItemCount: Int,
+                        totalItemCount: Int,
+                        metrics: DrawerGridMetrics,
+                        draggedGlobalIndex: Int,
+                        iconLength: CGFloat = 64,
+                        canAcceptFolderDrop: (Int) -> Bool) -> DrawerDropAction {
+    let pageStart = pageIndex * metrics.pageCapacity
+    for slot in 0..<pageItemCount {
+        let globalIdx = pageStart + slot
+        let cell = drawerCellFrame(slotIndex: slot, metrics: metrics)
+        let iconCenter = CGPoint(x: cell.midX, y: cell.minY + iconLength / 2 + 12)
+        if globalIdx != draggedGlobalIndex,
+           canAcceptFolderDrop(globalIdx),
+           isInsideIconCenterHalf(coord: flippedPoint.x, mid: iconCenter.x, length: iconLength),
+           isInsideIconCenterHalf(coord: flippedPoint.y, mid: iconCenter.y, length: iconLength) {
+            return .intoFolder(targetGlobalIndex: globalIdx)
+        }
+    }
+
+    for slot in 0..<pageItemCount {
+        let cell = drawerCellFrame(slotIndex: slot, metrics: metrics)
+        if flippedPoint.y < cell.minY {
+            return .reorder(toGlobalIndex: min(totalItemCount - 1, pageStart + slot))
+        }
+        if flippedPoint.y <= cell.maxY && flippedPoint.x < cell.midX {
+            return .reorder(toGlobalIndex: min(totalItemCount - 1, pageStart + slot))
+        }
+    }
+    let endOfPage = min(max(0, totalItemCount - 1), pageStart + max(0, pageItemCount - 1))
+    return .reorder(toGlobalIndex: endOfPage)
+}
+
+func applyDrawerReorder(items: [PinnedItem], from sourceIndex: Int, to destinationIndex: Int) -> [PinnedItem] {
+    guard items.indices.contains(sourceIndex), !items.isEmpty else { return items }
+    let clampedDest = min(max(0, destinationIndex), items.count - 1)
+    guard sourceIndex != clampedDest else { return items }
+    var next = items
+    let moved = next.remove(at: sourceIndex)
+    next.insert(moved, at: clampedDest)
+    return next
+}
+
+/// 서랍에서 앱을 다른 앱이나 폴더 위에 놓아 폴더를 만들거나 추가한다(폴더를 다른 항목 위에 놓는 중첩은 거부).
+func applyDrawerFolderDrop(items: [PinnedItem], draggedIndex: Int, onto targetIndex: Int) -> [PinnedItem] {
+    guard items.indices.contains(draggedIndex),
+          items.indices.contains(targetIndex),
+          draggedIndex != targetIndex,
+          case .app(let draggedID) = items[draggedIndex] else { return items }
+
+    var next = items
+    switch next[targetIndex] {
+    case .app(let targetID):
+        guard targetID != draggedID else { return items }
+        next[targetIndex] = .folder(AppFolder(name: AppFolder.defaultName, apps: [targetID, draggedID]))
+        next.remove(at: draggedIndex)
+        return next
+    case .folder(var folder):
+        if !folder.apps.contains(draggedID) {
+            folder.apps.append(draggedID)
+        }
+        next[targetIndex] = .folder(folder)
+        next.remove(at: draggedIndex)
+        return next
+    }
+}
+
+/// 서랍 폴더에서 앱을 바깥(폴더 바로 뒤)으로 빼고, 1개만 남으면 폴더를 해제한다.
+func extractAppFromDrawerFolder(appID: String, folderIndex: Int, in items: [PinnedItem]) -> [PinnedItem] {
+    guard items.indices.contains(folderIndex),
+          case .folder(var folder) = items[folderIndex],
+          folder.apps.contains(appID) else { return items }
+    var next = items
+    folder.apps.removeAll { $0 == appID }
+    if let kept = dissolvedFolderItem(folder) {
+        next[folderIndex] = kept
+        next.insert(.app(appID), at: folderIndex + 1)
+    } else {
+        next[folderIndex] = .app(appID)
+    }
+    return next
+}
+
+/// 끌기 중 화면 좌·우 끝 문턱에 닿았을 때 넘어갈 쪽 번호(넘어갈 수 없으면 nil).
+func drawerEdgePageTurn(x: CGFloat, screenWidth: CGFloat, currentPage: Int, pageCount: Int, edgeMargin: CGFloat = 56) -> Int? {
+    if x < edgeMargin && currentPage > 0 { return currentPage - 1 }
+    if x > screenWidth - edgeMargin && currentPage + 1 < pageCount { return currentPage + 1 }
+    return nil
+}
+
 /// 펼친 폴더 판의 5열 격자 크기, 화면 높이 60% 초과 시 스크롤 여부, 화면 안쪽 원점을 계산한다.
 func folderPanelLayout(itemCount: Int, screen: CGRect, visible: CGRect,
                        anchorRect: CGRect, barFrame: CGRect, position: DockPosition,

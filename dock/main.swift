@@ -369,6 +369,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     let supportDir: URL
     let configURL: URL
+    let drawerURL: URL
     let dockController: SystemDockController
     var config = Config()
     var configError: String?
@@ -388,6 +389,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     let usageMenu = NSMenu()
     var shown: [ShownBlock] = []
     var renderedPosition: DockPosition = .bottom
+    var drawerPlate: BlockPlateView?
+    weak var drawerBarButton: BarButton?
+    lazy var appDrawer = AppDrawerController(delegate: self)
     var appsBlockRows: [Int: (glass: BlockPlateView, row: NSStackView, hasTitle: Bool)] = [:]
     var isDragging = false
     var isExternalDragging = false
@@ -425,6 +429,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             ?? URL.applicationSupportDirectory.appending(path: "DockLab")
         supportDir = dir
         configURL = dir.appending(path: "config.json")
+        drawerURL = dir.appending(path: "drawer.json")
         dockController = SystemDockController(restoreURL: dir.appending(path: "dock-restore.json"))
         super.init()
         installSignalHandlers()
@@ -483,7 +488,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         panel.contentView = glassContainer
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.level = .floating
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
         panel.allowsToolTipsWhenApplicationIsInactive = true
@@ -614,20 +619,32 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let blocks = blocksToShow(config.blocks, running: order, installed: {
             NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil
         }, needsUsage: configError != nil, includeEmptyApps: isDragging || isExternalDragging)
-        guard orientationChanged || blocks != shown else { return }
+        let needsInitialDrawer = drawerPlate == nil
+        guard needsInitialDrawer || orientationChanged || blocks != shown else { return }
 
-        // 방향이 같으면 바뀐 블록만 새로 만든다. 방향이 바뀌었으면 블록 배치를 새로 짠다.
-        var old = orientationChanged ? [] : Array(zip(shown, bar.arrangedSubviews))
         if orientationChanged {
             bar.arrangedSubviews.forEach { $0.removeFromSuperview() }
+            drawerPlate = nil
         }
+        if drawerPlate == nil {
+            let plate = makeDrawerBlockView(position: position)
+            drawerPlate = plate
+            bar.insertArrangedSubview(plate, at: 0)
+        }
+
+        // 방향이 같으면 바뀐 블록만 새로 만든다(맨 앞 0번 앱 서랍 칸은 고정).
+        let currentBlockViews = Array(bar.arrangedSubviews.dropFirst(1))
+        var old = (orientationChanged || needsInitialDrawer) ? [] : Array(zip(shown, currentBlockViews))
         let views = blocks.map { block in
             if let index = old.firstIndex(where: { $0.0 == block }) { return old.remove(at: index).1 }
             return blockView(block, running: running, position: position)
         }
         old.forEach { $0.1.removeFromSuperview() }
-        for (index, view) in views.enumerated() where index >= bar.arrangedSubviews.count || bar.arrangedSubviews[index] !== view {
-            bar.insertArrangedSubview(view, at: index)
+        for (index, view) in views.enumerated() {
+            let barIndex = index + 1
+            if barIndex >= bar.arrangedSubviews.count || bar.arrangedSubviews[barIndex] !== view {
+                bar.insertArrangedSubview(view, at: barIndex)
+            }
         }
         appsBlockRows = [:]
         for (block, view) in zip(blocks, views) where block.type == .apps {
@@ -639,6 +656,88 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         renderedPosition = position
         layoutBar()
         refreshOpenFolderIfNeeded()
+    }
+
+    func makeAppDrawerIcon() -> NSImage {
+        NSImage(size: NSSize(width: 96, height: 96), flipped: true) { rect in
+            let box = rect.insetBy(dx: 6, dy: 6)
+            let tilePath = NSBezierPath(roundedRect: box, xRadius: 20, yRadius: 20)
+            let topColor = NSColor(calibratedRed: 0.24, green: 0.42, blue: 0.86, alpha: 0.96)
+            let bottomColor = NSColor(calibratedRed: 0.14, green: 0.22, blue: 0.56, alpha: 0.96)
+            if let gradient = NSGradient(starting: topColor, ending: bottomColor) {
+                gradient.draw(in: tilePath, angle: 90)
+            } else {
+                topColor.setFill()
+                tilePath.fill()
+            }
+            NSColor.white.withAlphaComponent(0.26).setStroke()
+            tilePath.lineWidth = 1.5
+            tilePath.stroke()
+
+            let pad: CGFloat = 22
+            let gap: CGFloat = 7
+            let cell = (rect.width - pad * 2 - gap * 2) / 3
+            let palette: [NSColor] = [
+                NSColor.white.withAlphaComponent(0.95),
+                NSColor(calibratedRed: 0.72, green: 0.90, blue: 1.0, alpha: 0.95),
+                NSColor(calibratedRed: 0.80, green: 0.82, blue: 1.0, alpha: 0.95),
+            ]
+            for row in 0..<3 {
+                for col in 0..<3 {
+                    let dotRect = NSRect(
+                        x: pad + CGFloat(col) * (cell + gap),
+                        y: pad + CGFloat(row) * (cell + gap),
+                        width: cell,
+                        height: cell
+                    )
+                    palette[(row + col) % palette.count].setFill()
+                    NSBezierPath(roundedRect: dotRect, xRadius: 4, yRadius: 4).fill()
+                }
+            }
+            return true
+        }
+    }
+
+    func makeDrawerBlockView(position: DockPosition) -> BlockPlateView {
+        let isVertical = position.isVertical
+        let button = BarButton(title: "", target: self, action: #selector(toggleAppDrawer))
+        button.isBordered = false
+        button.image = makeAppDrawerIcon()
+        button.imagePosition = .imageOnly
+        button.imageScaling = .scaleProportionallyUpOrDown
+        button.toolTip = "앱 서랍"
+        button.menu = menu
+        button.setAccessibilityLabel("앱 서랍")
+        let width = button.widthAnchor.constraint(equalToConstant: config.appearance.iconSize)
+        iconWidths.add(width)
+        width.isActive = true
+        button.heightAnchor.constraint(equalTo: button.widthAnchor).isActive = true
+        drawerBarButton = button
+
+        let tileView = makeTileContainer(button: button, running: false, position: position)
+        button.tileView = tileView
+        let row = stack([tileView], isVertical ? .vertical : .horizontal, spacing: 6, align: isVertical ? .centerX : .centerY)
+        let plate = BlockPlateView(content: row, isVertical: isVertical, isEmptyApps: false, opacity: config.appearance.opacity)
+        plate.menu = menu
+        return plate
+    }
+
+    @objc func toggleAppDrawer() {
+        if popover.isShown { popover.performClose(nil) }
+        closeExpandedFolder(animate: false)
+        appDrawer.toggle()
+    }
+
+    func pinAppFromDrawer(_ bundleID: String) {
+        guard configError == nil, canPinApp(bundleID) else { return }
+        editBlocks { pinApp(bundleID, into: $0) }
+    }
+
+    func launchAppFromDrawer(bundleID: String, url: URL) {
+        appDrawer.close(animate: true)
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            if let error { NSLog("앱을 열지 못함: %@", error.localizedDescription) }
+        }
     }
 
     /// 블록은 모두 같은 두께·같은 모양의 판이다.
@@ -1346,6 +1445,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func toggleExpandedFolder(for loc: FolderLocation, anchorButton: BarButton) {
+        if appDrawer.isOpen { appDrawer.close(animate: true) }
         if openFolderLocation == loc, folderPanel != nil {
             closeExpandedFolder()
         } else {
@@ -1882,6 +1982,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     /// 실행과 전환이 같은 길: 실행 중이면 앞으로 나오고 닫히거나 최소화된 창도 다시 열린다(다시 열기 이벤트).
     @objc func openApp(_ sender: BarButton) {
+        if appDrawer.isOpen { appDrawer.close(animate: true) }
         let wasRunning = isAppCurrentlyRunning(sender.appID)
         playLaunchBounce(on: sender, alreadyRunning: wasRunning)
         launchApp(sender)
@@ -2033,6 +2134,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     // MARK: 팝오버
 
     @objc func togglePopover() {
+        if appDrawer.isOpen { appDrawer.close(animate: true) }
         if popover.isShown { return popover.performClose(nil) }
         popover.contentViewController = popoverContent()
         let edge = NSRectEdge(rectEdge: inwardRectEdge(for: config.appearance.position, isFlipped: usageButton.isFlipped))
@@ -2575,6 +2677,1017 @@ final class FlippedDocumentView: NSView {
             return true
         }
         return false
+    }
+}
+
+// MARK: 전체 화면 격자형 앱 서랍
+
+final class DrawerPanel: NSPanel {
+    var onEscape: (() -> Void)?
+    var onArrowPage: ((Int) -> Void)?
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscape?()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 53:
+            onEscape?()
+        case 123:
+            onArrowPage?(-1)
+        case 124:
+            onArrowPage?(1)
+        default:
+            super.keyDown(with: event)
+        }
+    }
+}
+
+final class DrawerSurfaceView: NSView {
+    var onBackgroundClick: ((NSPoint) -> Void)?
+    var onHorizontalScroll: ((NSEvent) -> Void)?
+
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        onBackgroundClick?(local)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        onHorizontalScroll?(event)
+    }
+}
+
+final class DrawerItemMenu: NSMenu {
+    let appID: String
+    let inFolderIndex: Int?
+    init(appID: String, inFolderIndex: Int? = nil) {
+        self.appID = appID
+        self.inFolderIndex = inFolderIndex
+        super.init(title: "")
+        autoenablesItems = false
+    }
+    required init(coder: NSCoder) { fatalError() }
+}
+
+final class DrawerSearchIconView: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        let color = NSColor.secondaryLabelColor
+        color.setStroke()
+        let ring = NSBezierPath(ovalIn: NSRect(x: 3, y: 5, width: 10, height: 10))
+        ring.lineWidth = 1.6
+        ring.stroke()
+        let handle = NSBezierPath()
+        handle.move(to: NSPoint(x: 11.5, y: 6.5))
+        handle.line(to: NSPoint(x: 15.5, y: 2.5))
+        handle.lineWidth = 1.6
+        handle.lineCapStyle = .round
+        handle.stroke()
+    }
+}
+
+@MainActor final class AppDrawerController: NSObject, NSTextFieldDelegate, NSMenuDelegate {
+    unowned let delegate: AppDelegate
+
+    var window: DrawerPanel?
+    var rootView: DrawerSurfaceView?
+    var viewportView: FlippedDocumentView?
+    var pagesStripView: FlippedDocumentView?
+    var searchPillView: NSView?
+    var searchField: NSTextField?
+    var dotsContainer: NSStackView?
+
+    var catalog: [String: DrawerAppInfo] = [:]
+    var items: [PinnedItem] = []
+    var drawerFileBroken = false
+    var currentPage = 0
+    var pageCount = 1
+    var searchQuery = ""
+    var searchResults: [DrawerAppInfo] = []
+    var gridMetrics = drawerGridMetrics(screenSize: CGSize(width: 1440, height: 900))
+
+    var pageTileButtons: [[BarButton]] = []
+    weak var highlightedTileButton: BarButton?
+    var swipeAccumulatedX: CGFloat = 0
+    var isTrackpadSwiping = false
+    var lastDiscreteWheelTime: TimeInterval = 0
+
+    var openFolderGlobalIndex: Int?
+    var folderOverlayCard: NSView?
+    var folderTitleButton: NSButton?
+    var folderTitleEditor: NSTextField?
+    var isEditingFolderTitle = false
+    var cancelledFolderRename = false
+
+    var globalClickMonitor: Any?
+
+    var isOpen: Bool { window != nil }
+
+    init(delegate: AppDelegate) {
+        self.delegate = delegate
+        super.init()
+    }
+
+    func toggle() {
+        if isOpen {
+            close(animate: true)
+        } else {
+            open(animate: true)
+        }
+    }
+
+    func reloadAppsAndLayout() {
+        let discovered = discoverDrawerApps()
+        catalog = Dictionary(uniqueKeysWithValues: discovered.map { ($0.bundleID, $0) })
+        let discoveredIDs = discovered.map(\.bundleID)
+
+        do {
+            if let saved = try DrawerConfig.load(from: delegate.drawerURL) {
+                let reconciled = reconciledDrawerItems(saved: saved.items, discoveredIDs: discoveredIDs)
+                items = reconciled
+                drawerFileBroken = false
+                if reconciled != saved.items {
+                    try? DrawerConfig.save(items: reconciled, to: delegate.drawerURL)
+                }
+            } else {
+                items = reconciledDrawerItems(saved: [], discoveredIDs: discoveredIDs)
+                drawerFileBroken = false
+                try? DrawerConfig.save(items: items, to: delegate.drawerURL)
+            }
+        } catch {
+            drawerFileBroken = true
+            if items.isEmpty {
+                items = reconciledDrawerItems(saved: [], discoveredIDs: discoveredIDs)
+            } else {
+                items = reconciledDrawerItems(saved: items, discoveredIDs: discoveredIDs)
+            }
+            NSLog("drawer.json 읽기 오류(덮어쓰지 않음): %@", error.localizedDescription)
+        }
+    }
+
+    func saveLayoutIfPossible(_ nextItems: [PinnedItem]) {
+        items = nextItems
+        guard !drawerFileBroken else { return }
+        do {
+            try DrawerConfig.save(items: nextItems, to: delegate.drawerURL)
+        } catch {
+            drawerFileBroken = true
+            delegate.reportError("앱 서랍 배치 저장 실패", error)
+        }
+    }
+
+    func open(animate: Bool) {
+        guard let screen = NSScreen.screens.first else { return }
+        close(animate: false)
+        reloadAppsAndLayout()
+        searchQuery = ""
+        searchResults = []
+        currentPage = 0
+
+        let screenRect = screen.frame
+        let menuBarInset = max(28, screenRect.maxY - screen.visibleFrame.maxY)
+        let dockPos = delegate.config.appearance.position
+        let barSize = delegate.panel.frame.size
+        let topInset = menuBarInset + 84
+        let bottomInset: CGFloat = dockPos == .bottom ? max(112, barSize.height + 64) : 96
+        let sideInset: CGFloat = dockPos.isVertical ? max(96, barSize.width + 52) : 72
+        gridMetrics = drawerGridMetrics(screenSize: screenRect.size,
+                                        topInset: topInset,
+                                        bottomInset: bottomInset,
+                                        sideInset: sideInset)
+
+        let panel = DrawerPanel(contentRect: screenRect,
+                                styleMask: [.borderless, .nonactivatingPanel],
+                                backing: .buffered,
+                                defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
+        panel.title = "앱 서랍"
+        panel.onEscape = { [weak self] in self?.handleEscape() }
+        panel.onArrowPage = { [weak self] delta in self?.stepPage(by: delta) }
+
+        let surface = DrawerSurfaceView(frame: NSRect(origin: .zero, size: screenRect.size))
+        surface.wantsLayer = true
+
+        let blur = NSVisualEffectView(frame: surface.bounds)
+        blur.autoresizingMask = [.width, .height]
+        blur.blendingMode = .behindWindow
+        blur.material = .fullScreenUI
+        blur.state = .active
+        surface.addSubview(blur)
+
+        let scrim = NSView(frame: surface.bounds)
+        scrim.autoresizingMask = [.width, .height]
+        scrim.wantsLayer = true
+        scrim.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.22).cgColor
+        surface.addSubview(scrim)
+
+        let viewport = FlippedDocumentView(frame: surface.bounds)
+        viewport.wantsLayer = true
+        viewport.clipsToBounds = true
+        surface.addSubview(viewport)
+
+        let strip = FlippedDocumentView(frame: surface.bounds)
+        strip.wantsLayer = true
+        viewport.addSubview(strip)
+
+        // 위 가운데 검색 칸
+        let pillW: CGFloat = 280
+        let pillH: CGFloat = 38
+        let pillFrame = NSRect(x: ((screenRect.width - pillW) / 2).rounded(),
+                               y: menuBarInset + 24,
+                               width: pillW,
+                               height: pillH)
+        let pillHolder = NSView(frame: pillFrame)
+        pillHolder.wantsLayer = true
+        let pillGlass = NSGlassEffectView(frame: NSRect(origin: .zero, size: pillFrame.size))
+        pillGlass.style = .regular
+        pillGlass.cornerRadius = pillH / 2
+        pillHolder.addSubview(pillGlass)
+
+        let magIcon = DrawerSearchIconView(frame: NSRect(x: 14, y: 10, width: 18, height: 18))
+        pillHolder.addSubview(magIcon)
+
+        let field = NSTextField(frame: NSRect(x: 36, y: 7, width: pillW - 50, height: 24))
+        field.placeholderString = "앱 서랍 검색"
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = .systemFont(ofSize: 14, weight: .regular)
+        field.textColor = .labelColor
+        field.delegate = self
+        field.setAccessibilityLabel("앱 서랍 검색")
+        pillHolder.addSubview(field)
+        surface.addSubview(pillHolder)
+
+        // 아래 가운데 쪽 점
+        let dots = stack([], .horizontal, spacing: 10, align: .centerY)
+        dots.wantsLayer = true
+        surface.addSubview(dots)
+
+        surface.onBackgroundClick = { [weak self] pt in
+            self?.handleBackgroundClick(at: pt)
+        }
+        surface.onHorizontalScroll = { [weak self] event in
+            self?.handleScrollWheel(event)
+        }
+
+        panel.contentView = surface
+        self.window = panel
+        self.rootView = surface
+        self.viewportView = viewport
+        self.pagesStripView = strip
+        self.searchPillView = pillHolder
+        self.searchField = field
+        self.dotsContainer = dots
+
+        rebuildPages(keepCurrentPage: false)
+        installMonitors()
+
+        panel.alphaValue = 1
+        panel.setFrame(screenRect, display: true)
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(field)
+    }
+
+    func close(animate: Bool) {
+        commitDrawerFolderTitleIfEditing()
+        closeDrawerFolderOverlay()
+        removeMonitors()
+        guard let closing = window else { return }
+        window = nil
+        rootView = nil
+        viewportView = nil
+        pagesStripView = nil
+        searchPillView = nil
+        searchField = nil
+        dotsContainer = nil
+        pageTileButtons = []
+        highlightedTileButton = nil
+        closing.orderOut(nil)
+    }
+
+    func installMonitors() {
+        removeMonitors()
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.close(animate: true)
+            }
+        }
+    }
+
+    func removeMonitors() {
+        if let globalClickMonitor { NSEvent.removeMonitor(globalClickMonitor) }
+        globalClickMonitor = nil
+    }
+
+    func handleEscape() {
+        if folderOverlayCard != nil {
+            cancelledFolderRename = true
+            closeDrawerFolderOverlay()
+            if let field = searchField { window?.makeFirstResponder(field) }
+            return
+        }
+        close(animate: true)
+    }
+
+    func handleBackgroundClick(at flippedPoint: NSPoint) {
+        if let card = folderOverlayCard {
+            if !card.frame.contains(flippedPoint) {
+                commitDrawerFolderTitleIfEditing()
+                closeDrawerFolderOverlay()
+            }
+            return
+        }
+        if let pill = searchPillView, pill.frame.contains(flippedPoint) { return }
+        if let dots = dotsContainer, dots.frame.insetBy(dx: -12, dy: -12).contains(flippedPoint) { return }
+        close(animate: true)
+    }
+
+    // MARK: 쪽 구성·검색·이동
+
+    var isSearching: Bool {
+        !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func rebuildPages(keepCurrentPage: Bool, previewItems: [PinnedItem]? = nil) {
+        guard let viewport = viewportView, let strip = pagesStripView, let surface = rootView else { return }
+        let vw = viewport.bounds.width
+        let vh = viewport.bounds.height
+
+        let displayItems: [PinnedItem]
+        if isSearching {
+            searchResults = filterDrawerApps(items: items, catalog: catalog, query: searchQuery)
+            displayItems = searchResults.map { .app($0.bundleID) }
+        } else {
+            searchResults = []
+            displayItems = previewItems ?? items
+        }
+
+        let pages = paginateDrawerItems(displayItems, pageCapacity: gridMetrics.pageCapacity)
+        pageCount = max(1, pages.count)
+        if keepCurrentPage {
+            currentPage = min(max(0, currentPage), pageCount - 1)
+        } else {
+            currentPage = 0
+        }
+
+        strip.subviews.forEach { $0.removeFromSuperview() }
+        strip.frame = NSRect(x: -CGFloat(currentPage) * vw, y: 0, width: vw * CGFloat(pageCount), height: vh)
+        pageTileButtons = []
+
+        for (pIdx, pageItems) in pages.enumerated() {
+            let pageView = FlippedDocumentView(frame: NSRect(x: CGFloat(pIdx) * vw, y: 0, width: vw, height: vh))
+            var buttonsOnPage: [BarButton] = []
+            for (slotIdx, item) in pageItems.enumerated() {
+                let globalIdx = pIdx * gridMetrics.pageCapacity + slotIdx
+                let cellFrame = drawerCellFrame(slotIndex: slotIdx, metrics: gridMetrics)
+                if let (cellView, btn) = makeDrawerCell(item: item, globalIndex: globalIdx, frame: cellFrame) {
+                    pageView.addSubview(cellView)
+                    buttonsOnPage.append(btn)
+                }
+            }
+            strip.addSubview(pageView)
+            pageTileButtons.append(buttonsOnPage)
+        }
+
+        rebuildPageDots(surfaceSize: surface.bounds.size)
+    }
+
+    func rebuildPageDots(surfaceSize: CGSize) {
+        guard let dots = dotsContainer else { return }
+        dots.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        if pageCount <= 1 {
+            dots.isHidden = true
+            return
+        }
+        dots.isHidden = false
+        for idx in 0..<pageCount {
+            let btn = BarButton(title: "", target: self, action: #selector(pageDotClicked(_:)))
+            btn.tag = idx
+            btn.isBordered = false
+            btn.wantsLayer = true
+            let active = idx == currentPage
+            let diameter: CGFloat = 8
+            btn.frame = NSRect(x: 0, y: 0, width: 16, height: 16)
+            btn.widthAnchor.constraint(equalToConstant: 16).isActive = true
+            btn.heightAnchor.constraint(equalToConstant: 16).isActive = true
+            btn.image = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
+                let dotRect = NSRect(x: (rect.width - diameter) / 2, y: (rect.height - diameter) / 2, width: diameter, height: diameter)
+                NSColor.white.withAlphaComponent(active ? 0.95 : 0.32).setFill()
+                NSBezierPath(ovalIn: dotRect).fill()
+                return true
+            }
+            btn.setAccessibilityLabel("\(idx + 1)쪽")
+            dots.addArrangedSubview(btn)
+        }
+        let fitting = dots.fittingSize
+        let dockBottomReserve = delegate.config.appearance.position == .bottom ? delegate.panel.frame.height + 24 : 28
+        let y = surfaceSize.height - max(52, dockBottomReserve + 22)
+        dots.frame = NSRect(x: ((surfaceSize.width - fitting.width) / 2).rounded(),
+                            y: y.rounded(),
+                            width: fitting.width,
+                            height: max(20, fitting.height))
+    }
+
+    @objc func pageDotClicked(_ sender: NSButton) {
+        setPage(sender.tag)
+    }
+
+    func stepPage(by delta: Int) {
+        guard folderOverlayCard == nil else { return }
+        setPage(currentPage + delta)
+    }
+
+    func setPage(_ next: Int) {
+        guard let viewport = viewportView, let strip = pagesStripView, let surface = rootView else { return }
+        let clamped = min(max(0, next), max(0, pageCount - 1))
+        currentPage = clamped
+        let targetX = -CGFloat(clamped) * viewport.bounds.width
+        strip.frame.origin.x = targetX
+        rebuildPageDots(surfaceSize: surface.bounds.size)
+    }
+
+    func handleScrollWheel(_ event: NSEvent) {
+        guard folderOverlayCard == nil, pageCount > 1,
+              let viewport = viewportView, let strip = pagesStripView else { return }
+        let vw = viewport.bounds.width
+        if event.momentumPhase != [] { return }
+
+        if event.phase == .began || event.phase == .changed {
+            if event.phase == .began {
+                swipeAccumulatedX = 0
+                isTrackpadSwiping = true
+            }
+            guard isTrackpadSwiping else { return }
+            swipeAccumulatedX += event.scrollingDeltaX
+            var effectiveDelta = swipeAccumulatedX
+            if (currentPage == 0 && effectiveDelta > 0) || (currentPage == pageCount - 1 && effectiveDelta < 0) {
+                effectiveDelta *= 0.28
+            }
+            strip.frame.origin.x = -CGFloat(currentPage) * vw + effectiveDelta
+        } else if event.phase == .ended || event.phase == .cancelled {
+            guard isTrackpadSwiping else { return }
+            isTrackpadSwiping = false
+            let threshold = min(90, vw * 0.10)
+            var nextPage = currentPage
+            if event.phase == .ended {
+                if swipeAccumulatedX < -threshold { nextPage = min(pageCount - 1, currentPage + 1) }
+                else if swipeAccumulatedX > threshold { nextPage = max(0, currentPage - 1) }
+            }
+            swipeAccumulatedX = 0
+            setPage(nextPage)
+        } else if event.phase == [] && abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) && abs(event.scrollingDeltaX) > 12 {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastDiscreteWheelTime > 0.25 else { return }
+            lastDiscreteWheelTime = now
+            setPage(currentPage + (event.scrollingDeltaX < 0 ? 1 : -1))
+        }
+    }
+
+    // MARK: 셀 생성·클릭·끌기·폴더
+
+    func makeCaptionLabel(_ text: String, width: CGFloat) -> NSTextField {
+        let field = NSTextField(labelWithString: text)
+        field.font = .systemFont(ofSize: 12, weight: .medium)
+        field.textColor = .white
+        field.alignment = .center
+        field.lineBreakMode = .byTruncatingTail
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.65)
+        shadow.shadowBlurRadius = 3
+        shadow.shadowOffset = NSSize(width: 0, height: -1)
+        field.shadow = shadow
+        field.widthAnchor.constraint(equalToConstant: max(60, width - 12)).isActive = true
+        return field
+    }
+
+    func makeDrawerFolderPreviewImage(appIDs: [String]) -> NSImage {
+        let icons: [NSImage] = appIDs.prefix(4).compactMap { catalog[$0]?.url }.map {
+            NSWorkspace.shared.icon(forFile: $0.path)
+        }
+        return NSImage(size: NSSize(width: 96, height: 96), flipped: true) { rect in
+            let box = rect.insetBy(dx: 4, dy: 4)
+            let bgPath = NSBezierPath(roundedRect: box, xRadius: 21, yRadius: 21)
+            NSColor.white.withAlphaComponent(0.18).setFill()
+            bgPath.fill()
+            NSColor.white.withAlphaComponent(0.32).setStroke()
+            bgPath.lineWidth = 1.5
+            bgPath.stroke()
+
+            let pad: CGFloat = 13
+            let gap: CGFloat = 6
+            let cell = (rect.width - pad * 2 - gap) / 2
+            for (idx, icon) in icons.enumerated() {
+                let col = CGFloat(idx % 2)
+                let row = CGFloat(idx / 2)
+                let target = NSRect(x: pad + col * (cell + gap),
+                                    y: pad + row * (cell + gap),
+                                    width: cell, height: cell)
+                icon.draw(in: target, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
+            }
+            return true
+        }
+    }
+
+    func makeDrawerCell(item: PinnedItem, globalIndex: Int, frame: CGRect) -> (NSView, BarButton)? {
+        let iconSize: CGFloat = 64
+        let container = FlippedDocumentView(frame: frame)
+        container.wantsLayer = true
+
+        let button = BarButton(title: "", target: nil, action: nil)
+        button.tag = globalIndex
+        button.isBordered = false
+        button.imagePosition = .imageOnly
+        button.imageScaling = .scaleProportionallyUpOrDown
+        button.wantsLayer = true
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: iconSize),
+            button.heightAnchor.constraint(equalToConstant: iconSize),
+        ])
+
+        let titleText: String
+        switch item {
+        case .app(let id):
+            guard let info = catalog[id] else { return nil }
+            titleText = info.name
+            button.appID = info.bundleID
+            button.url = info.url
+            button.image = NSWorkspace.shared.icon(forFile: info.url.path)
+            button.toolTip = info.name
+            button.setAccessibilityLabel(info.name)
+            let itemMenu = DrawerItemMenu(appID: info.bundleID)
+            itemMenu.delegate = self
+            button.menu = itemMenu
+            button.onLeftMouseDown = { [weak self] btn, ev in
+                self?.handleDrawerTileMouseDown(btn, globalIndex: globalIndex, isFolder: false, event: ev)
+            }
+        case .folder(let folder):
+            titleText = folder.name
+            button.image = makeDrawerFolderPreviewImage(appIDs: folder.apps)
+            button.toolTip = folder.name
+            button.setAccessibilityLabel("\(folder.name) 폴더")
+            button.onLeftMouseDown = { [weak self] btn, ev in
+                self?.handleDrawerTileMouseDown(btn, globalIndex: globalIndex, isFolder: true, event: ev)
+            }
+        }
+
+        let caption = makeCaptionLabel(titleText, width: frame.width)
+        let vStack = stack([button, caption], .vertical, spacing: 6, align: .centerX)
+        vStack.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(vStack)
+        NSLayoutConstraint.activate([
+            vStack.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            vStack.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
+        ])
+        button.tileView = container
+        return (container, button)
+    }
+
+    func setHighlightedTile(globalIndex: Int?) {
+        let nextBtn: BarButton? = globalIndex.flatMap { gIdx in
+            for page in pageTileButtons {
+                if let found = page.first(where: { $0.tag == gIdx }) { return found }
+            }
+            return nil
+        }
+        if highlightedTileButton === nextBtn { return }
+        highlightedTileButton?.setDropHighlighted(false)
+        nextBtn?.setDropHighlighted(true)
+        highlightedTileButton = nextBtn
+    }
+
+    func handleDrawerTileMouseDown(_ button: BarButton, globalIndex: Int, isFolder: Bool, event: NSEvent) {
+        guard let win = window, let surface = rootView else { return }
+        let startScreen = NSEvent.mouseLocation
+        let canDrag = !isSearching && !drawerFileBroken && items.indices.contains(globalIndex)
+        var started = false
+        var ghost: NSPanel?
+        var currentAction: DrawerDropAction = .reorder(toGlobalIndex: globalIndex)
+        var edgeHoverStart: TimeInterval?
+        var pendingEdgeTarget: Int?
+
+        win.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { ev, stop in
+            guard let ev else { return }
+            let screenPos = NSEvent.mouseLocation
+            let localInWindow = win.convertPoint(fromScreen: screenPos)
+            let flippedPt = surface.convert(localInWindow, from: nil)
+
+            switch ev.type {
+            case .leftMouseDragged:
+                if !started {
+                    guard canDrag && isDragStart(from: startScreen, to: screenPos) else { return }
+                    started = true
+                    button.tileView?.alphaValue = 0.25
+                    let g = self.delegate.makeDragGhost(image: button.image, size: 64)
+                    ghost = g.panel
+                    g.panel.setFrameOrigin(NSPoint(x: screenPos.x - g.panel.frame.width / 2, y: screenPos.y - 52))
+                    g.panel.orderFrontRegardless()
+                }
+                if let g = ghost {
+                    g.setFrameOrigin(NSPoint(x: screenPos.x - g.frame.width / 2, y: screenPos.y - 52))
+                }
+
+                // 쪽 끝에 대면 다음/이전 쪽으로 넘김
+                if let targetPage = drawerEdgePageTurn(x: flippedPt.x, screenWidth: surface.bounds.width,
+                                                       currentPage: self.currentPage, pageCount: self.pageCount) {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if pendingEdgeTarget == targetPage, let hoverStart = edgeHoverStart {
+                        if now - hoverStart >= 0.42 {
+                            self.setPage(targetPage)
+                            edgeHoverStart = now
+                        }
+                    } else {
+                        pendingEdgeTarget = targetPage
+                        edgeHoverStart = now
+                    }
+                } else {
+                    pendingEdgeTarget = nil
+                    edgeHoverStart = nil
+                }
+
+                let pageStart = self.currentPage * self.gridMetrics.pageCapacity
+                let pageItemCount = max(0, min(self.gridMetrics.pageCapacity, self.items.count - pageStart))
+                let action = classifyDrawerDrop(
+                    flippedPoint: flippedPt,
+                    pageIndex: self.currentPage,
+                    pageItemCount: pageItemCount,
+                    totalItemCount: self.items.count,
+                    metrics: self.gridMetrics,
+                    draggedGlobalIndex: globalIndex,
+                    iconLength: 64,
+                    canAcceptFolderDrop: { _ in !isFolder }
+                )
+                if action != currentAction {
+                    currentAction = action
+                    switch action {
+                    case .intoFolder(let targetIdx):
+                        self.setHighlightedTile(globalIndex: targetIdx)
+                    case .reorder(let destIdx):
+                        self.setHighlightedTile(globalIndex: nil)
+                        self.applyLiveReorderPreview(from: globalIndex, to: destIdx)
+                    }
+                }
+
+            case .leftMouseUp:
+                stop.pointee = true
+                if !started {
+                    let localBtn = button.convert(ev.locationInWindow, from: nil)
+                    guard button.bounds.contains(localBtn) else { return }
+                    if isFolder {
+                        self.openDrawerFolderOverlay(at: globalIndex)
+                    } else if let url = button.url {
+                        self.delegate.launchAppFromDrawer(bundleID: button.appID, url: url)
+                    }
+                }
+            default:
+                break
+            }
+        }
+
+        guard started else { return }
+        ghost?.orderOut(nil)
+        setHighlightedTile(globalIndex: nil)
+        button.tileView?.alphaValue = 1
+
+        let nextItems: [PinnedItem]
+        switch currentAction {
+        case .intoFolder(let targetIdx):
+            nextItems = applyDrawerFolderDrop(items: items, draggedIndex: globalIndex, onto: targetIdx)
+        case .reorder(let destIdx):
+            nextItems = applyDrawerReorder(items: items, from: globalIndex, to: destIdx)
+        }
+        saveLayoutIfPossible(nextItems)
+        rebuildPages(keepCurrentPage: true)
+    }
+
+    func applyLiveReorderPreview(from sourceIndex: Int, to destIndex: Int) {
+        guard currentPage < pageTileButtons.count else { return }
+        let pageStart = currentPage * gridMetrics.pageCapacity
+        let pageEnd = min(items.count, pageStart + gridMetrics.pageCapacity)
+        guard pageStart < pageEnd else { return }
+
+        var mapping = Array(0..<items.count)
+        let moved = mapping.remove(at: sourceIndex)
+        mapping.insert(moved, at: min(max(0, destIndex), items.count - 1))
+
+        let buttons = pageTileButtons[currentPage]
+        for (newSlot, origGlobalIdx) in mapping[pageStart..<pageEnd].enumerated() {
+            if let btn = buttons.first(where: { $0.tag == origGlobalIdx }),
+               let tile = btn.tileView {
+                tile.frame = drawerCellFrame(slotIndex: newSlot, metrics: gridMetrics)
+            }
+        }
+    }
+
+    // MARK: 서랍 안 폴더 펼침·이름 편집·빼기
+
+    func openDrawerFolderOverlay(at globalIndex: Int) {
+        guard let surface = rootView,
+              items.indices.contains(globalIndex),
+              case .folder(let folder) = items[globalIndex] else { return }
+        closeDrawerFolderOverlay()
+        openFolderGlobalIndex = globalIndex
+
+        let cols = min(5, max(2, folder.apps.count))
+        let rows = (max(1, folder.apps.count) + cols - 1) / cols
+        let cellW: CGFloat = 96
+        let cellH: CGFloat = 96
+        let padX: CGFloat = 24
+        let padY: CGFloat = 20
+        let headerH: CGFloat = 42
+        let gridW = CGFloat(cols) * cellW
+        let rawGridH = CGFloat(rows) * cellH
+        let maxCardH = (surface.bounds.height * 0.62).rounded(.down)
+        let idealCardH = headerH + rawGridH + padY * 2 + 10
+        let scrollable = idealCardH > maxCardH
+        let cardH = scrollable ? maxCardH : idealCardH
+        let cardW = max(260, gridW + padX * 2 + (scrollable ? 12 : 0))
+        let cardFrame = NSRect(x: ((surface.bounds.width - cardW) / 2).rounded(),
+                               y: ((surface.bounds.height - cardH) / 2).rounded(),
+                               width: cardW,
+                               height: cardH)
+
+        let card = FlippedDocumentView(frame: cardFrame)
+        card.wantsLayer = true
+        let glass = NSGlassEffectView(frame: NSRect(origin: .zero, size: cardFrame.size))
+        glass.style = .regular
+        glass.cornerRadius = 26
+        card.addSubview(glass)
+
+        let titleBtn = NSButton(title: folder.name, target: self, action: #selector(beginEditingDrawerFolderTitle))
+        titleBtn.isBordered = false
+        titleBtn.font = .systemFont(ofSize: 16, weight: .semibold)
+        titleBtn.contentTintColor = .labelColor
+        titleBtn.frame = NSRect(x: 24, y: padY, width: cardW - 48, height: 30)
+        card.addSubview(titleBtn)
+
+        let editor = NSTextField(frame: NSRect(x: (cardW - min(240, cardW - 48)) / 2, y: padY + 2, width: min(240, cardW - 48), height: 28))
+        editor.stringValue = folder.name
+        editor.font = .systemFont(ofSize: 15, weight: .semibold)
+        editor.alignment = .center
+        editor.bezelStyle = .roundedBezel
+        editor.delegate = self
+        editor.isHidden = true
+        card.addSubview(editor)
+
+        let contentDoc = FlippedDocumentView(frame: NSRect(x: 0, y: 0, width: gridW, height: rawGridH))
+        for (idx, appID) in folder.apps.enumerated() {
+            guard let info = catalog[appID] else { continue }
+            let col = idx % cols
+            let row = idx / cols
+            let cellRect = NSRect(x: CGFloat(col) * cellW, y: CGFloat(row) * cellH, width: cellW, height: cellH)
+            let cellView = FlippedDocumentView(frame: cellRect)
+
+            let btn = BarButton(title: "", target: nil, action: nil)
+            btn.appID = info.bundleID
+            btn.url = info.url
+            btn.isBordered = false
+            btn.image = NSWorkspace.shared.icon(forFile: info.url.path)
+            btn.imagePosition = .imageOnly
+            btn.imageScaling = .scaleProportionallyUpOrDown
+            btn.toolTip = info.name
+            let menu = DrawerItemMenu(appID: info.bundleID, inFolderIndex: globalIndex)
+            menu.delegate = self
+            btn.menu = menu
+            NSLayoutConstraint.activate([
+                btn.widthAnchor.constraint(equalToConstant: 56),
+                btn.heightAnchor.constraint(equalToConstant: 56),
+            ])
+            btn.onLeftMouseDown = { [weak self] b, ev in
+                self?.handleDrawerFolderAppMouseDown(b, folderIndex: globalIndex, event: ev)
+            }
+            let cap = makeCaptionLabel(info.name, width: cellW)
+            let st = stack([btn, cap], .vertical, spacing: 4, align: .centerX)
+            st.translatesAutoresizingMaskIntoConstraints = false
+            cellView.addSubview(st)
+            NSLayoutConstraint.activate([
+                st.centerXAnchor.constraint(equalTo: cellView.centerXAnchor),
+                st.topAnchor.constraint(equalTo: cellView.topAnchor, constant: 6),
+            ])
+            btn.tileView = cellView
+            contentDoc.addSubview(cellView)
+        }
+
+        let bodyY = padY + headerH + 6
+        let viewportH = cardH - bodyY - padY
+        if scrollable {
+            let scroll = NSScrollView(frame: NSRect(x: padX, y: bodyY, width: cardW - padX * 2, height: viewportH))
+            scroll.drawsBackground = false
+            scroll.hasVerticalScroller = true
+            scroll.autohidesScrollers = true
+            scroll.documentView = contentDoc
+            card.addSubview(scroll)
+        } else {
+            contentDoc.frame.origin = NSPoint(x: ((cardW - gridW) / 2).rounded(), y: bodyY)
+            card.addSubview(contentDoc)
+        }
+
+        surface.addSubview(card)
+        folderOverlayCard = card
+        folderTitleButton = titleBtn
+        folderTitleEditor = editor
+    }
+
+    func closeDrawerFolderOverlay() {
+        folderOverlayCard?.removeFromSuperview()
+        folderOverlayCard = nil
+        folderTitleButton = nil
+        folderTitleEditor = nil
+        openFolderGlobalIndex = nil
+        isEditingFolderTitle = false
+        cancelledFolderRename = false
+    }
+
+    @objc func beginEditingDrawerFolderTitle() {
+        guard !drawerFileBroken,
+              let win = window,
+              let btn = folderTitleButton,
+              let editor = folderTitleEditor else { return }
+        isEditingFolderTitle = true
+        cancelledFolderRename = false
+        btn.isHidden = true
+        editor.isHidden = false
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+        win.makeFirstResponder(editor)
+        editor.selectText(nil)
+    }
+
+    func commitDrawerFolderTitleIfEditing() {
+        guard isEditingFolderTitle, !cancelledFolderRename,
+              let folderIdx = openFolderGlobalIndex,
+              items.indices.contains(folderIdx),
+              case .folder(var folder) = items[folderIdx],
+              let editor = folderTitleEditor else { return }
+        isEditingFolderTitle = false
+        let trimmed = editor.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        folder.name = trimmed.isEmpty ? AppFolder.defaultName : trimmed
+        editor.isHidden = true
+        folderTitleButton?.title = folder.name
+        folderTitleButton?.isHidden = false
+        var next = items
+        next[folderIdx] = .folder(folder)
+        saveLayoutIfPossible(next)
+        rebuildPages(keepCurrentPage: true)
+    }
+
+    func handleDrawerFolderAppMouseDown(_ button: BarButton, folderIndex: Int, event: NSEvent) {
+        guard let win = window, let surface = rootView, let card = folderOverlayCard else { return }
+        let startScreen = NSEvent.mouseLocation
+        let canDrag = !drawerFileBroken
+        var started = false
+        var ghost: NSPanel?
+        var dragOutsideCard = false
+
+        win.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { ev, stop in
+            guard let ev else { return }
+            let screenPos = NSEvent.mouseLocation
+            let flippedPt = surface.convert(win.convertPoint(fromScreen: screenPos), from: nil)
+            switch ev.type {
+            case .leftMouseDragged:
+                if !started {
+                    guard canDrag && isDragStart(from: startScreen, to: screenPos) else { return }
+                    started = true
+                    self.commitDrawerFolderTitleIfEditing()
+                    button.tileView?.alphaValue = 0.25
+                    let g = self.delegate.makeDragGhost(image: button.image, size: 56, badgeTitle: "폴더에서 빼기")
+                    g.removeBadge.isHidden = false
+                    ghost = g.panel
+                    g.panel.setFrameOrigin(NSPoint(x: screenPos.x - g.panel.frame.width / 2, y: screenPos.y - 46))
+                    g.panel.orderFrontRegardless()
+                }
+                if let g = ghost {
+                    g.setFrameOrigin(NSPoint(x: screenPos.x - g.frame.width / 2, y: screenPos.y - 46))
+                }
+                dragOutsideCard = !card.frame.insetBy(dx: -12, dy: -12).contains(flippedPt)
+            case .leftMouseUp:
+                stop.pointee = true
+                if !started {
+                    let localBtn = button.convert(ev.locationInWindow, from: nil)
+                    if button.bounds.contains(localBtn), let url = button.url {
+                        self.delegate.launchAppFromDrawer(bundleID: button.appID, url: url)
+                    }
+                }
+            default:
+                break
+            }
+        }
+
+        guard started else { return }
+        ghost?.orderOut(nil)
+        button.tileView?.alphaValue = 1
+        if dragOutsideCard {
+            let next = extractAppFromDrawerFolder(appID: button.appID, folderIndex: folderIndex, in: items)
+            saveLayoutIfPossible(next)
+            closeDrawerFolderOverlay()
+            rebuildPages(keepCurrentPage: true)
+        }
+    }
+
+    // MARK: 검색·메뉴 델리게이트
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard (obj.object as? NSTextField) === searchField else { return }
+        closeDrawerFolderOverlay()
+        searchQuery = searchField?.stringValue ?? ""
+        rebuildPages(keepCurrentPage: false)
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        if (obj.object as? NSTextField) === folderTitleEditor {
+            commitDrawerFolderTitleIfEditing()
+        }
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if control === folderTitleEditor {
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                cancelledFolderRename = true
+                isEditingFolderTitle = false
+                folderTitleEditor?.isHidden = true
+                folderTitleButton?.isHidden = false
+                if let field = searchField { window?.makeFirstResponder(field) }
+                return true
+            }
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                commitDrawerFolderTitleIfEditing()
+                if let field = searchField { window?.makeFirstResponder(field) }
+                return true
+            }
+            return false
+        }
+
+        if control === searchField {
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                handleEscape()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                if isSearching, let first = searchResults.first {
+                    delegate.launchAppFromDrawer(bundleID: first.bundleID, url: first.url)
+                }
+                return true
+            }
+            if !isSearching {
+                if commandSelector == #selector(NSResponder.moveLeft(_:)) {
+                    stepPage(by: -1)
+                    return true
+                }
+                if commandSelector == #selector(NSResponder.moveRight(_:)) {
+                    stepPage(by: 1)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    func menuNeedsUpdate(_ targetMenu: NSMenu) {
+        targetMenu.removeAllItems()
+        guard let drawerMenu = targetMenu as? DrawerItemMenu else { return }
+        let alreadyPinned = allPinnedAppIDs(in: delegate.config.blocks).contains(drawerMenu.appID)
+        let pinItem = NSMenuItem(title: "Dock 에 추가", action: #selector(pinDrawerMenuApp(_:)), keyEquivalent: "")
+        pinItem.target = self
+        pinItem.representedObject = drawerMenu.appID
+        pinItem.isEnabled = delegate.configError == nil && !alreadyPinned && canPinApp(drawerMenu.appID)
+        drawerMenu.addItem(pinItem)
+
+        if let folderIdx = drawerMenu.inFolderIndex {
+            let extractItem = NSMenuItem(title: "폴더에서 빼기", action: #selector(extractDrawerMenuApp(_:)), keyEquivalent: "")
+            extractItem.target = self
+            extractItem.representedObject = ["appID": drawerMenu.appID, "folderIndex": folderIdx] as [String: Any]
+            extractItem.isEnabled = !drawerFileBroken
+            drawerMenu.addItem(extractItem)
+        }
+    }
+
+    @objc func pinDrawerMenuApp(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        delegate.pinAppFromDrawer(id)
+    }
+
+    @objc func extractDrawerMenuApp(_ sender: NSMenuItem) {
+        guard let dict = sender.representedObject as? [String: Any],
+              let id = dict["appID"] as? String,
+              let folderIdx = dict["folderIndex"] as? Int else { return }
+        let next = extractAppFromDrawerFolder(appID: id, folderIndex: folderIdx, in: items)
+        saveLayoutIfPossible(next)
+        if items.indices.contains(folderIdx), case .folder = items[folderIdx] {
+            openDrawerFolderOverlay(at: folderIdx)
+        } else {
+            closeDrawerFolderOverlay()
+        }
+        rebuildPages(keepCurrentPage: true)
     }
 }
 

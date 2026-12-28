@@ -655,6 +655,91 @@ check("세로 배치 중심 50% 폴더 놓기(.onto) 및 상·좌·우 펼친 �
       && topFolderLayout.frame.maxY <= 702 - 10 && visibleWithMenuAndBottomDock.contains(topFolderLayout.frame)
       && leftFolderLayout.frame.minX >= 72 + 10 && visibleWithMenuAndBottomDock.contains(leftFolderLayout.frame)
       && rightFolderLayout.frame.maxX <= 928 - 10 && visibleWithMenuAndBottomDock.contains(rightFolderLayout.frame))
+
+// 앱 서랍: 루트+1단계 하위 폴더 수집·중복 번들ID 제거, 7×5 및 작은 화면 축소, 검색 부분 일치, 순서/폴더/1개 해제/쪽 끝 이동, drawer.json 저장·새 앱 끝 추가·깨진 파일 비덮어쓰기
+let drawerScanTemp = FileManager.default.temporaryDirectory.appendingPathComponent("drawer-scan-\(UUID().uuidString)")
+let rootA = drawerScanTemp.appendingPathComponent("AppsA")
+let rootB = drawerScanTemp.appendingPathComponent("AppsB")
+try FileManager.default.createDirectory(at: rootA.appendingPathComponent("Safari.app"), withIntermediateDirectories: true)
+try FileManager.default.createDirectory(at: rootA.appendingPathComponent("Utilities/Terminal.app"), withIntermediateDirectories: true)
+try FileManager.default.createDirectory(at: rootA.appendingPathComponent("Utilities/Deep/TooDeep.app"), withIntermediateDirectories: true)
+try FileManager.default.createDirectory(at: rootB.appendingPathComponent("DuplicateSafari.app"), withIntermediateDirectories: true)
+try FileManager.default.createDirectory(at: rootB.appendingPathComponent("Calculator.app"), withIntermediateDirectories: true)
+let fakeBundles: [String: (bundleID: String, name: String, rawName: String)] = [
+    "Safari.app": ("com.apple.Safari", "사파리", "Safari"),
+    "Terminal.app": ("com.apple.Terminal", "터미널", "Terminal"),
+    "TooDeep.app": ("com.deep.App", "깊은앱", "TooDeep"),
+    "DuplicateSafari.app": ("com.apple.Safari", "중복사파리", "DuplicateSafari"),
+    "Calculator.app": ("com.apple.calculator", "계산기", "Calculator"),
+]
+let scannedApps = discoverDrawerApps(roots: [rootA, rootB]) { fakeBundles[$0.lastPathComponent] }
+try FileManager.default.removeItem(at: drawerScanTemp)
+check("앱 서랍 수집: 루트와 바로 아래 하위 폴더만 포함(2단계 하위 제외) + 같은 번들 ID 는 한 번만",
+      scannedApps.map(\.bundleID) == ["com.apple.calculator", "com.apple.Safari", "com.apple.Terminal"]
+      && scannedApps.first(where: { $0.bundleID == "com.apple.Safari" })?.name == "사파리")
+
+let desktopMetrics = drawerGridMetrics(screenSize: CGSize(width: 1512, height: 982))
+let smallMetrics = drawerGridMetrics(screenSize: CGSize(width: 800, height: 520))
+check("앱 서랍 격자: 표준 화면 7열×5행(35칸), 작은 화면은 열·행 수 자동 축소",
+      desktopMetrics.columns == 7 && desktopMetrics.rows == 5 && desktopMetrics.pageCapacity == 35
+      && smallMetrics.columns < 7 && smallMetrics.rows < 5
+      && smallMetrics.columns >= 3 && smallMetrics.rows >= 2)
+
+let paged40 = paginateDrawerItems(Array(0..<40), pageCapacity: desktopMetrics.pageCapacity)
+check("앱 서랍 쪽 분할: 35개 + 5개 및 빈 목록 안전 처리",
+      paged40.count == 2 && paged40[0].count == 35 && paged40[1].count == 5
+      && paginateDrawerItems([Int](), pageCapacity: 35) == [[]])
+
+let drawerCatalog = Dictionary(uniqueKeysWithValues: scannedApps.map { ($0.bundleID, $0) })
+let sampleDrawerItems: [PinnedItem] = [
+    .folder(AppFolder(name: "도구", apps: ["com.apple.Terminal", "com.apple.calculator"])),
+    .app("com.apple.Safari"),
+]
+check("앱 서랍 검색: 이름·영문 번들명 부분 일치 및 첫 결과 순서 유지",
+      filterDrawerApps(items: sampleDrawerItems, catalog: drawerCatalog, query: "터미").map(\.bundleID) == ["com.apple.Terminal"]
+      && filterDrawerApps(items: sampleDrawerItems, catalog: drawerCatalog, query: "calc").map(\.bundleID) == ["com.apple.calculator"]
+      && filterDrawerApps(items: sampleDrawerItems, catalog: drawerCatalog, query: "a").first?.bundleID == "com.apple.Terminal"
+      && filterDrawerApps(items: sampleDrawerItems, catalog: drawerCatalog, query: "   ").isEmpty)
+
+let reconciled = reconciledDrawerItems(
+    saved: [
+        .app("com.apple.Safari"),
+        .folder(AppFolder(name: "유틸", apps: ["com.apple.Terminal", "com.removed.App"])),
+    ],
+    discoveredIDs: ["com.apple.calculator", "com.apple.Safari", "com.apple.Terminal", "com.brand.New"]
+)
+check("앱 서랍 배치 정합성: 삭제된 앱 제거로 1개 남은 폴더 자동 해제 + 새로 설치된 앱은 끝에 추가",
+      reconciled == [.app("com.apple.Safari"), .app("com.apple.Terminal"), .app("com.apple.calculator"), .app("com.brand.New")])
+
+let afterDrawerFolder = applyDrawerFolderDrop(items: reconciled, draggedIndex: 3, onto: 0)
+let afterDrawerExtract = extractAppFromDrawerFolder(appID: "com.brand.New", folderIndex: 0, in: afterDrawerFolder)
+let afterDrawerReorder = applyDrawerReorder(items: afterDrawerExtract, from: 3, to: 1)
+let cell0 = drawerCellFrame(slotIndex: 0, metrics: desktopMetrics)
+let cell1 = drawerCellFrame(slotIndex: 1, metrics: desktopMetrics)
+check("앱 서랍 끌기 판정(위=폴더·사이=순서 이동)·폴더 1개 남을 때 해제·쪽 끝 넘김",
+      afterDrawerFolder.first == .folder(AppFolder(name: "폴더", apps: ["com.apple.Safari", "com.brand.New"]))
+      && afterDrawerExtract == [.app("com.apple.Safari"), .app("com.brand.New"), .app("com.apple.Terminal"), .app("com.apple.calculator")]
+      && afterDrawerReorder == [.app("com.apple.Safari"), .app("com.apple.calculator"), .app("com.brand.New"), .app("com.apple.Terminal")]
+      && classifyDrawerDrop(flippedPoint: CGPoint(x: cell1.midX, y: cell1.minY + 44), pageIndex: 0, pageItemCount: 4, totalItemCount: 4,
+                            metrics: desktopMetrics, draggedGlobalIndex: 0, canAcceptFolderDrop: { _ in true }) == .intoFolder(targetGlobalIndex: 1)
+      && classifyDrawerDrop(flippedPoint: CGPoint(x: cell0.minX + 4, y: cell0.minY + 44), pageIndex: 0, pageItemCount: 4, totalItemCount: 4,
+                            metrics: desktopMetrics, draggedGlobalIndex: 2, canAcceptFolderDrop: { _ in true }) == .reorder(toGlobalIndex: 0)
+      && drawerEdgePageTurn(x: 20, screenWidth: 1440, currentPage: 1, pageCount: 3) == 0
+      && drawerEdgePageTurn(x: 1420, screenWidth: 1440, currentPage: 1, pageCount: 3) == 2
+      && drawerEdgePageTurn(x: 700, screenWidth: 1440, currentPage: 1, pageCount: 3) == nil)
+
+let drawerTempDir = FileManager.default.temporaryDirectory.appendingPathComponent("drawer-json-\(UUID().uuidString)")
+let drawerFile = drawerTempDir.appendingPathComponent("DockLab/drawer.json")
+check("drawer.json 이 없으면 nil 반환", try DrawerConfig.load(from: drawerFile) == nil)
+try DrawerConfig.save(items: sampleDrawerItems, to: drawerFile)
+check("drawer.json 저장 및 재읽기", try DrawerConfig.load(from: drawerFile)?.items == sampleDrawerItems)
+let brokenDrawerRaw = Data(#"{"items":[{"folder":"중첩","apps":[{"folder":"안쪽","apps":["x"]}]}]}"#.utf8)
+try brokenDrawerRaw.write(to: drawerFile)
+check("깨진 drawer.json(중첩 폴더 포함)은 읽기 오류이며 저장 시 덮어쓰지 않음",
+      try message { _ = try DrawerConfig.load(from: drawerFile) } != nil
+      && message { try DrawerConfig.save(items: sampleDrawerItems, to: drawerFile) } != nil
+      && Data(contentsOf: drawerFile) == brokenDrawerRaw)
+try FileManager.default.removeItem(at: drawerTempDir)
 try FileManager.default.removeItem(at: folder)
 
 // 명령 실행
