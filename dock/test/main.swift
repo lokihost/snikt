@@ -25,7 +25,8 @@ check("설정 순서, apps 여러 개, 이름표, 중복·미설치 제외, runn
     ShownBlock(type: .apps, apps: [AppEntry(id: "c", running: true)]),
 ])
 check("빈 블록은 안 그림", show([Block(type: .apps, title: "빈"), Block(type: .apps, apps: ["missing"]), play, Block(type: .running)], ["c"]).map(\.type) == [.apps])
-check("running·usage 는 하나씩", show([Block(type: .running), Block(type: .usage), Block(type: .running), Block(type: .usage)], ["a"]).map(\.type) == [.running, .usage])
+check("running·usage·trash 는 하나씩", show([Block(type: .running), Block(type: .usage), Block(type: .trash), Block(type: .running), Block(type: .usage), Block(type: .trash)], ["a"]).map(\.type) == [.running, .usage, .trash])
+check("기본 배치에는 trash 없음", !Config().blocks.contains(where: { $0.type == .trash }))
 check("그릴 것이 없으면 usage", show([], []).map(\.type) == [.usage])
 check("설정 오류 안내 자리", show([play], [], needsUsage: true).map(\.type) == [.apps, .usage]
     && show([Block(type: .usage)], [], needsUsage: true).count == 1)
@@ -39,8 +40,57 @@ check("자동 숨김 아래 Dock 자리 비움", barOrigin(size: bar, screen: sc
                                     dock: SystemDock(autohide: true, tileSize: 50)) == CGPoint(x: 300, y: 82))
 check("오른쪽 Dock 이면 바닥", barOrigin(size: bar, screen: screen, visible: screen,
                                 dock: SystemDock(atBottom: false, autohide: true)) == CGPoint(x: 300, y: 8))
+check("대체 모드는 원래 Dock 자리에 배치", barOrigin(size: bar, screen: screen, visible: CGRect(x: 0, y: 70, width: 920, height: 700),
+                                    dock: SystemDock(atBottom: true, autohide: true, tileSize: 64), replaceSystemDock: true) == CGPoint(x: 300, y: 8))
 check("아이콘 크기 한계", iconSize(count: 0, overflow: -5) == 44 && iconSize(count: 20, overflow: 101) == 38
     && iconSize(count: 10, overflow: 5000) == 24)
+
+// 원래 Dock 숨기기·복구
+let expectedHideCommands = [
+    ["/usr/bin/defaults", "write", "com.apple.dock", "autohide", "-bool", "true"],
+    ["/usr/bin/defaults", "write", "com.apple.dock", "autohide-delay", "-float", "1000"],
+    ["/usr/bin/killall", "Dock"],
+]
+for original in [
+    DockDefaults(autohide: false, autohideDelay: nil),
+    DockDefaults(autohide: true, autohideDelay: 0.2),
+    DockDefaults(autohide: nil, autohideDelay: nil),
+    DockDefaults(autohide: nil, autohideDelay: 0.0),
+] {
+    let plan = dockHidePlan(current: original, hasRestoreFile: false)
+    check("숨기기 계획: 원래 값 저장 + 숨김 명령", plan.snapshotToSave == original && plan.commands == expectedHideCommands)
+}
+let keepPlan = dockHidePlan(current: DockDefaults(autohide: true, autohideDelay: 1000), hasRestoreFile: true)
+check("복구 파일이 있고 이미 숨김 상태면 덮어쓰지 않고 유지", keepPlan.snapshotToSave == nil && keepPlan.commands.isEmpty)
+let reapplyPlan = dockHidePlan(current: DockDefaults(autohide: false, autohideDelay: nil), hasRestoreFile: true)
+check("복구 파일이 있으면 덮어쓰지 않고 숨김만 다시 적용", reapplyPlan.snapshotToSave == nil && reapplyPlan.commands == expectedHideCommands)
+
+check("복구 명령: false + 없음", dockRestoreCommands(for: DockDefaults(autohide: false, autohideDelay: nil)) == [
+    ["/usr/bin/defaults", "write", "com.apple.dock", "autohide", "-bool", "false"],
+    ["/usr/bin/defaults", "delete", "com.apple.dock", "autohide-delay"],
+    ["/usr/bin/killall", "Dock"],
+])
+check("복구 명령: true + 값 있음", dockRestoreCommands(for: DockDefaults(autohide: true, autohideDelay: 0.25)) == [
+    ["/usr/bin/defaults", "write", "com.apple.dock", "autohide", "-bool", "true"],
+    ["/usr/bin/defaults", "write", "com.apple.dock", "autohide-delay", "-float", "0.25"],
+    ["/usr/bin/killall", "Dock"],
+])
+check("복구 명령: 둘 다 없음", dockRestoreCommands(for: DockDefaults(autohide: nil, autohideDelay: nil)) == [
+    ["/usr/bin/defaults", "delete", "com.apple.dock", "autohide"],
+    ["/usr/bin/defaults", "delete", "com.apple.dock", "autohide-delay"],
+    ["/usr/bin/killall", "Dock"],
+])
+check("복구 명령: autohide 없음 + delay 0", dockRestoreCommands(for: DockDefaults(autohide: nil, autohideDelay: 0.0)) == [
+    ["/usr/bin/defaults", "delete", "com.apple.dock", "autohide"],
+    ["/usr/bin/defaults", "write", "com.apple.dock", "autohide-delay", "-float", "0.0"],
+    ["/usr/bin/killall", "Dock"],
+])
+
+check("시작 시 정리 판정",
+      dockSyncAction(replaceSystemDock: false, hasRestoreFile: false) == .none
+      && dockSyncAction(replaceSystemDock: false, hasRestoreFile: true) == .restore
+      && dockSyncAction(replaceSystemDock: true, hasRestoreFile: false) == .hide
+      && dockSyncAction(replaceSystemDock: true, hasRestoreFile: true) == .hide)
 
 // 사용량 해석
 let sample = try parse("""
@@ -99,8 +149,19 @@ check("빠진 키는 기본값", partial.blocks == Config().blocks && partial.us
 try Data(#"{"blocks":"#.utf8).write(to: file)
 check("깨진 파일은 오류, 덮어쓰지 않음", try message { _ = try Config.load(from: file) } != nil
     && Data(contentsOf: file) == Data(#"{"blocks":"#.utf8))
-try Data(#"{"blocks":[{"type":"usage"},{"type":"apps","title":"일","apps":["a"],"color":1},{"type":"running"}]}"#.utf8).write(to: file)
-check("blocks 해석", try Config.load(from: file).blocks == [Block(type: .usage), Block(type: .apps, title: "일", apps: ["a"]), Block(type: .running)])
+try Data(#"{"blocks":[{"type":"usage"},{"type":"apps","title":"일","apps":["a"],"color":1},{"type":"running"},{"type":"trash"}],"replaceSystemDock":true}"#.utf8).write(to: file)
+let loadedRich = try Config.load(from: file)
+check("blocks·replaceSystemDock 해석", loadedRich.blocks == [Block(type: .usage), Block(type: .apps, title: "일", apps: ["a"]), Block(type: .running), Block(type: .trash)]
+    && loadedRich.replaceSystemDock == true)
+var toggled = Config()
+toggled.replaceSystemDock = true
+try toggled.save(to: file)
+check("설정 저장 뒤 다시 읽기", try Config.load(from: file).replaceSystemDock == true)
+let restoreFile = folder.appendingPathComponent("DockLab/dock-restore.json")
+let firstSaved = DockDefaults(autohide: false, autohideDelay: nil)
+check("복구 파일 첫 저장", try saveDockRestore(firstSaved, to: restoreFile) == true && loadDockRestore(from: restoreFile) == firstSaved)
+check("복구 파일이 이미 있으면 덮어쓰지 않음", try saveDockRestore(DockDefaults(autohide: true, autohideDelay: 1000), to: restoreFile) == false
+    && loadDockRestore(from: restoreFile) == firstSaved)
 try Data(#"{"blocks":[{"type":"clock"}]}"#.utf8).write(to: file)
 check("모르는 블록 종류는 오류", message { _ = try Config.load(from: file) } != nil)
 try FileManager.default.removeItem(at: folder)

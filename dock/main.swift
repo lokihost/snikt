@@ -62,8 +62,83 @@ final class Gauge: NSView {
     return box
 }
 
+/// com.apple.dock 숨김·복구를 직렬화한다. SIGTERM·SIGINT 에서도 안전하게 부를 수 있다.
+final class SystemDockController: @unchecked Sendable {
+    let restoreURL: URL
+    private let lock = NSLock()
+
+    init(restoreURL: URL) { self.restoreURL = restoreURL }
+
+    var hasRestoreFile: Bool { FileManager.default.fileExists(atPath: restoreURL.path) }
+
+    func readDefaults() -> DockDefaults {
+        let domain = "com.apple.dock" as CFString
+        CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        func raw(_ key: String) -> Any? {
+            CFPreferencesCopyValue(key as CFString, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        }
+        return DockDefaults(
+            autohide: (raw("autohide") as? NSNumber)?.boolValue,
+            autohideDelay: (raw("autohide-delay") as? NSNumber)?.doubleValue
+        )
+    }
+
+    func hide() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let plan = dockHidePlan(current: readDefaults(), hasRestoreFile: hasRestoreFile)
+        if let snapshot = plan.snapshotToSave {
+            try saveDockRestore(snapshot, to: restoreURL)
+        }
+        for argv in plan.commands {
+            _ = try runCommand(argv, timeout: 10)
+        }
+    }
+
+    @discardableResult
+    func restoreIfNeeded() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard hasRestoreFile else { return false }
+        do {
+            let saved = try loadDockRestore(from: restoreURL)
+            for argv in dockRestoreCommands(for: saved) {
+                if argv.count == 4, argv[1] == "delete" {
+                    let domain = "com.apple.dock" as CFString
+                    CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+                    if CFPreferencesCopyValue(argv[3] as CFString, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) == nil {
+                        continue
+                    }
+                }
+                _ = try runCommand(argv, timeout: 10)
+            }
+            try FileManager.default.removeItem(at: restoreURL)
+            return true
+        } catch {
+            NSLog("원래 Dock 복구 실패: %@", error.localizedDescription)
+            return false
+        }
+    }
+}
+
+/// @MainActor 밖에서 시그널 핸들러를 만든다(Swift 6 는 @MainActor 안의 클로저에 메인 스레드 검사를 붙인다).
+func makeSignalSources(for controller: SystemDockController, queue: DispatchQueue) -> [DispatchSourceSignal] {
+    [SIGTERM, SIGINT].map { sig in
+        signal(sig, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: sig, queue: queue)
+        source.setEventHandler {
+            controller.restoreIfNeeded()
+            _exit(0)
+        }
+        source.resume()
+        return source
+    }
+}
+
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
-    let configURL = URL.applicationSupportDirectory.appending(path: "DockLab/config.json")
+    let supportDir: URL
+    let configURL: URL
+    let dockController: SystemDockController
     var config = Config()
     var configError: String?
 
@@ -77,12 +152,26 @@ final class Gauge: NSView {
     let usageButton = BarButton(title: "", target: nil, action: nil)
     let bar = stack([], .horizontal, spacing: 10, align: .centerY)
     let menu = NSMenu()
+    let replaceDockItem = NSMenuItem(title: "원래 Dock 숨기기", action: #selector(toggleReplaceSystemDock), keyEquivalent: "")
     var shown: [ShownBlock] = []
     let iconWidths = NSHashTable<NSLayoutConstraint>.weakObjects()  // 블록을 버리면 같이 사라진다
     let popover = NSPopover()
     var clickMonitor: Any?
+    let signalQueue = DispatchQueue(label: "lab.docklab.signal")
+    var signalSources: [DispatchSourceSignal] = []
+
+    override init() {
+        let dir = ProcessInfo.processInfo.environment["DOCKLAB_SUPPORT_DIR"]
+            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+            ?? URL.applicationSupportDirectory.appending(path: "DockLab")
+        supportDir = dir
+        configURL = dir.appending(path: "config.json")
+        dockController = SystemDockController(restoreURL: dir.appending(path: "dock-restore.json"))
+        super.init()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installSignalHandlers()
         buildPanel()
         reloadConfig()
 
@@ -98,6 +187,14 @@ final class Gauge: NSView {
         panel.orderFrontRegardless()
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        dockController.restoreIfNeeded()
+    }
+
+    func installSignalHandlers() {
+        signalSources = makeSignalSources(for: dockController, queue: signalQueue)
+    }
+
     // MARK: 막대
 
     func buildPanel() {
@@ -105,6 +202,9 @@ final class Gauge: NSView {
         usageButton.target = self
         usageButton.action = #selector(togglePopover)
 
+        replaceDockItem.target = self
+        menu.addItem(replaceDockItem)
+        menu.addItem(.separator())
         for (title, action) in [("사용량 지금 갱신", #selector(refreshUsage)), ("설정 파일 열기", #selector(openConfig)),
                                 ("설정 다시 읽기", #selector(reloadConfig)), ("DockLab 종료", #selector(quit))] {
             menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
@@ -129,15 +229,18 @@ final class Gauge: NSView {
         guard let screen = NSScreen.screens.first else { return }
         let icons = iconWidths.allObjects.filter { ($0.firstItem as? NSView)?.window != nil }
         icons.forEach { $0.constant = 44 }
-        let overflow = bar.fittingSize.width - (screen.visibleFrame.width - 32)
+        let availableWidth = config.replaceSystemDock ? screen.frame.width : screen.visibleFrame.width
+        let overflow = bar.fittingSize.width - (availableWidth - 32)
         icons.forEach { $0.constant = iconSize(count: icons.count, overflow: overflow) }
         let size = bar.fittingSize
-        let origin = barOrigin(size: size, screen: screen.frame, visible: screen.visibleFrame, dock: readSystemDock())
+        let origin = barOrigin(size: size, screen: screen.frame, visible: screen.visibleFrame,
+                               dock: readSystemDock(), replaceSystemDock: config.replaceSystemDock)
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
     }
 
     /// 원래 Dock 의 위치·크기를 읽기만 한다.
     func readSystemDock() -> SystemDock {
+        CFPreferencesAppSynchronize("com.apple.dock" as CFString)
         func value(_ key: String) -> Any? { CFPreferencesCopyAppValue(key as CFString, "com.apple.dock" as CFString) }
         func number(_ key: String) -> CGFloat { CGFloat((value(key) as? NSNumber)?.doubleValue ?? 64) }
         let magnified = value("magnification") as? Bool ?? false
@@ -181,7 +284,11 @@ final class Gauge: NSView {
 
     /// 블록은 모두 같은 높이·같은 모양의 판이다.
     func blockView(_ block: ShownBlock, running: [String: NSRunningApplication]) -> NSView {
-        var views: [NSView] = block.type == .usage ? [usageButton] : block.apps.map { tile($0, app: running[$0.id]) }
+        var views: [NSView] = switch block.type {
+        case .usage: [usageButton]
+        case .trash: [trashTile()]
+        case .apps, .running: block.apps.map { tile($0, app: running[$0.id]) }
+        }
         if let title = block.title {
             let field = label(title, size: 11, weight: .semibold, color: .secondaryLabelColor)
             field.lineBreakMode = .byTruncatingTail
@@ -194,6 +301,42 @@ final class Gauge: NSView {
         glass.contentView = plate(row, fill: .windowBackgroundColor.withAlphaComponent(0.65), radius: 18, x: 12, y: 0)
         glass.heightAnchor.constraint(equalToConstant: 64).isActive = true
         return glass
+    }
+
+    func trashTile() -> NSView {
+        let button = BarButton(title: "", target: self, action: #selector(openTrash))
+        button.isBordered = false
+        button.image = NSImage(contentsOfFile: "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/TrashIcon.icns")
+            ?? NSImage(systemSymbolName: "trash", accessibilityDescription: "휴지통")
+        button.imagePosition = .imageOnly
+        button.imageScaling = .scaleProportionallyUpOrDown
+        button.toolTip = "휴지통"
+        button.menu = menu
+        button.setAccessibilityLabel("휴지통")
+        let width = button.widthAnchor.constraint(equalToConstant: 44)
+        iconWidths.add(width)
+        width.isActive = true
+        button.heightAnchor.constraint(equalTo: button.widthAnchor).isActive = true
+
+        let spacer = NSBox()
+        spacer.boxType = .custom
+        spacer.setAccessibilityElement(false)
+        spacer.borderWidth = 0
+        spacer.fillColor = .clear
+        spacer.widthAnchor.constraint(equalToConstant: 12).isActive = true
+        spacer.heightAnchor.constraint(equalToConstant: 3).isActive = true
+        return stack([button, spacer], .vertical, spacing: 3, align: .centerX)
+    }
+
+    @objc func openTrash() {
+        let trashURL = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".Trash")
+        if let finderURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.finder") {
+            NSWorkspace.shared.open([trashURL], withApplicationAt: finderURL, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                if let error { NSLog("휴지통을 열지 못함: %@", error.localizedDescription) }
+            }
+        } else {
+            NSWorkspace.shared.open(trashURL)
+        }
     }
 
     func tile(_ entry: AppEntry, app: NSRunningApplication?) -> NSView {
@@ -225,7 +368,7 @@ final class Gauge: NSView {
         return stack([button, mark], .vertical, spacing: 3, align: .centerX)
     }
 
-    /// 실행과 전환이 같은 길: 실행 중이면 앞으로 나오고 닫힌 창도 다시 열린다.
+    /// 실행과 전환이 같은 길: 실행 중이면 앞으로 나오고 닫히거나 최소화된 창도 다시 열린다(다시 열기 이벤트).
     @objc func openApp(_ sender: BarButton) {
         guard let url = sender.url else {
             NSWorkspace.shared.runningApplications.first { "pid:\($0.processIdentifier)" == sender.appID }?.activate()
@@ -411,6 +554,62 @@ final class Gauge: NSView {
 
     // MARK: 메뉴
 
+    func updateMenuState() {
+        replaceDockItem.state = config.replaceSystemDock ? .on : .off
+        replaceDockItem.isEnabled = configError == nil
+    }
+
+    func syncSystemDock() {
+        guard configError == nil else { return }
+        switch dockSyncAction(replaceSystemDock: config.replaceSystemDock, hasRestoreFile: dockController.hasRestoreFile) {
+        case .none:
+            break
+        case .hide:
+            do {
+                try dockController.hide()
+            } catch {
+                NSLog("원래 Dock 숨기기 실패: %@", error.localizedDescription)
+            }
+        case .restore:
+            dockController.restoreIfNeeded()
+        }
+    }
+
+    @objc func toggleReplaceSystemDock() {
+        guard configError == nil else { return }
+        let enable = !config.replaceSystemDock
+        if enable {
+            do {
+                try dockController.hide()
+            } catch {
+                NSLog("원래 Dock 숨기기 실패: %@", error.localizedDescription)
+                return
+            }
+            var updated = config
+            updated.replaceSystemDock = true
+            do {
+                try updated.save(to: configURL)
+                config = updated
+            } catch {
+                NSLog("설정 저장 실패: %@", error.localizedDescription)
+                dockController.restoreIfNeeded()
+                return
+            }
+        } else {
+            dockController.restoreIfNeeded()
+            var updated = config
+            updated.replaceSystemDock = false
+            do {
+                try updated.save(to: configURL)
+                config = updated
+            } catch {
+                NSLog("설정 저장 실패: %@", error.localizedDescription)
+            }
+        }
+        updateMenuState()
+        layoutBar()
+    }
+
     @objc func reloadConfig() {
         do {
             let loaded = try Config.load(from: configURL)
@@ -419,6 +618,8 @@ final class Gauge: NSView {
         } catch {
             configError = "\(configURL.path)\n\(error)"
         }
+        updateMenuState()
+        syncSystemDock()
         refreshApps()
         showUsage()
         refreshUsage()

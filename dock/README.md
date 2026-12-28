@@ -1,7 +1,7 @@
 # DockLab (임시 이름)
 
 화면 아래에 뜨는 앱 막대입니다. 막대는 사이를 띄운 블록 여러 개로 나뉘고, 그중 하나에 AI 서비스의 남은 사용량을 보여 줍니다.
-macOS 26 이상, Apple 실리콘에서 동작합니다. 원래 Dock 은 숨기거나 바꾸지 않습니다.
+macOS 26 이상, Apple 실리콘에서 동작합니다. 기본값에서는 원래 Dock 을 건드리지 않으며, 원하면 대체 모드("원래 Dock 숨기기")를 켜서 원래 Dock 자리에 놓을 수 있습니다.
 
 ## 빌드와 실행
 
@@ -11,11 +11,12 @@ macOS 26 이상, Apple 실리콘에서 동작합니다. 원래 Dock 은 숨기�
 open -g DockLab.app
 ```
 
-Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 클릭하면 사용량 갱신, 설정 파일 열기, 설정 다시 읽기, 종료 메뉴가 나옵니다.
+Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 클릭하면 원래 Dock 숨기기, 사용량 갱신, 설정 파일 열기, 설정 다시 읽기, 종료 메뉴가 나옵니다.
 
 ## 필요 권한
 
-없습니다. 로그인 토큰, 키체인, 대화 파일도 읽지 않습니다. 막대를 겹치지 않게 놓으려고 원래 Dock 의 위치·크기·자동 숨김 값만 읽습니다.
+없습니다. 로그인 토큰, 키체인, 대화 파일도 읽지 않습니다.
+기본 모드에서는 원래 Dock 의 위치·크기·자동 숨김 값만 읽습니다. 대체 모드(`replaceSystemDock`)를 켜면 원래 값을 `dock-restore.json` 에 저장한 뒤 `com.apple.dock` 의 `autohide`, `autohide-delay` 두 키만 바꾸고 `killall Dock` 으로 적용합니다.
 다만 `usageCommand` 에 적은 명령은 사용자 권한으로 그대로 실행되니, 믿을 수 있는 명령만 적으세요.
 
 ## 설정
@@ -28,10 +29,12 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
     {"type": "apps", "title": "기본", "apps": ["com.apple.finder", "com.apple.Safari"]},
     {"type": "apps", "title": "개발", "apps": ["com.apple.Terminal"]},
     {"type": "running"},
-    {"type": "usage"}
+    {"type": "usage"},
+    {"type": "trash"}
   ],
   "usageCommand": ["/opt/homebrew/bin/baton", "usage", "--json"],
-  "icons": {"cursor": "~/Pictures/my-icon.png"}
+  "icons": {"cursor": "~/Pictures/my-icon.png"},
+  "replaceSystemDock": false
 }
 ```
 
@@ -40,14 +43,38 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
 | `blocks` | 왼쪽부터 놓을 블록. 빈 블록은 그리지 않습니다. |
 | `usageCommand` | 사용량 JSON 을 출력하는 명령. 첫 값은 절대경로이고 나머지는 인자입니다. |
 | `icons` | 공급자(`provider` 값)별 아이콘 파일. 선택 사항입니다. |
+| `replaceSystemDock` | `true` 면 원래 Dock 을 숨기고 화면 맨 아래(원래 Dock 자리)에 놓습니다. 기본값 `false`. |
 
 블록 종류:
 
 - `apps`: 고른 앱 묶음. `apps` 에 번들 ID 를 적고, 이름표가 필요하면 `title` 을 적습니다. 여러 개 만들 수 있습니다. 설치되지 않은 앱은 건너뜁니다.
 - `running`: 어느 `apps` 블록에도 없는 실행 중 앱. 하나만 그립니다.
 - `usage`: AI 사용량. 하나만 그립니다.
+- `trash`: 휴지통 아이콘. 누르면 Finder 로 휴지통을 엽니다. 기본 배치에는 들어 있지 않으므로 필요할 때 `blocks` 에 `{"type": "trash"}` 를 추가합니다.
 
 앱의 번들 ID 는 `mdls -name kMDItemCFBundleIdentifier /Applications/앱이름.app` 으로 볼 수 있습니다.
+
+## 원래 Dock 대체와 복구
+
+블록을 오른쪽 클릭해 **원래 Dock 숨기기**를 켜거나 `config.json` 에 `"replaceSystemDock": true` 를 넣고 **설정 다시 읽기**를 고르면 대체 모드가 켜집니다.
+
+1. 현재 `com.apple.dock` 의 `autohide`, `autohide-delay` 값(없던 키는 `null`)을 `~/Library/Application Support/DockLab/dock-restore.json` 에 먼저 저장합니다. 저장 파일이 이미 있으면 덮어쓰지 않습니다.
+2. `autohide=true`, `autohide-delay=1000` 으로 쓰고 `killall Dock` 으로 적용합니다.
+3. DockLab 막대가 화면 맨 아래(원래 Dock 자리)로 내려옵니다.
+
+원래 Dock 은 아래 때 자동으로 복구됩니다(저장해 둔 값으로 되돌리고, 원래 없던 키는 삭제한 뒤 `killall Dock` 실행 후 `dock-restore.json` 삭제):
+
+- 오른쪽 클릭 메뉴에서 **원래 Dock 숨기기**를 끌 때
+- DockLab 을 정상 종료하거나 `SIGTERM`·`SIGINT` 로 종료할 때
+- 비정상 종료 뒤 `replaceSystemDock` 이 꺼진 상태로 DockLab 을 다시 켤 때
+
+`replaceSystemDock` 이 켜진 채 DockLab 을 다시 켜면 기존 `dock-restore.json` 을 유지한 채 숨김 상태를 이어갑니다.
+
+앱 없이 원래 Dock 을 바로 되돌리려면 복구 스크립트를 실행하세요.
+
+```sh
+./restore-dock.sh
+```
 
 ## AI 사용량
 
@@ -78,7 +105,10 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
 
 ## 알려진 한계
 
-- 다른 앱의 창을 밀어내지 못하므로, 화면 아래까지 내려온 창은 막대에 가려집니다.
+- 대체 모드를 켜도 화면 아래 창 영역을 예약하지 못하므로, 최대화하거나 아래까지 내려온 창은 막대 밑으로 들어갑니다.
+- 자동 숨김, 최소화 창 미리보기, 다운로드 스택, 아이콘 끌어 옮기기, 설정 창은 없습니다.
+- 앱 아이콘 클릭 시 창이 모두 최소화돼 있으면 `NSWorkspace` 의 앱 열기(다시 열기 이벤트)로 다시 엽니다. 앱 자체가 다시 열기 이벤트에서 창을 복원하지 않는 경우는 macOS 기본 동작을 따릅니다.
+- `SIGKILL`(`kill -9`)이나 전원 차단으로 앱이 종료되면 종료 복구가 실행되지 않습니다. 다시 켜거나 `./restore-dock.sh` 로 되돌릴 수 있습니다.
 - 주 화면에만 뜹니다.
 - 앱이 아주 많으면 아이콘이 24pt 까지 줄고, 그래도 넘치면 양끝이 잘립니다.
 

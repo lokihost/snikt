@@ -6,7 +6,7 @@ import Foundation
 
 /// 막대의 한 조각. title 과 apps 는 apps 블록에서만 쓴다.
 struct Block: Codable, Equatable {
-    enum Kind: String, Codable { case apps, running, usage }
+    enum Kind: String, Codable { case apps, running, usage, trash }
     var type: Kind
     var title: String?
     var apps: [String]?
@@ -20,6 +20,7 @@ struct Config: Codable, Equatable {
     ]
     var usageCommand: [String] = []
     var icons: [String: String] = [:]  // provider → 아이콘 파일 경로
+    var replaceSystemDock = false
 
     init() {}
 
@@ -28,6 +29,14 @@ struct Config: Codable, Equatable {
         blocks = try c.decodeIfPresent([Block].self, forKey: .blocks) ?? blocks
         usageCommand = try c.decodeIfPresent([String].self, forKey: .usageCommand) ?? usageCommand
         icons = try c.decodeIfPresent([String: String].self, forKey: .icons) ?? icons
+        replaceSystemDock = try c.decodeIfPresent(Bool.self, forKey: .replaceSystemDock) ?? replaceSystemDock
+    }
+
+    func save(to url: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try encoder.encode(self).write(to: url, options: .atomic)
     }
 
     /// 파일이 없으면 기본값으로 만든다. 읽을 수 없는 파일은 덮어쓰지 않고 오류를 낸다.
@@ -35,11 +44,9 @@ struct Config: Codable, Equatable {
         if FileManager.default.fileExists(atPath: url.path) {
             return try JSONDecoder().decode(Config.self, from: Data(contentsOf: url))
         }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try encoder.encode(Config()).write(to: url, options: .atomic)
-        return Config()
+        let defaults = Config()
+        try defaults.save(to: url)
+        return defaults
     }
 }
 
@@ -77,6 +84,8 @@ func blocksToShow(_ blocks: [Block], running: [String], installed: (String) -> B
             if !apps.isEmpty && !shown.contains(where: { $0.type == .running }) { shown.append(ShownBlock(type: .running, apps: apps)) }
         case .usage:
             if !shown.contains(where: { $0.type == .usage }) { shown.append(ShownBlock(type: .usage)) }
+        case .trash:
+            if !shown.contains(where: { $0.type == .trash }) { shown.append(ShownBlock(type: .trash)) }
         }
     }
     if (needsUsage || shown.isEmpty) && !shown.contains(where: { $0.type == .usage }) { shown.append(ShownBlock(type: .usage)) }
@@ -91,11 +100,98 @@ struct SystemDock {
     var tileSize: CGFloat = 64
 }
 
-/// 원래 Dock 위, 가로 가운데. 자동으로 숨는 Dock 은 visibleFrame 에 안 잡히므로 나타날 자리를 비워 둔다.
-func barOrigin(size: CGSize, screen: CGRect, visible: CGRect, dock: SystemDock) -> CGPoint {
+/// 원래 Dock 위, 가로 가운데. 대체 모드에서는 화면 맨 아래(원래 Dock 자리)에 놓는다.
+/// 자동으로 숨는 Dock 은 visibleFrame 에 안 잡히므로 나타날 자리를 비워 둔다.
+func barOrigin(size: CGSize, screen: CGRect, visible: CGRect, dock: SystemDock, replaceSystemDock: Bool = false) -> CGPoint {
+    if replaceSystemDock {
+        return CGPoint(x: screen.midX - size.width / 2, y: screen.minY + 8)
+    }
     var reserved = visible.minY - screen.minY
     if dock.atBottom && dock.autohide { reserved = max(reserved, dock.tileSize + 24) }
     return CGPoint(x: visible.midX - size.width / 2, y: screen.minY + reserved + 8)
+}
+
+// MARK: 원래 Dock 숨기기·복구
+
+/// com.apple.dock 에서 숨김에 쓰는 두 키. nil 은 키 자체가 없음을 뜻한다.
+struct DockDefaults: Codable, Equatable, Sendable {
+    var autohide: Bool?
+    var autohideDelay: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case autohide
+        case autohideDelay = "autohide-delay"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(autohide, forKey: .autohide)
+        try c.encode(autohideDelay, forKey: .autohideDelay)
+    }
+}
+
+struct DockHidePlan: Equatable, Sendable {
+    let snapshotToSave: DockDefaults?  // nil 이면 기존 저장 파일을 덮어쓰지 않는다
+    let commands: [[String]]
+}
+
+enum DockSyncAction: Equatable, Sendable {
+    case none
+    case hide
+    case restore
+}
+
+/// 설정과 복구 파일 유무로 지금 원래 Dock 에 할 일을 정한다.
+func dockSyncAction(replaceSystemDock: Bool, hasRestoreFile: Bool) -> DockSyncAction {
+    if replaceSystemDock { return .hide }
+    return hasRestoreFile ? .restore : .none
+}
+
+/// 숨길 때 저장할 값과 실행할 명령. 복구 파일이 이미 있으면 덮어쓰지 않고, 이미 숨김 상태면 다시 띄우지 않는다.
+func dockHidePlan(current: DockDefaults, hasRestoreFile: Bool) -> DockHidePlan {
+    let alreadyHidden = current.autohide == true && current.autohideDelay == 1000
+    let commands: [[String]] = hasRestoreFile && alreadyHidden ? [] : [
+        ["/usr/bin/defaults", "write", "com.apple.dock", "autohide", "-bool", "true"],
+        ["/usr/bin/defaults", "write", "com.apple.dock", "autohide-delay", "-float", "1000"],
+        ["/usr/bin/killall", "Dock"],
+    ]
+    return DockHidePlan(snapshotToSave: hasRestoreFile ? nil : current, commands: commands)
+}
+
+/// 저장해 둔 값으로 되돌리는 명령. 원래 없던 키는 지운다.
+func dockRestoreCommands(for saved: DockDefaults) -> [[String]] {
+    var commands: [[String]] = []
+    if let autohide = saved.autohide {
+        commands.append(["/usr/bin/defaults", "write", "com.apple.dock", "autohide", "-bool", autohide ? "true" : "false"])
+    } else {
+        commands.append(["/usr/bin/defaults", "delete", "com.apple.dock", "autohide"])
+    }
+    if let delay = saved.autohideDelay {
+        commands.append(["/usr/bin/defaults", "write", "com.apple.dock", "autohide-delay", "-float", String(delay)])
+    } else {
+        commands.append(["/usr/bin/defaults", "delete", "com.apple.dock", "autohide-delay"])
+    }
+    commands.append(["/usr/bin/killall", "Dock"])
+    return commands
+}
+
+/// 복구 파일을 만든다. 이미 있으면 덮어쓰지 않는다(원래 값을 잃지 않게).
+@discardableResult
+func saveDockRestore(_ snapshot: DockDefaults, to url: URL) throws -> Bool {
+    if FileManager.default.fileExists(atPath: url.path) { return false }
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    do {
+        try encoder.encode(snapshot).write(to: url, options: .withoutOverwriting)
+        return true
+    } catch CocoaError.fileWriteFileExists {
+        return false
+    }
+}
+
+func loadDockRestore(from url: URL) throws -> DockDefaults {
+    try JSONDecoder().decode(DockDefaults.self, from: Data(contentsOf: url))
 }
 
 /// 기본 크기로 놓았을 때 화면을 넘는 폭(overflow)을 아이콘 수로 나눠 줄인다.
