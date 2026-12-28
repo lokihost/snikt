@@ -35,19 +35,88 @@ struct Config: Codable, Equatable {
         hiddenProviders = try c.decodeIfPresent([String].self, forKey: .hiddenProviders) ?? hiddenProviders
     }
 
+    enum Patch {
+        case replaceSystemDock(Bool)
+        case hiddenProviders(([String]) -> [String])
+        case blocks(([Block]) -> [Block])
+    }
+
+    private static func writeJSON(_ object: [String: Any], to url: URL) throws {
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+    }
+
+    private static func mergeBlocks(_ next: [Block], with rawBlocks: [[String: Any]], previousCount: Int) throws -> [[String: Any]] {
+        let offset = (next.count == previousCount + 1 && rawBlocks.count == previousCount) ? 1 : 0
+        return try next.enumerated().map { idx, block in
+            let encoded = try JSONEncoder().encode(block)
+            var dict = (try JSONSerialization.jsonObject(with: encoded) as? [String: Any]) ?? [:]
+            let rawIndex = idx - offset
+            if rawIndex >= 0, rawBlocks.indices.contains(rawIndex) {
+                var existing = rawBlocks[rawIndex]
+                for key in ["type", "title", "apps"] { existing.removeValue(forKey: key) }
+                for (key, value) in dict { existing[key] = value }
+                dict = existing
+            }
+            return dict
+        }
+    }
+
     func save(to url: URL) throws {
         let encoded = try JSONEncoder().encode(self)
         var merged = (try JSONSerialization.jsonObject(with: encoded) as? [String: Any]) ?? [:]
         if FileManager.default.fileExists(atPath: url.path) {
-            guard var existing = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] else {
+            let data = try Data(contentsOf: url)
+            let existingConfig = try JSONDecoder().decode(Config.self, from: data)
+            guard var existing = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 throw Failure("설정 파일 최상위가 JSON 객체가 아닙니다.")
+            }
+            if let existingRawBlocks = existing["blocks"] as? [[String: Any]] {
+                merged["blocks"] = try Self.mergeBlocks(blocks, with: existingRawBlocks, previousCount: existingConfig.blocks.count)
             }
             for (key, value) in merged { existing[key] = value }
             merged = existing
         }
-        let data = try JSONSerialization.data(withJSONObject: merged, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: url, options: .atomic)
+        try Self.writeJSON(merged, to: url)
+    }
+
+    /// 저장 직전에 디스크의 설정을 다시 읽어 해석하고, 실패하면 중단한다. 이번에 바꾼 키만 고쳐 쓴다.
+    @discardableResult
+    static func update(at url: URL, _ patch: Patch) throws -> Config {
+        var disk: Config
+        var raw: [String: Any]
+        let existed = FileManager.default.fileExists(atPath: url.path)
+        if existed {
+            let data = try Data(contentsOf: url)
+            disk = try JSONDecoder().decode(Config.self, from: data)
+            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw Failure("설정 파일 최상위가 JSON 객체가 아닙니다.")
+            }
+            raw = object
+        } else {
+            disk = Config()
+            let encoded = try JSONEncoder().encode(disk)
+            raw = (try JSONSerialization.jsonObject(with: encoded) as? [String: Any]) ?? [:]
+        }
+        switch patch {
+        case .replaceSystemDock(let value):
+            disk.replaceSystemDock = value
+            raw["replaceSystemDock"] = value
+        case .hiddenProviders(let transform):
+            let next = transform(disk.hiddenProviders)
+            disk.hiddenProviders = next
+            raw["hiddenProviders"] = next
+        case .blocks(let transform):
+            let previousCount = disk.blocks.count
+            let next = transform(disk.blocks)
+            if existed && next == disk.blocks { return disk }
+            let existingRawBlocks = raw["blocks"] as? [[String: Any]] ?? []
+            raw["blocks"] = try mergeBlocks(next, with: existingRawBlocks, previousCount: previousCount)
+            disk.blocks = next
+        }
+        try writeJSON(raw, to: url)
+        return disk
     }
 
     /// 파일이 없으면 기본값으로 만든다. 읽을 수 없는 파일은 덮어쓰지 않고 오류를 낸다.
@@ -75,10 +144,11 @@ struct ShownBlock: Equatable {
     var blockIndex: Int?
 }
 
-/// 설정 순서대로 그릴 블록. 빈 블록은 뺀다. running 은 어느 apps 블록에도 없는 앱만 담고,
-/// running·usage·trash 는 처음 것만 쓴다. 그릴 것이 없거나 needsUsage 면 안내를 보일 usage 를 붙이고,
-/// trash 는 설정에 없어도 항상 맨 오른쪽에 붙인다.
-func blocksToShow(_ blocks: [Block], running: [String], installed: (String) -> Bool, needsUsage: Bool = false) -> [ShownBlock] {
+/// 설정 순서대로 그릴 블록. 빈 블록은 뺀다(끌기 중에는 빈 apps 블록을 유지할 수 있다).
+/// running 은 어느 apps 블록에도 없는 앱만 담고, running·usage·trash 는 처음 것만 쓴다.
+/// 그릴 것이 없거나 needsUsage 면 안내를 보일 usage 를 붙이고, trash 는 설정에 없어도 항상 맨 오른쪽에 붙인다.
+func blocksToShow(_ blocks: [Block], running: [String], installed: (String) -> Bool,
+                  needsUsage: Bool = false, includeEmptyApps: Bool = false) -> [ShownBlock] {
     let live = Set(running)
     let pinned = Set(blocks.filter { $0.type == .apps }.flatMap { $0.apps ?? [] })
     func entries(_ ids: [String]) -> [AppEntry] {
@@ -91,7 +161,9 @@ func blocksToShow(_ blocks: [Block], running: [String], installed: (String) -> B
         case .apps:
             let apps = entries((block.apps ?? []).filter { live.contains($0) || installed($0) })
             let title = block.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !apps.isEmpty { shown.append(ShownBlock(type: .apps, title: title.isEmpty ? nil : title, apps: apps, blockIndex: index)) }
+            if !apps.isEmpty || includeEmptyApps {
+                shown.append(ShownBlock(type: .apps, title: title.isEmpty ? nil : title, apps: apps, blockIndex: index))
+            }
         case .running:
             let apps = entries(running.filter { !pinned.contains($0) })
             if !apps.isEmpty && !shown.contains(where: { $0.type == .running }) { shown.append(ShownBlock(type: .running, apps: apps)) }
@@ -101,7 +173,13 @@ func blocksToShow(_ blocks: [Block], running: [String], installed: (String) -> B
             if !shown.contains(where: { $0.type == .trash }) { shown.append(ShownBlock(type: .trash)) }
         }
     }
-    if (needsUsage || shown.isEmpty) && !shown.contains(where: { $0.type == .usage }) { shown.append(ShownBlock(type: .usage)) }
+    if (needsUsage || shown.isEmpty) && !shown.contains(where: { $0.type == .usage }) {
+        if let trashIndex = shown.firstIndex(where: { $0.type == .trash }) {
+            shown.insert(ShownBlock(type: .usage), at: trashIndex)
+        } else {
+            shown.append(ShownBlock(type: .usage))
+        }
+    }
     if !shown.contains(where: { $0.type == .trash }) { shown.append(ShownBlock(type: .trash)) }
     return shown
 }
@@ -113,38 +191,34 @@ let unremovableApps: Set<String> = ["com.apple.finder"]
 func canPinApp(_ id: String) -> Bool { !id.isEmpty && !id.hasPrefix("pid:") }
 func canRemovePinnedApp(_ id: String) -> Bool { !unremovableApps.contains(id) }
 
-/// 고정 앱을 지정한 apps 블록·위치로 옮기거나 새로 고정한다. 중복은 만들지 않는다.
-func movePinnedApp(_ id: String, in blocks: [Block], toBlock targetBlock: Int, at targetIndex: Int) -> [Block] {
+/// 고정 앱을 지정한 apps 블록의 특정 앱 앞(nil 이면 끝)으로 옮기거나 새로 고정한다. 중복은 만들지 않는다.
+func movePinnedApp(_ id: String, in blocks: [Block], toBlock targetBlock: Int, before beforeAppID: String? = nil) -> [Block] {
     guard canPinApp(id), blocks.indices.contains(targetBlock), blocks[targetBlock].type == .apps else { return blocks }
+    if beforeAppID == id, (blocks[targetBlock].apps ?? []).contains(id) { return blocks }
     var next = blocks
     for i in next.indices where next[i].type == .apps {
         next[i].apps?.removeAll { $0 == id }
     }
     var apps = next[targetBlock].apps ?? []
-    let clamped = min(max(0, targetIndex), apps.count)
-    apps.insert(id, at: clamped)
+    let insertAt = beforeAppID.flatMap { apps.firstIndex(of: $0) } ?? apps.count
+    apps.insert(id, at: insertAt)
     next[targetBlock].apps = apps
     return next
 }
 
 /// 앱을 고정한다. 이미 어느 apps 블록에 있으면 중복 추가하지 않고, 위치가 지정된 경우에만 옮긴다.
-func pinApp(_ id: String, into blocks: [Block], blockIndex: Int? = nil, at insertIndex: Int? = nil) -> [Block] {
+func pinApp(_ id: String, into blocks: [Block], blockIndex: Int? = nil, before beforeAppID: String? = nil) -> [Block] {
     guard canPinApp(id) else { return blocks }
     let alreadyPinned = blocks.contains { $0.type == .apps && ($0.apps ?? []).contains(id) }
     if alreadyPinned {
-        if let target = blockIndex {
-            let fallback = blocks.indices.contains(target) ? (blocks[target].apps?.count ?? 0) : 0
-            return movePinnedApp(id, in: blocks, toBlock: target, at: insertIndex ?? fallback)
-        }
-        return blocks
+        guard let target = blockIndex else { return blocks }
+        return movePinnedApp(id, in: blocks, toBlock: target, before: beforeAppID)
     }
     if let target = blockIndex, blocks.indices.contains(target), blocks[target].type == .apps {
-        let count = blocks[target].apps?.count ?? 0
-        return movePinnedApp(id, in: blocks, toBlock: target, at: insertIndex ?? count)
+        return movePinnedApp(id, in: blocks, toBlock: target, before: beforeAppID)
     }
     if let firstApps = blocks.firstIndex(where: { $0.type == .apps }) {
-        let count = blocks[firstApps].apps?.count ?? 0
-        return movePinnedApp(id, in: blocks, toBlock: firstApps, at: insertIndex ?? count)
+        return movePinnedApp(id, in: blocks, toBlock: firstApps, before: beforeAppID)
     }
     return [Block(type: .apps, apps: [id])] + blocks
 }
@@ -160,15 +234,19 @@ func removePinnedApp(_ id: String, from blocks: [Block]) -> [Block] {
 }
 
 enum DockDropResult: Equatable {
-    case move(blockIndex: Int, index: Int)
+    case move(blockIndex: Int, beforeAppID: String?)
     case remove
     case cancel
 }
 
 struct AppsBlockDropArea: Equatable {
+    struct IconSlot: Equatable {
+        let appID: String
+        let midX: CGFloat
+    }
     let blockIndex: Int
     let frame: CGRect
-    let iconMidXs: [CGFloat]
+    let icons: [IconSlot]
 }
 
 /// 클릭과 끌기를 구분하는 이동 거리 문턱.
@@ -180,8 +258,8 @@ func isDragStart(from start: CGPoint, to current: CGPoint, threshold: CGFloat = 
 func classifyDrop(point: CGPoint, barFrame: CGRect, appsBlocks: [AppsBlockDropArea],
                   removable: Bool, removeThreshold: CGFloat = 60) -> DockDropResult {
     for block in appsBlocks where block.frame.insetBy(dx: -10, dy: -18).contains(point) {
-        let index = block.iconMidXs.filter { $0 < point.x }.count
-        return .move(blockIndex: block.blockIndex, index: index)
+        let beforeAppID = block.icons.first(where: { $0.midX >= point.x })?.appID
+        return .move(blockIndex: block.blockIndex, beforeAppID: beforeAppID)
     }
     if removable && point.y > barFrame.maxY + removeThreshold {
         return .remove
@@ -239,9 +317,25 @@ enum DockSyncAction: Equatable, Sendable {
 }
 
 /// 설정과 복구 파일 유무로 지금 원래 Dock 에 할 일을 정한다.
-func dockSyncAction(replaceSystemDock: Bool, hasRestoreFile: Bool) -> DockSyncAction {
+/// 설정 파일이 깨져 있어도 복구 파일이 남아 있으면 시작 때 복구한다.
+func dockSyncAction(replaceSystemDock: Bool, hasRestoreFile: Bool, configBroken: Bool = false) -> DockSyncAction {
+    if configBroken { return hasRestoreFile ? .restore : .none }
     if replaceSystemDock { return .hide }
     return hasRestoreFile ? .restore : .none
+}
+
+/// 숨기기 직전 기존 복구 파일이 읽히는지 검사하고 실행 계획을 세운다.
+/// 깨진 복구 파일은 지우지 않고 그대로 둔 채 오류를 던져 숨기기를 막는다.
+func prepareDockHide(current: DockDefaults, restoreURL: URL) throws -> DockHidePlan {
+    let hasFile = FileManager.default.fileExists(atPath: restoreURL.path)
+    if hasFile {
+        do {
+            _ = try loadDockRestore(from: restoreURL)
+        } catch {
+            throw Failure("기존 복구 파일이 손상되어 원래 Dock 을 숨기지 않았습니다: \(restoreURL.path)")
+        }
+    }
+    return dockHidePlan(current: current, hasRestoreFile: hasFile)
 }
 
 /// 숨길 때 저장할 값과 실행할 명령. 복구 파일이 이미 있으면 덮어쓰지 않고, 이미 숨김 상태면 다시 띄우지 않는다.
@@ -272,19 +366,22 @@ func dockRestoreCommands(for saved: DockDefaults) -> [[String]] {
     return commands
 }
 
-/// 복구 파일을 만든다. 이미 있으면 덮어쓰지 않는다(원래 값을 잃지 않게).
+/// 복구 파일을 임시 이름으로 다 쓴 뒤 원자적으로 옮긴다. 이미 있으면 덮어쓰지 않는다(원래 값을 잃지 않게).
 @discardableResult
 func saveDockRestore(_ snapshot: DockDefaults, to url: URL) throws -> Bool {
     if FileManager.default.fileExists(atPath: url.path) { return false }
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    do {
-        try encoder.encode(snapshot).write(to: url, options: .withoutOverwriting)
-        return true
-    } catch CocoaError.fileWriteFileExists {
-        return false
-    }
+    let data = try encoder.encode(snapshot)
+    let dir = url.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let temp = dir.appendingPathComponent(".dock-restore-\(UUID().uuidString).tmp")
+    try data.write(to: temp, options: .atomic)
+    defer { try? FileManager.default.removeItem(at: temp) }
+    if link(temp.path, url.path) == 0 { return true }
+    let err = errno
+    if err == EEXIST { return false }
+    throw Failure("복구 파일을 저장하지 못했습니다: \(String(cString: strerror(err)))")
 }
 
 func loadDockRestore(from url: URL) throws -> DockDefaults {
