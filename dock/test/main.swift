@@ -20,9 +20,9 @@ let play = Block(type: .apps, title: "", apps: ["c"])
 check("설정 순서, apps 여러 개, 이름표, 중복·미설치 제외, running 은 나머지만, trash 자동 추가",
       show([Block(type: .usage), work, Block(type: .running), play], ["c", "d", "b", "d"]) == [
     ShownBlock(type: .usage),
-    ShownBlock(type: .apps, title: "일", apps: [AppEntry(id: "a", running: false), AppEntry(id: "b", running: true)]),
+    ShownBlock(type: .apps, title: "일", apps: [AppEntry(id: "a", running: false), AppEntry(id: "b", running: true)], blockIndex: 1),
     ShownBlock(type: .running, apps: [AppEntry(id: "d", running: true)]),
-    ShownBlock(type: .apps, apps: [AppEntry(id: "c", running: true)]),
+    ShownBlock(type: .apps, apps: [AppEntry(id: "c", running: true)], blockIndex: 3),
     ShownBlock(type: .trash),
 ])
 check("빈 블록은 안 그림", show([Block(type: .apps, title: "빈"), Block(type: .apps, apps: ["missing"]), play, Block(type: .running)], ["c"]).map(\.type) == [.apps, .trash])
@@ -35,6 +35,53 @@ check("trash 배치: 없으면 맨 오른쪽, 있으면 지정 자리, 두 번 �
 check("그릴 것이 없으면 usage 와 trash", show([], []).map(\.type) == [.usage, .trash])
 check("설정 오류 안내 자리", show([play], [], needsUsage: true).map(\.type) == [.apps, .usage, .trash]
     && show([Block(type: .usage)], [], needsUsage: true).map(\.type) == [.usage, .trash])
+
+// 아이콘 추가·삭제·이동·블록 간 이동·중복 방지·삭제 불가·끌기 판정
+let editBlocksBase = [
+    Block(type: .apps, title: "기본", apps: ["com.apple.finder", "com.apple.Safari", "com.apple.Terminal"]),
+    Block(type: .apps, title: "개발", apps: ["com.dev.a", "com.dev.b"]),
+    Block(type: .running),
+    Block(type: .usage),
+    Block(type: .trash),
+]
+check("앱 추가: 첫 apps 블록 끝에 추가, 중복 추가 안 함",
+      pinApp("com.new.app", into: editBlocksBase)[0].apps == ["com.apple.finder", "com.apple.Safari", "com.apple.Terminal", "com.new.app"]
+      && pinApp("com.dev.a", into: editBlocksBase) == editBlocksBase
+      && pinApp("pid:123", into: editBlocksBase) == editBlocksBase)
+check("apps 블록이 없으면 새로 만들어 추가",
+      pinApp("com.new.app", into: [Block(type: .running), Block(type: .usage)]) == [Block(type: .apps, apps: ["com.new.app"]), Block(type: .running), Block(type: .usage)])
+check("앱 삭제: 일반 고정 앱 삭제, Finder 는 삭제 불가",
+      removePinnedApp("com.apple.Safari", from: editBlocksBase)[0].apps == ["com.apple.finder", "com.apple.Terminal"]
+      && removePinnedApp("com.apple.finder", from: editBlocksBase) == editBlocksBase
+      && !canRemovePinnedApp("com.apple.finder") && canRemovePinnedApp("com.apple.Safari"))
+check("블록 안 위치 이동",
+      movePinnedApp("com.apple.Terminal", in: editBlocksBase, toBlock: 0, at: 0)[0].apps == ["com.apple.Terminal", "com.apple.finder", "com.apple.Safari"]
+      && movePinnedApp("com.apple.finder", in: editBlocksBase, toBlock: 0, at: 2)[0].apps == ["com.apple.Safari", "com.apple.Terminal", "com.apple.finder"])
+let movedAcross = movePinnedApp("com.apple.Safari", in: editBlocksBase, toBlock: 1, at: 1)
+check("블록 사이 이동: 원래 블록에서 빠지고 새 블록 지정 자리에 들어가며 중복 없음, title 유지",
+      movedAcross[0].apps == ["com.apple.finder", "com.apple.Terminal"]
+      && movedAcross[0].title == "기본"
+      && movedAcross[1].apps == ["com.dev.a", "com.apple.Safari", "com.dev.b"]
+      && movedAcross[1].title == "개발")
+check("running 앱을 apps 블록 특정 자리에 끌어서 고정",
+      movePinnedApp("com.run.app", in: editBlocksBase, toBlock: 1, at: 0)[1].apps == ["com.run.app", "com.dev.a", "com.dev.b"])
+check("이미 고정된 앱을 지정 자리에 pin 하면 중복 없이 이동",
+      pinApp("com.dev.b", into: editBlocksBase, blockIndex: 0, at: 1)[0].apps == ["com.apple.finder", "com.dev.b", "com.apple.Safari", "com.apple.Terminal"]
+      && pinApp("com.dev.b", into: editBlocksBase, blockIndex: 0, at: 1)[1].apps == ["com.dev.a"])
+check("끌기 문턱 판정",
+      !isDragStart(from: CGPoint(x: 10, y: 10), to: CGPoint(x: 13, y: 14))
+      && isDragStart(from: CGPoint(x: 10, y: 10), to: CGPoint(x: 16, y: 10)))
+let dropAreas = [
+    AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 100, y: 8, width: 150, height: 64), iconMidXs: [130, 180, 230]),
+    AppsBlockDropArea(blockIndex: 1, frame: CGRect(x: 270, y: 8, width: 100, height: 64), iconMidXs: [300, 350]),
+]
+let barRect = CGRect(x: 100, y: 8, width: 500, height: 64)
+check("놓기 판정: 블록 안 슬롯·블록 간 이동·위쪽 삭제·근처 취소·삭제 불가 취소",
+      classifyDrop(point: CGPoint(x: 155, y: 40), barFrame: barRect, appsBlocks: dropAreas, removable: true) == .move(blockIndex: 0, index: 1)
+      && classifyDrop(point: CGPoint(x: 360, y: 40), barFrame: barRect, appsBlocks: dropAreas, removable: true) == .move(blockIndex: 1, index: 2)
+      && classifyDrop(point: CGPoint(x: 200, y: 150), barFrame: barRect, appsBlocks: dropAreas, removable: true) == .remove
+      && classifyDrop(point: CGPoint(x: 200, y: 110), barFrame: barRect, appsBlocks: dropAreas, removable: true) == .cancel
+      && classifyDrop(point: CGPoint(x: 200, y: 150), barFrame: barRect, appsBlocks: dropAreas, removable: false) == .cancel)
 
 // 배치
 let screen = CGRect(x: 0, y: 0, width: 1000, height: 800)
@@ -169,16 +216,20 @@ check("빠진 키는 기본값", partial.blocks == Config().blocks && partial.us
 try Data(#"{"blocks":"#.utf8).write(to: file)
 check("깨진 파일은 오류, 덮어쓰지 않음", try message { _ = try Config.load(from: file) } != nil
     && Data(contentsOf: file) == Data(#"{"blocks":"#.utf8))
-try Data(#"{"blocks":[{"type":"usage"},{"type":"apps","title":"일","apps":["a"],"color":1},{"type":"running"},{"type":"trash"}],"replaceSystemDock":true,"hiddenProviders":["codex","old"]}"#.utf8).write(to: file)
+try Data(#"{"blocks":[{"type":"usage"},{"type":"apps","title":"일","apps":["a"],"color":1},{"type":"running"},{"type":"trash"}],"replaceSystemDock":true,"hiddenProviders":["codex","old"],"customExtra":42}"#.utf8).write(to: file)
 let loadedRich = try Config.load(from: file)
 check("blocks·replaceSystemDock·hiddenProviders 해석", loadedRich.blocks == [Block(type: .usage), Block(type: .apps, title: "일", apps: ["a"]), Block(type: .running), Block(type: .trash)]
     && loadedRich.replaceSystemDock == true && loadedRich.hiddenProviders == ["codex", "old"])
-var toggled = Config()
-toggled.replaceSystemDock = true
+var toggled = loadedRich
 toggled.hiddenProviders = ["gemini"]
 try toggled.save(to: file)
 let reloadedToggled = try Config.load(from: file)
-check("설정 저장 뒤 다시 읽기", reloadedToggled.replaceSystemDock == true && reloadedToggled.hiddenProviders == ["gemini"])
+let rawSaved = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]
+check("설정 저장 뒤 다시 읽기 및 모르는 키 보존", reloadedToggled.replaceSystemDock == true && reloadedToggled.hiddenProviders == ["gemini"]
+    && (rawSaved?["customExtra"] as? Int) == 42)
+try Data(#"{"blocks":"#.utf8).write(to: file)
+check("깨진 설정 파일에는 save 덮어쓰지 않음", try message { try toggled.save(to: file) } != nil
+    && Data(contentsOf: file) == Data(#"{"blocks":"#.utf8))
 let restoreFile = folder.appendingPathComponent("DockLab/dock-restore.json")
 let firstSaved = DockDefaults(autohide: false, autohideDelay: nil)
 check("복구 파일 첫 저장", try saveDockRestore(firstSaved, to: restoreFile) == true && loadDockRestore(from: restoreFile) == firstSaved)

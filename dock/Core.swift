@@ -36,10 +36,18 @@ struct Config: Codable, Equatable {
     }
 
     func save(to url: URL) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let encoded = try JSONEncoder().encode(self)
+        var merged = (try JSONSerialization.jsonObject(with: encoded) as? [String: Any]) ?? [:]
+        if FileManager.default.fileExists(atPath: url.path) {
+            guard var existing = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] else {
+                throw Failure("설정 파일 최상위가 JSON 객체가 아닙니다.")
+            }
+            for (key, value) in merged { existing[key] = value }
+            merged = existing
+        }
+        let data = try JSONSerialization.data(withJSONObject: merged, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try encoder.encode(self).write(to: url, options: .atomic)
+        try data.write(to: url, options: .atomic)
     }
 
     /// 파일이 없으면 기본값으로 만든다. 읽을 수 없는 파일은 덮어쓰지 않고 오류를 낸다.
@@ -64,6 +72,7 @@ struct ShownBlock: Equatable {
     let type: Block.Kind
     var title: String?
     var apps: [AppEntry] = []
+    var blockIndex: Int?
 }
 
 /// 설정 순서대로 그릴 블록. 빈 블록은 뺀다. running 은 어느 apps 블록에도 없는 앱만 담고,
@@ -77,12 +86,12 @@ func blocksToShow(_ blocks: [Block], running: [String], installed: (String) -> B
         return ids.filter { seen.insert($0).inserted }.map { AppEntry(id: $0, running: live.contains($0)) }
     }
     var shown: [ShownBlock] = []
-    for block in blocks {
+    for (index, block) in blocks.enumerated() {
         switch block.type {
         case .apps:
             let apps = entries((block.apps ?? []).filter { live.contains($0) || installed($0) })
             let title = block.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !apps.isEmpty { shown.append(ShownBlock(type: .apps, title: title.isEmpty ? nil : title, apps: apps)) }
+            if !apps.isEmpty { shown.append(ShownBlock(type: .apps, title: title.isEmpty ? nil : title, apps: apps, blockIndex: index)) }
         case .running:
             let apps = entries(running.filter { !pinned.contains($0) })
             if !apps.isEmpty && !shown.contains(where: { $0.type == .running }) { shown.append(ShownBlock(type: .running, apps: apps)) }
@@ -95,6 +104,89 @@ func blocksToShow(_ blocks: [Block], running: [String], installed: (String) -> B
     if (needsUsage || shown.isEmpty) && !shown.contains(where: { $0.type == .usage }) { shown.append(ShownBlock(type: .usage)) }
     if !shown.contains(where: { $0.type == .trash }) { shown.append(ShownBlock(type: .trash)) }
     return shown
+}
+
+// MARK: 아이콘 편집·끌기 판정
+
+let unremovableApps: Set<String> = ["com.apple.finder"]
+
+func canPinApp(_ id: String) -> Bool { !id.isEmpty && !id.hasPrefix("pid:") }
+func canRemovePinnedApp(_ id: String) -> Bool { !unremovableApps.contains(id) }
+
+/// 고정 앱을 지정한 apps 블록·위치로 옮기거나 새로 고정한다. 중복은 만들지 않는다.
+func movePinnedApp(_ id: String, in blocks: [Block], toBlock targetBlock: Int, at targetIndex: Int) -> [Block] {
+    guard canPinApp(id), blocks.indices.contains(targetBlock), blocks[targetBlock].type == .apps else { return blocks }
+    var next = blocks
+    for i in next.indices where next[i].type == .apps {
+        next[i].apps?.removeAll { $0 == id }
+    }
+    var apps = next[targetBlock].apps ?? []
+    let clamped = min(max(0, targetIndex), apps.count)
+    apps.insert(id, at: clamped)
+    next[targetBlock].apps = apps
+    return next
+}
+
+/// 앱을 고정한다. 이미 어느 apps 블록에 있으면 중복 추가하지 않고, 위치가 지정된 경우에만 옮긴다.
+func pinApp(_ id: String, into blocks: [Block], blockIndex: Int? = nil, at insertIndex: Int? = nil) -> [Block] {
+    guard canPinApp(id) else { return blocks }
+    let alreadyPinned = blocks.contains { $0.type == .apps && ($0.apps ?? []).contains(id) }
+    if alreadyPinned {
+        if let target = blockIndex {
+            let fallback = blocks.indices.contains(target) ? (blocks[target].apps?.count ?? 0) : 0
+            return movePinnedApp(id, in: blocks, toBlock: target, at: insertIndex ?? fallback)
+        }
+        return blocks
+    }
+    if let target = blockIndex, blocks.indices.contains(target), blocks[target].type == .apps {
+        let count = blocks[target].apps?.count ?? 0
+        return movePinnedApp(id, in: blocks, toBlock: target, at: insertIndex ?? count)
+    }
+    if let firstApps = blocks.firstIndex(where: { $0.type == .apps }) {
+        let count = blocks[firstApps].apps?.count ?? 0
+        return movePinnedApp(id, in: blocks, toBlock: firstApps, at: insertIndex ?? count)
+    }
+    return [Block(type: .apps, apps: [id])] + blocks
+}
+
+/// 고정 앱을 해제한다. Finder 는 삭제하지 않는다.
+func removePinnedApp(_ id: String, from blocks: [Block]) -> [Block] {
+    guard canRemovePinnedApp(id) else { return blocks }
+    var next = blocks
+    for i in next.indices where next[i].type == .apps {
+        next[i].apps?.removeAll { $0 == id }
+    }
+    return next
+}
+
+enum DockDropResult: Equatable {
+    case move(blockIndex: Int, index: Int)
+    case remove
+    case cancel
+}
+
+struct AppsBlockDropArea: Equatable {
+    let blockIndex: Int
+    let frame: CGRect
+    let iconMidXs: [CGFloat]
+}
+
+/// 클릭과 끌기를 구분하는 이동 거리 문턱.
+func isDragStart(from start: CGPoint, to current: CGPoint, threshold: CGFloat = 6) -> Bool {
+    hypot(current.x - start.x, current.y - start.y) >= threshold
+}
+
+/// 끌기 끝 지점(화면 좌표)으로 이동·삭제·취소를 판정한다.
+func classifyDrop(point: CGPoint, barFrame: CGRect, appsBlocks: [AppsBlockDropArea],
+                  removable: Bool, removeThreshold: CGFloat = 60) -> DockDropResult {
+    for block in appsBlocks where block.frame.insetBy(dx: -10, dy: -18).contains(point) {
+        let index = block.iconMidXs.filter { $0 < point.x }.count
+        return .move(blockIndex: block.blockIndex, index: index)
+    }
+    if removable && point.y > barFrame.maxY + removeThreshold {
+        return .remove
+    }
+    return .cancel
 }
 
 // MARK: 배치
