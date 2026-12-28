@@ -43,23 +43,28 @@ final class Gauge: NSView {
     return stack
 }
 
-/// 유리 위에 바탕색을 깐다. 유리만으로는 어두운 창 위에서 글자 대비가 모자란다.
-@MainActor func plate(_ content: NSView, fill: NSColor, radius: CGFloat, x: CGFloat, y: CGFloat) -> NSView {
-    let box = NSBox()
-    box.boxType = .custom
-    box.borderWidth = 0
-    box.cornerRadius = radius
-    box.fillColor = fill
+/// 유리 판 안쪽 여백만 잡는다. 배경색을 덮지 않아 Liquid Glass 질감과 시스템 투명도 설정을 그대로 따른다.
+@MainActor func inset(_ content: NSView, x: CGFloat, y: CGFloat) -> NSView {
+    let container = NSView()
     content.translatesAutoresizingMaskIntoConstraints = false
-    box.addSubview(content)
-    let safe = box.safeAreaLayoutGuide  // 팝오버 화살표 자리를 뺀 안쪽
+    container.addSubview(content)
+    let safe = container.safeAreaLayoutGuide  // 팝오버 화살표 자리를 뺀 안쪽
     NSLayoutConstraint.activate([
         content.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: x),
         content.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -x),
         content.topAnchor.constraint(equalTo: safe.topAnchor, constant: y),
         content.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -y),
     ])
-    return box
+    return container
+}
+
+/// macOS 26 공개 API 기반 Liquid Glass 판.
+@MainActor func glassPlate(_ content: NSView, radius: CGFloat, x: CGFloat, y: CGFloat) -> NSGlassEffectView {
+    let glass = NSGlassEffectView()
+    glass.style = .regular
+    glass.cornerRadius = radius
+    glass.contentView = inset(content, x: x, y: y)
+    return glass
 }
 
 /// com.apple.dock 숨김·복구를 직렬화한다. SIGTERM·SIGINT 에서도 안전하게 부를 수 있다.
@@ -150,6 +155,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     let usageButton = BarButton(title: "", target: nil, action: nil)
+    let glassContainer = NSGlassEffectContainerView()
     let bar = stack([], .horizontal, spacing: 10, align: .centerY)
     let menu = NSMenu()
     let usageMenu = NSMenu()
@@ -211,7 +217,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         bar.menu = menu
         usageButton.menu = usageMenu  // 손쉬운 사용의 '메뉴 보기'는 버튼 자신의 메뉴만 연다
 
-        panel.contentView = bar
+        glassContainer.spacing = 0  // 블록 사이는 띄운 채 유리 렌더링만 한 묶음으로 처리한다
+        glassContainer.contentView = bar
+        panel.contentView = glassContainer
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.level = .floating
@@ -220,7 +228,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         panel.allowsToolTipsWhenApplicationIsInactive = true
         panel.title = "DockLab"
         popover.behavior = .transient
-        popover.hasFullSizeContent = true
         popover.delegate = self
     }
 
@@ -295,9 +302,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             views.insert(field, at: 0)
         }
         let row = stack(views, .horizontal, spacing: 6, align: .centerY)
-        let glass = NSGlassEffectView()
-        glass.cornerRadius = 18
-        glass.contentView = plate(row, fill: .windowBackgroundColor.withAlphaComponent(0.65), radius: 18, x: 12, y: 0)
+        let glass = glassPlate(row, radius: 20, x: 12, y: 0)
         glass.heightAnchor.constraint(equalToConstant: 64).isActive = true
         if block.type == .usage { glass.menu = usageMenu }
         return glass
@@ -534,7 +539,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         let content = stack(rows, .vertical, spacing: 10, align: .leading)
         let controller = NSViewController()
-        let view = plate(content, fill: .windowBackgroundColor, radius: 0, x: 16, y: 14)
+        let view = inset(content, x: 16, y: 14)
         view.menu = usageMenu
         controller.view = view
         controller.preferredContentSize = NSSize(width: content.fittingSize.width + 32, height: content.fittingSize.height + 28)
