@@ -784,9 +784,23 @@ func classifyDrop(point: CGPoint, barFrame: CGRect, appsBlocks: [AppsBlockDropAr
     return .cancel
 }
 
-// MARK: 폴더 펼친 판 배치·애니메이션
+// MARK: 폴더 펼친 판 배치·모션
 
 let folderGridColumns = 5
+
+struct DockMotion: Equatable, Sendable {
+    let reduceMotion: Bool
+
+    var isEnabled: Bool { !reduceMotion }
+    var dragShiftDuration: TimeInterval { reduceMotion ? 0 : 0.16 }
+    var popupOpenDuration: TimeInterval { reduceMotion ? 0 : 0.18 }
+    var popupCloseDuration: TimeInterval { reduceMotion ? 0 : 0.13 }
+    var coldLaunchBounceDuration: TimeInterval { reduceMotion ? 0 : 0.52 }
+    var runningBounceDuration: TimeInterval { reduceMotion ? 0 : 0.24 }
+    var positionExitDuration: TimeInterval { reduceMotion ? 0 : 0.09 }
+    var positionEnterDuration: TimeInterval { reduceMotion ? 0 : 0.18 }
+    var sizeTransitionDuration: TimeInterval { reduceMotion ? 0 : 0.16 }
+}
 
 struct FolderPanelLayout: Equatable {
     let columns: Int
@@ -797,9 +811,26 @@ struct FolderPanelLayout: Equatable {
     let frame: CGRect
 }
 
-/// 동작 줄이기가 켜져 있으면 0초, 아니면 0.15초 나타남 효과를 쓴다.
 func folderOpenAnimationDuration(reduceMotion: Bool) -> TimeInterval {
-    reduceMotion ? 0 : 0.15
+    DockMotion(reduceMotion: reduceMotion).popupOpenDuration
+}
+
+func inwardBounceVector(for position: DockPosition, amplitude: CGFloat, isFlipped: Bool = false) -> CGVector {
+    switch position {
+    case .bottom: CGVector(dx: 0, dy: isFlipped ? -amplitude : amplitude)
+    case .top: CGVector(dx: 0, dy: isFlipped ? amplitude : -amplitude)
+    case .left: CGVector(dx: amplitude, dy: 0)
+    case .right: CGVector(dx: -amplitude, dy: 0)
+    }
+}
+
+func edgeOffsetRect(_ frame: CGRect, toward position: DockPosition, distance: CGFloat) -> CGRect {
+    switch position {
+    case .bottom: frame.offsetBy(dx: 0, dy: -distance)
+    case .top: frame.offsetBy(dx: 0, dy: distance)
+    case .left: frame.offsetBy(dx: -distance, dy: 0)
+    case .right: frame.offsetBy(dx: distance, dy: 0)
+    }
 }
 
 /// 펼친 폴더 판의 5열 격자 크기, 화면 높이 60% 초과 시 스크롤 여부, 화면 안쪽 원점을 계산한다.

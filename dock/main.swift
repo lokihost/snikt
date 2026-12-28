@@ -183,24 +183,39 @@ final class Gauge: NSView {
 
 /// 메뉴 안에서 끌고 있는 동안 즉시 반영하고 마우스를 놓을 때 한 번만 저장하는 슬라이더.
 final class MenuSlider: NSSlider {
+    var onPressJump: ((Double) -> Void)?
     var onDrag: ((Double) -> Void)?
     var onCommit: ((Double) -> Void)?
+    private var didMoveInTrack = false
 
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
+        didMoveInTrack = false
         super.mouseDown(with: event)
+        didMoveInTrack = false
         onCommit?(doubleValue)
+    }
+
+    func notifyTrackStep(_ next: Double) {
+        if !didMoveInTrack {
+            didMoveInTrack = true
+            if let onPressJump {
+                onPressJump(next)
+                return
+            }
+        }
+        onDrag?(next)
     }
 
     override func accessibilityPerformIncrement() -> Bool {
         let ok = super.accessibilityPerformIncrement()
-        if ok { onDrag?(doubleValue); onCommit?(doubleValue) }
+        if ok { onPressJump?(doubleValue) ?? onDrag?(doubleValue); onCommit?(doubleValue) }
         return ok
     }
 
     override func accessibilityPerformDecrement() -> Bool {
         let ok = super.accessibilityPerformDecrement()
-        if ok { onDrag?(doubleValue); onCommit?(doubleValue) }
+        if ok { onPressJump?(doubleValue) ?? onDrag?(doubleValue); onCommit?(doubleValue) }
         return ok
     }
 }
@@ -218,6 +233,10 @@ final class BlockPlateView: NSView {
         self.isEmptyApps = isEmptyApps
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        clipsToBounds = false
+        content.wantsLayer = true
+        content.clipsToBounds = false
 
         glass.style = .regular
         glass.cornerRadius = 20
@@ -226,6 +245,8 @@ final class BlockPlateView: NSView {
         addSubview(glass)
 
         let body = inset(content, x: isVertical ? 0 : 12, y: isVertical ? 12 : 0)
+        body.wantsLayer = true
+        body.clipsToBounds = false
         body.translatesAutoresizingMaskIntoConstraints = false
         addSubview(body)
 
@@ -372,7 +393,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var isExternalDragging = false
     var pendingAppsRefresh = false
     var dropPlaceholder: NSView?
+    var dropPlaceholderMainConstraint: NSLayoutConstraint?
+    var retiringPlaceholders = Set<ObjectIdentifier>()
     var currentDropSlot: (blockIndex: Int, before: PinnedTarget?)?
+    var positionTransitionToken = 0
     weak var highlightedDropButton: BarButton?
     let iconWidths = NSHashTable<NSLayoutConstraint>.weakObjects()  // 블록을 버리면 같이 사라진다
     let providerIconWidths = NSHashTable<NSLayoutConstraint>.weakObjects()
@@ -448,6 +472,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         usageButton.menu = usageMenu  // 손쉬운 사용의 '메뉴 보기'는 버튼 자신의 메뉴만 연다
 
         glassContainer.spacing = 0  // 블록 사이는 띄운 채 유리 렌더링만 한 묶음으로 처리한다
+        glassContainer.wantsLayer = true
+        glassContainer.clipsToBounds = false
+        bar.wantsLayer = true
+        bar.clipsToBounds = false
         glassContainer.contentView = bar
         glassContainer.onExternalDrag = { [weak self] urls, point in self?.handleExternalDrag(urls: urls, at: point) ?? [] }
         glassContainer.onExternalExit = { [weak self] in self?.handleExternalExit() }
@@ -493,7 +521,19 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         folderGlassView?.alphaValue = alpha
     }
 
+    var currentMotion: DockMotion {
+        DockMotion(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+
+    var uiEaseOut: CAMediaTimingFunction {
+        CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+    }
+
     @objc func layoutBar() {
+        performLayoutBar(animatedDuration: 0)
+    }
+
+    func performLayoutBar(animatedDuration: TimeInterval) {
         guard let screen = NSScreen.screens.first else { return }
         let position = config.appearance.position
         let preferred = config.appearance.iconSize
@@ -524,7 +564,18 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let origin = barOrigin(size: size, screen: screen.frame, visible: screen.visibleFrame,
                                dock: readSystemDock(), replaceSystemDock: config.replaceSystemDock,
                                position: position)
-        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        let targetFrame = NSRect(origin: origin, size: size)
+        if animatedDuration > 0, panel.isVisible, panel.frame.size != .zero {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = animatedDuration
+                ctx.timingFunction = uiEaseOut
+                ctx.allowsImplicitAnimation = true
+                bar.layoutSubtreeIfNeeded()
+                panel.animator().setFrame(targetFrame, display: true)
+            }
+        } else {
+            panel.setFrame(targetFrame, display: true)
+        }
     }
 
     /// 원래 Dock 의 위치·크기를 읽기만 한다.
@@ -637,17 +688,21 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func makeTileContainer(button: BarButton, running: Bool, position: DockPosition) -> NSStackView {
+        button.wantsLayer = true
         let mark = runningMarkView(visible: running, isVertical: position.isVertical)
-        switch position {
+        let container: NSStackView = switch position {
         case .bottom:
-            return stack([button, mark], .vertical, spacing: 3, align: .centerX)
+            stack([button, mark], .vertical, spacing: 3, align: .centerX)
         case .top:
-            return stack([mark, button], .vertical, spacing: 3, align: .centerX)
+            stack([mark, button], .vertical, spacing: 3, align: .centerX)
         case .left:
-            return stack([mark, button], .horizontal, spacing: 3, align: .centerY)
+            stack([mark, button], .horizontal, spacing: 3, align: .centerY)
         case .right:
-            return stack([button, mark], .horizontal, spacing: 3, align: .centerY)
+            stack([button, mark], .horizontal, spacing: 3, align: .centerY)
         }
+        container.wantsLayer = true
+        container.clipsToBounds = false
+        return container
     }
 
     func trashTile(position: DockPosition) -> NSView {
@@ -786,7 +841,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             let glassRect = panel.convertToScreen(entry.glass.convert(entry.glass.bounds, to: nil))
             let start = entry.hasTitle ? 1 : 0
             let icons: [AppsBlockDropArea.IconSlot] = entry.row.arrangedSubviews.dropFirst(start).compactMap { view in
-                guard view !== dropPlaceholder, view !== excludedTile, !view.isHidden,
+                guard view !== dropPlaceholder,
+                      !retiringPlaceholders.contains(ObjectIdentifier(view)),
+                      view !== excludedTile,
+                      !view.isHidden,
                       let btn = tileButton(for: view), let target = btn.pinnedTarget else { return nil }
                 let rect = panel.convertToScreen(btn.convert(btn.bounds, to: nil))
                 let acceptsFolder: Bool = switch target {
@@ -819,43 +877,105 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     func showDropPlaceholder(blockIndex: Int, before: PinnedTarget?) {
         clearHighlightedDropTarget()
         if currentDropSlot?.blockIndex == blockIndex && currentDropSlot?.before == before { return }
-        clearDropPlaceholder(animate: false)
-        guard let entry = appsBlockRows[blockIndex] else { return }
+        guard let entry = appsBlockRows[blockIndex] else {
+            clearDropPlaceholder(animate: false)
+            return
+        }
+        let duration = currentMotion.dragShiftDuration
+        let isVertical = config.appearance.position.isVertical
         let iconW = currentIconWidth()
+
+        let oldSpacer = dropPlaceholder
+        let oldConstraint = dropPlaceholderMainConstraint
+        dropPlaceholder = nil
+        dropPlaceholderMainConstraint = nil
+
         let spacer = NSView()
+        spacer.wantsLayer = true
         spacer.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            spacer.widthAnchor.constraint(equalToConstant: iconW),
-            spacer.heightAnchor.constraint(equalToConstant: iconW),
-        ])
+        let initialMain: CGFloat = duration > 0 ? 0.1 : iconW
+        let mainConstraint = isVertical
+            ? spacer.heightAnchor.constraint(equalToConstant: initialMain)
+            : spacer.widthAnchor.constraint(equalToConstant: initialMain)
+        let crossConstraint = isVertical
+            ? spacer.widthAnchor.constraint(equalToConstant: iconW)
+            : spacer.heightAnchor.constraint(equalToConstant: iconW)
+        NSLayoutConstraint.activate([mainConstraint, crossConstraint])
+
         let start = entry.hasTitle ? 1 : 0
         let insertAt = before.flatMap { target in
             entry.row.arrangedSubviews.enumerated().first { offset, view in
-                offset >= start && !view.isHidden && tilePinnedTarget(for: view) == target
+                offset >= start && !view.isHidden
+                    && view !== oldSpacer
+                    && !retiringPlaceholders.contains(ObjectIdentifier(view))
+                    && tilePinnedTarget(for: view) == target
             }?.offset
         } ?? entry.row.arrangedSubviews.count
         entry.row.insertArrangedSubview(spacer, at: insertAt)
+
         dropPlaceholder = spacer
+        dropPlaceholderMainConstraint = mainConstraint
         currentDropSlot = (blockIndex, before)
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.12
-            ctx.allowsImplicitAnimation = true
-            self.layoutBar()
+
+        if duration > 0 {
+            if let oldSpacer {
+                retiringPlaceholders.insert(ObjectIdentifier(oldSpacer))
+            }
+            bar.layoutSubtreeIfNeeded()
+            oldConstraint?.constant = 0
+            mainConstraint.constant = iconW
+            performLayoutBar(animatedDuration: duration)
+            if let oldSpacer {
+                let id = ObjectIdentifier(oldSpacer)
+                DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self, weak oldSpacer] in
+                    guard let self else { return }
+                    self.retiringPlaceholders.remove(id)
+                    oldSpacer?.removeFromSuperview()
+                    if !self.isDragging && !self.isExternalDragging {
+                        self.layoutBar()
+                    }
+                }
+            }
+        } else {
+            oldSpacer?.removeFromSuperview()
+            layoutBar()
         }
     }
 
     func clearDropPlaceholder(animate: Bool) {
         guard let placeholder = dropPlaceholder else { return }
-        placeholder.removeFromSuperview()
+        let mainConstraint = dropPlaceholderMainConstraint
         dropPlaceholder = nil
+        dropPlaceholderMainConstraint = nil
         currentDropSlot = nil
-        if animate {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.12
-                ctx.allowsImplicitAnimation = true
-                self.layoutBar()
+
+        let duration = animate ? currentMotion.dragShiftDuration : 0
+        if duration > 0, let mainConstraint {
+            let id = ObjectIdentifier(placeholder)
+            retiringPlaceholders.insert(id)
+            mainConstraint.constant = 0
+            performLayoutBar(animatedDuration: duration)
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self, weak placeholder] in
+                guard let self else { return }
+                self.retiringPlaceholders.remove(id)
+                placeholder?.removeFromSuperview()
+                if !self.isDragging && !self.isExternalDragging {
+                    self.layoutBar()
+                }
+            }
+        } else {
+            placeholder.removeFromSuperview()
+            if animate { layoutBar() }
+        }
+    }
+
+    func purgeRetiringPlaceholders() {
+        for (_, entry) in appsBlockRows {
+            for view in entry.row.arrangedSubviews where retiringPlaceholders.contains(ObjectIdentifier(view)) {
+                view.removeFromSuperview()
             }
         }
+        retiringPlaceholders.removeAll()
     }
 
     func makeDragGhost(image: NSImage?, size: CGFloat, badgeTitle: String = "삭제") -> (panel: NSPanel, removeBadge: NSView, badgeLabel: NSTextField) {
@@ -972,6 +1092,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         guard started else { return }
         ghost?.panel.orderOut(nil)
         clearDropPlaceholder(animate: false)
+        purgeRetiringPlaceholders()
         clearHighlightedDropTarget()
         button.tileView?.isHidden = false
         isDragging = false
@@ -1042,6 +1163,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         guard started else { return }
         ghost?.panel.orderOut(nil)
         clearDropPlaceholder(animate: false)
+        purgeRetiringPlaceholders()
         clearHighlightedDropTarget()
         button.tileView?.isHidden = false
         isDragging = false
@@ -1111,6 +1233,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let drop = externalClassify(urls: urls, at: point)
         let savedSlot = currentDropSlot
         clearDropPlaceholder(animate: false)
+        purgeRetiringPlaceholders()
         clearHighlightedDropTarget()
         isExternalDragging = false
         guard configError == nil else { finishDragWithoutEdit(); return false }
@@ -1240,14 +1363,14 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         openExpandedFolder(for: updatedLoc, anchorButton: anchor, animate: false)
     }
 
-    func closeExpandedFolder(commitPendingTitle: Bool = true) {
+    func closeExpandedFolder(commitPendingTitle: Bool = true, animate: Bool = true) {
         if commitPendingTitle {
             commitFolderTitleIfEditing()
         }
         isEditingFolderTitle = false
         cancelledFolderRename = false
         removeFolderMonitors()
-        folderPanel?.orderOut(nil)
+        let closingPanel = folderPanel
         folderPanel = nil
         folderGlassView = nil
         openFolderLocation = nil
@@ -1255,6 +1378,60 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         folderTitleButton = nil
         folderTitleEditor = nil
         folderCellButtons = []
+        if let closingPanel {
+            animatePopupDismiss(closingPanel, animate: animate)
+        }
+    }
+
+    func animatePopupPresent(_ popup: NSPanel, targetFrame: CGRect, animate: Bool) {
+        let duration = animate ? currentMotion.popupOpenDuration : 0
+        guard duration > 0 else {
+            popup.alphaValue = 1
+            popup.setFrame(targetFrame, display: true)
+            popup.makeKeyAndOrderFront(nil)
+            return
+        }
+        let startFrame = edgeOffsetRect(targetFrame, toward: config.appearance.position, distance: 10)
+        popup.alphaValue = 0
+        popup.setFrame(startFrame, display: false)
+        if let root = popup.contentView {
+            root.wantsLayer = true
+            if let layer = root.layer {
+                let scale = CABasicAnimation(keyPath: "transform.scale")
+                scale.fromValue = 0.96
+                scale.toValue = 1.0
+                scale.duration = duration
+                scale.timingFunction = uiEaseOut
+                layer.add(scale, forKey: "popupScaleIn")
+            }
+        }
+        popup.makeKeyAndOrderFront(nil)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = duration
+            ctx.timingFunction = uiEaseOut
+            popup.animator().alphaValue = 1
+            popup.animator().setFrame(targetFrame, display: true)
+        }
+    }
+
+    func animatePopupDismiss(_ popup: NSPanel, animate: Bool) {
+        let duration = animate ? currentMotion.popupCloseDuration : 0
+        guard duration > 0, popup.isVisible else {
+            popup.orderOut(nil)
+            return
+        }
+        let endFrame = edgeOffsetRect(popup.frame, toward: config.appearance.position, distance: 8)
+        popup.ignoresMouseEvents = true
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = duration
+            ctx.timingFunction = uiEaseOut
+            popup.animator().alphaValue = 0
+            popup.animator().setFrame(endFrame, display: true)
+        }, completionHandler: {
+            Task { @MainActor in
+                popup.orderOut(nil)
+            }
+        })
     }
 
     func removeFolderMonitors() {
@@ -1331,7 +1508,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             return
         }
         if popover.isShown { popover.performClose(nil) }
-        closeExpandedFolder()
+        closeExpandedFolder(animate: false)
 
         let cellSize = CGSize(width: 76, height: 78)
         let spacing = CGSize(width: 10, height: 12)
@@ -1481,30 +1658,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         folderTitleEditor = editor
         folderCellButtons = cellButtons
         installFolderMonitors()
-
-        let duration = animate ? folderOpenAnimationDuration(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) : 0
-        if duration > 0 {
-            var startFrame = metrics.frame
-            switch config.appearance.position {
-            case .bottom: startFrame.origin.y -= 8
-            case .top: startFrame.origin.y += 8
-            case .left: startFrame.origin.x -= 8
-            case .right: startFrame.origin.x += 8
-            }
-            fp.alphaValue = 0
-            fp.setFrame(startFrame, display: false)
-            fp.makeKeyAndOrderFront(nil)
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = duration
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                fp.animator().alphaValue = 1
-                fp.animator().setFrame(metrics.frame, display: true)
-            }
-        } else {
-            fp.alphaValue = 1
-            fp.setFrame(metrics.frame, display: true)
-            fp.makeKeyAndOrderFront(nil)
-        }
+        animatePopupPresent(fp, targetFrame: metrics.frame, animate: animate)
     }
 
     func makeFolderAppCell(_ entry: AppEntry, app: NSRunningApplication?,
@@ -1626,8 +1780,13 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 if !started {
                     let local = button.convert(event.locationInWindow, from: nil)
                     if button.bounds.contains(local) {
-                        self.openApp(button)
-                        self.closeExpandedFolder()
+                        let anchorBtn = self.openFolderAnchorButton
+                        let wasRunning = self.isAppCurrentlyRunning(button.appID)
+                        self.launchApp(button)
+                        self.closeExpandedFolder(animate: true)
+                        if let anchorBtn, !wasRunning {
+                            self.playLaunchBounce(on: anchorBtn, alreadyRunning: false)
+                        }
                     }
                 }
             default:
@@ -1638,6 +1797,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         guard started else { return }
         ghost?.panel.orderOut(nil)
         clearDropPlaceholder(animate: false)
+        purgeRetiringPlaceholders()
         clearHighlightedDropTarget()
         button.tileView?.alphaValue = 1
         isDragging = false
@@ -1663,8 +1823,54 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
     }
 
-    /// 실행과 전환이 같은 길: 실행 중이면 앞으로 나오고 닫히거나 최소화된 창도 다시 열린다(다시 열기 이벤트).
-    @objc func openApp(_ sender: BarButton) {
+    func isAppCurrentlyRunning(_ id: String) -> Bool {
+        NSWorkspace.shared.runningApplications.contains { app in
+            guard app.activationPolicy == .regular && !app.isTerminated else { return false }
+            let bundleID = app.bundleIdentifier ?? "pid:\(app.processIdentifier)"
+            return bundleID == id
+        }
+    }
+
+    func playLaunchBounce(on button: BarButton, alreadyRunning: Bool) {
+        let motion = currentMotion
+        let duration = alreadyRunning ? motion.runningBounceDuration : motion.coldLaunchBounceDuration
+        guard duration > 0 else { return }
+        let targetView = button.tileView ?? button
+        targetView.wantsLayer = true
+        guard let layer = targetView.layer else { return }
+        let iconW = max(24, button.bounds.width > 0 ? button.bounds.width : currentIconWidth())
+        let amplitude = (iconW * (alreadyRunning ? 0.16 : 0.32)).rounded()
+        let vec = inwardBounceVector(for: config.appearance.position, amplitude: amplitude, isFlipped: targetView.isFlipped)
+
+        let anim = CAKeyframeAnimation(keyPath: "transform.translation")
+        anim.duration = duration
+        let easeOut = CAMediaTimingFunction(name: .easeOut)
+        let easeIn = CAMediaTimingFunction(name: .easeIn)
+        if alreadyRunning {
+            anim.values = [
+                NSValue(size: .zero),
+                NSValue(size: NSSize(width: vec.dx, height: vec.dy)),
+                NSValue(size: .zero),
+            ]
+            anim.keyTimes = [0.0, 0.45, 1.0]
+            anim.timingFunctions = [easeOut, easeIn]
+        } else {
+            anim.values = [
+                NSValue(size: .zero),
+                NSValue(size: NSSize(width: vec.dx, height: vec.dy)),
+                NSValue(size: .zero),
+                NSValue(size: NSSize(width: vec.dx * 0.45, height: vec.dy * 0.45)),
+                NSValue(size: .zero),
+            ]
+            anim.keyTimes = [0.0, 0.28, 0.56, 0.78, 1.0]
+            anim.timingFunctions = [easeOut, easeIn, easeOut, easeIn]
+        }
+        anim.isRemovedOnCompletion = true
+        layer.removeAnimation(forKey: "launchBounce")
+        layer.add(anim, forKey: "launchBounce")
+    }
+
+    func launchApp(_ sender: BarButton) {
         guard let url = sender.url else {
             NSWorkspace.shared.runningApplications.first { "pid:\($0.processIdentifier)" == sender.appID }?.activate()
             return
@@ -1672,6 +1878,13 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
             if let error { NSLog("앱을 열지 못함: %@", error.localizedDescription) }
         }
+    }
+
+    /// 실행과 전환이 같은 길: 실행 중이면 앞으로 나오고 닫히거나 최소화된 창도 다시 열린다(다시 열기 이벤트).
+    @objc func openApp(_ sender: BarButton) {
+        let wasRunning = isAppCurrentlyRunning(sender.appID)
+        playLaunchBounce(on: sender, alreadyRunning: wasRunning)
+        launchApp(sender)
     }
 
     // MARK: 사용량
@@ -1990,28 +2203,69 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         layoutBar()
     }
 
+    func transitionBarPosition(from oldPosition: DockPosition, to newPosition: DockPosition, rebuild: @escaping @MainActor () -> Void) {
+        positionTransitionToken += 1
+        let token = positionTransitionToken
+        let motion = currentMotion
+        guard motion.isEnabled, panel.isVisible else {
+            panel.alphaValue = 1
+            rebuild()
+            return
+        }
+        let exitFrame = edgeOffsetRect(panel.frame, toward: oldPosition, distance: 8)
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = motion.positionExitDuration
+            ctx.timingFunction = uiEaseOut
+            panel.animator().alphaValue = 0
+            panel.animator().setFrame(exitFrame, display: true)
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.positionTransitionToken == token else { return }
+                rebuild()
+                let targetFrame = self.panel.frame
+                let enterStart = edgeOffsetRect(targetFrame, toward: newPosition, distance: 10)
+                self.panel.setFrame(enterStart, display: false)
+                self.panel.alphaValue = 0
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = motion.positionEnterDuration
+                    ctx.timingFunction = self.uiEaseOut
+                    self.panel.animator().alphaValue = 1
+                    self.panel.animator().setFrame(targetFrame, display: true)
+                }
+            }
+        })
+    }
+
     func commitAppearance(_ transform: @escaping (Appearance) -> Appearance, fallback: Config) {
         guard configError == nil else { return }
         do {
+            let oldPos = renderedPosition
+            let oldSize = config.appearance.iconSize
             let updated = try Config.update(at: configURL, fallback: fallback, .appearance(transform))
-            let positionChanged = updated.appearance.position != renderedPosition
+            let positionChanged = updated.appearance.position != oldPos
+            let sizeChanged = updated.appearance.iconSize != oldSize
             config.appearance = updated.appearance
             lastError = nil
             if positionChanged {
                 if popover.isShown { popover.performClose(nil) }
-                closeExpandedFolder()
-                refreshApps()
-                showUsage()
+                closeExpandedFolder(animate: false)
+                transitionBarPosition(from: oldPos, to: updated.appearance.position) {
+                    self.refreshApps()
+                    self.showUsage()
+                }
             } else {
                 applyOpacity()
-                layoutBar()
+                performLayoutBar(animatedDuration: sizeChanged ? currentMotion.sizeTransitionDuration : 0)
             }
         } catch {
-            let positionReverted = fallback.appearance.position != renderedPosition
+            let oldPos = renderedPosition
+            let positionReverted = fallback.appearance.position != oldPos
             config.appearance = fallback.appearance
             if positionReverted {
-                refreshApps()
-                showUsage()
+                transitionBarPosition(from: oldPos, to: fallback.appearance.position) {
+                    self.refreshApps()
+                    self.showUsage()
+                }
             } else {
                 applyOpacity()
                 layoutBar()
@@ -2030,16 +2284,17 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     @objc func sizeSliderMoved(_ sender: MenuSlider) {
-        sender.onDrag?(sender.doubleValue)
+        sender.notifyTrackStep(sender.doubleValue)
     }
 
     @objc func opacitySliderMoved(_ sender: MenuSlider) {
-        sender.onDrag?(sender.doubleValue)
+        sender.notifyTrackStep(sender.doubleValue)
     }
 
     func makeSliderMenuItem(title: String, value: Double, min: Double, max: Double,
                             format: @escaping (Double) -> String,
                             action: Selector,
+                            onJumpChange: ((Double) -> Void)? = nil,
                             onLiveChange: @escaping (Double) -> Void,
                             onCommitValue: @escaping (Double) -> Void) -> NSMenuItem {
         let item = NSMenuItem()
@@ -2058,6 +2313,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         slider.controlSize = .small
         slider.setAccessibilityLabel(title)
         slider.widthAnchor.constraint(equalToConstant: 118).isActive = true
+        if let onJumpChange {
+            slider.onPressJump = { next in
+                valueField.stringValue = format(next)
+                onJumpChange(next)
+            }
+        }
         slider.onDrag = { next in
             valueField.stringValue = format(next)
             onLiveChange(next)
@@ -2087,19 +2348,31 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                                          hasRestoreFile: dockController.hasRestoreFile,
                                          isStartup: isStartup)
         if case .success(let loaded) = result {
+            let oldPosition = renderedPosition
+            let oldSize = config.appearance.iconSize
+            let posChanged = !isStartup && loaded.appearance.position != oldPosition
+            let sizeChanged = !isStartup && loaded.appearance.iconSize != oldSize
             if loaded.usageCommand != config.usageCommand {
                 (providers, usageBroken, updatedAt, usageError) = ([], 0, nil, nil)
             }
             if loaded.appearance.position != config.appearance.position {
                 if popover.isShown { popover.performClose(nil) }
-                closeExpandedFolder()
+                closeExpandedFolder(animate: false)
             }
             (config, configError, lastError) = (loaded, nil, nil)
             applySyncAction(outcome.syncAction, alertOnFailure: !isStartup)
-            refreshApps()
-            showUsage()
-            applyOpacity()
-            layoutBar()
+            if posChanged {
+                transitionBarPosition(from: oldPosition, to: loaded.appearance.position) {
+                    self.refreshApps()
+                    self.showUsage()
+                    self.applyOpacity()
+                }
+            } else {
+                refreshApps()
+                showUsage()
+                applyOpacity()
+                performLayoutBar(animatedDuration: sizeChanged ? currentMotion.sizeTransitionDuration : 0)
+            }
             refreshUsage()
         } else {
             configError = outcome.configError
@@ -2203,6 +2476,14 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 max: Double(Appearance.maxIconSize),
                 format: { "\(Int($0.rounded()))" },
                 action: #selector(sizeSliderMoved(_:)),
+                onJumpChange: { [weak self] val in
+                    guard let self else { return }
+                    let prev = self.config.appearance.iconSize
+                    let next = Appearance.clampIconSize(CGFloat(val.rounded()))
+                    self.config.appearance.iconSize = next
+                    let dur = abs(next - prev) >= 4 ? self.currentMotion.sizeTransitionDuration : 0
+                    self.performLayoutBar(animatedDuration: dur)
+                },
                 onLiveChange: { [weak self] val in
                     guard let self else { return }
                     self.config.appearance.iconSize = Appearance.clampIconSize(CGFloat(val.rounded()))

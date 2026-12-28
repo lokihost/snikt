@@ -615,8 +615,24 @@ check("펼친 판 5열 배치, 화면 높이 60%(480pt) 초과 시 스크롤 전
       compactLayout.columns == 5 && compactLayout.rows == 2 && !compactLayout.isScrollable && compactLayout.frame.height < 480
       && hugeLayout.columns == 5 && hugeLayout.rows == 9 && hugeLayout.isScrollable && hugeLayout.frame.height == 480
       && visibleWithMenuAndBottomDock.contains(hugeLayout.frame)
-      && folderOpenAnimationDuration(reduceMotion: false) == 0.15
+      && folderOpenAnimationDuration(reduceMotion: false) == 0.18
       && folderOpenAnimationDuration(reduceMotion: true) == 0)
+
+let motionOn = DockMotion(reduceMotion: false)
+let motionOff = DockMotion(reduceMotion: true)
+check("Dock 모션: 동작 줄이기 시 모든 전환·튕김·개폐 애니메이션 생략 및 4방향 안쪽 튕김 벡터",
+      motionOn.isEnabled && !motionOff.isEnabled
+      && motionOff.dragShiftDuration == 0 && motionOff.popupOpenDuration == 0 && motionOff.popupCloseDuration == 0
+      && motionOff.coldLaunchBounceDuration == 0 && motionOff.runningBounceDuration == 0
+      && motionOff.positionExitDuration == 0 && motionOff.positionEnterDuration == 0 && motionOff.sizeTransitionDuration == 0
+      && motionOn.dragShiftDuration > 0 && motionOn.popupOpenDuration > motionOn.popupCloseDuration
+      && motionOn.coldLaunchBounceDuration > motionOn.runningBounceDuration
+      && inwardBounceVector(for: .bottom, amplitude: 12, isFlipped: false) == CGVector(dx: 0, dy: 12)
+      && inwardBounceVector(for: .top, amplitude: 12, isFlipped: false) == CGVector(dx: 0, dy: -12)
+      && inwardBounceVector(for: .left, amplitude: 12, isFlipped: false) == CGVector(dx: 12, dy: 0)
+      && inwardBounceVector(for: .right, amplitude: 12, isFlipped: false) == CGVector(dx: -12, dy: 0)
+      && edgeOffsetRect(CGRect(x: 100, y: 100, width: 50, height: 50), toward: .bottom, distance: 10).origin == CGPoint(x: 100, y: 90)
+      && edgeOffsetRect(CGRect(x: 100, y: 100, width: 50, height: 50), toward: .right, distance: 10).origin == CGPoint(x: 110, y: 100))
 
 let verticalFolderAreas = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 8, y: 300, width: 64, height: 180), icons: [
     .init(appID: "com.apple.finder", midX: 40, midY: 450, length: 40),
