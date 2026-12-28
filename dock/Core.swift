@@ -147,6 +147,8 @@ struct Appearance: Codable, Equatable, Sendable {
     var iconSize: CGFloat
     var opacity: Double
     var position: DockPosition
+    var autoHide: Bool
+    var magnification: Bool
 
     static func clampIconSize(_ value: CGFloat) -> CGFloat {
         min(maxIconSize, max(minIconSize, value))
@@ -158,10 +160,14 @@ struct Appearance: Codable, Equatable, Sendable {
 
     init(iconSize: CGFloat = Self.defaultIconSize,
          opacity: Double = Self.defaultOpacity,
-         position: DockPosition = .bottom) {
+         position: DockPosition = .bottom,
+         autoHide: Bool = false,
+         magnification: Bool = false) {
         self.iconSize = Self.clampIconSize(iconSize)
         self.opacity = Self.clampOpacity(opacity)
         self.position = position
+        self.autoHide = autoHide
+        self.magnification = magnification
     }
 
     init(from decoder: Decoder) throws {
@@ -183,6 +189,60 @@ struct Appearance: Codable, Equatable, Sendable {
             opacity = Self.defaultOpacity
         }
         position = try c.decodeIfPresent(DockPosition.self, forKey: .position) ?? .bottom
+        autoHide = try c.decodeIfPresent(Bool.self, forKey: .autoHide) ?? false
+        magnification = try c.decodeIfPresent(Bool.self, forKey: .magnification) ?? false
+    }
+}
+
+enum StackSortBy: String, Codable, CaseIterable, Equatable, Sendable {
+    case name, dateModified, dateAdded, kind
+
+    var label: String {
+        switch self {
+        case .name: "이름"
+        case .dateModified: "수정일"
+        case .dateAdded: "추가일"
+        case .kind: "종류"
+        }
+    }
+}
+
+enum StackViewMode: String, Codable, CaseIterable, Equatable, Sendable {
+    case grid, list
+
+    var label: String {
+        switch self {
+        case .grid: "격자"
+        case .list: "목록"
+        }
+    }
+}
+
+struct FolderStack: Codable, Equatable, Sendable {
+    var path: String
+    var sortBy: StackSortBy
+    var viewMode: StackViewMode
+
+    init(path: String, sortBy: StackSortBy = .name, viewMode: StackViewMode = .grid) {
+        self.path = path
+        self.sortBy = sortBy
+        self.viewMode = viewMode
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.decode(String.self, forKey: .path)
+        sortBy = try c.decodeIfPresent(StackSortBy.self, forKey: .sortBy) ?? .name
+        viewMode = try c.decodeIfPresent(StackViewMode.self, forKey: .viewMode) ?? .grid
+    }
+
+    var expandedURL: URL {
+        URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+    }
+
+    var displayName: String {
+        let url = expandedURL
+        return FileManager.default.displayName(atPath: url.path)
     }
 }
 
@@ -198,6 +258,7 @@ struct Config: Codable, Equatable {
     var replaceSystemDock = false
     var hiddenProviders: [String] = []
     var appearance = Appearance()
+    var stacks: [FolderStack] = []
 
     init() {}
 
@@ -209,6 +270,7 @@ struct Config: Codable, Equatable {
         replaceSystemDock = try c.decodeIfPresent(Bool.self, forKey: .replaceSystemDock) ?? replaceSystemDock
         hiddenProviders = try c.decodeIfPresent([String].self, forKey: .hiddenProviders) ?? hiddenProviders
         appearance = try c.decodeIfPresent(Appearance.self, forKey: .appearance) ?? appearance
+        stacks = try c.decodeIfPresent([FolderStack].self, forKey: .stacks) ?? stacks
     }
 
     enum Patch {
@@ -216,6 +278,7 @@ struct Config: Codable, Equatable {
         case hiddenProviders(([String]) -> [String])
         case blocks(([Block]) -> [Block])
         case appearance((Appearance) -> Appearance)
+        case stacks(([FolderStack]) -> [FolderStack])
     }
 
     private static func writeJSON(_ object: [String: Any], to url: URL) throws {
@@ -288,13 +351,22 @@ struct Config: Codable, Equatable {
             disk.blocks = next
         case .appearance(let transform):
             let rawNext = transform(disk.appearance)
-            let next = Appearance(iconSize: rawNext.iconSize, opacity: rawNext.opacity, position: rawNext.position)
+            let next = Appearance(iconSize: rawNext.iconSize, opacity: rawNext.opacity, position: rawNext.position,
+                                  autoHide: rawNext.autoHide, magnification: rawNext.magnification)
             disk.appearance = next
             var rawAppearance = (raw["appearance"] as? [String: Any]) ?? [:]
             rawAppearance["iconSize"] = Double(next.iconSize)
             rawAppearance["opacity"] = (next.opacity * 1000).rounded() / 1000
             rawAppearance["position"] = next.position.rawValue
+            rawAppearance["autoHide"] = next.autoHide
+            rawAppearance["magnification"] = next.magnification
             raw["appearance"] = rawAppearance
+        case .stacks(let transform):
+            let next = transform(disk.stacks)
+            if existed && next == disk.stacks { return disk }
+            disk.stacks = next
+            let encoded = try JSONEncoder().encode(next)
+            raw["stacks"] = (try JSONSerialization.jsonObject(with: encoded) as? [[String: Any]]) ?? []
         }
         try writeJSON(raw, to: url)
         return disk
@@ -1687,6 +1759,81 @@ func nameBalloonOrigin(anchorRect: CGRect, balloonSize: CGSize, position: DockPo
     case .right:
         return CGPoint(x: anchorRect.minX - balloonSize.width - gap, y: clampY(anchorRect.midY - balloonSize.height / 2))
     }
+}
+
+/// 포인터와의 거리에 따른 Dock 확대 배율(코사인 곡선, 1.0 ~ maxScale).
+func magnifiedScale(distance: CGFloat, radius: CGFloat, maxScale: CGFloat = 1.45) -> CGFloat {
+    guard radius > 0, maxScale > 1 else { return 1 }
+    let d = abs(distance)
+    guard d < radius else { return 1 }
+    let t = 0.5 * (1 + cos(.pi * d / radius))
+    return 1 + (maxScale - 1) * t
+}
+
+/// 자동 가리기 활성화 시 포인터가 막대를 불러내는 화면 가장자리 영역에 들어왔는지 판정한다.
+func isInAutoHideTriggerZone(point: CGPoint, screen: CGRect, position: DockPosition, edgeMargin: CGFloat = 6) -> Bool {
+    switch position {
+    case .bottom: point.y <= screen.minY + edgeMargin
+    case .top: point.y >= screen.maxY - edgeMargin
+    case .left: point.x <= screen.minX + edgeMargin
+    case .right: point.x >= screen.maxX - edgeMargin
+    }
+}
+
+/// 자동 가리기 숨김 상태의 막대 화면 원점을 계산한다.
+func hiddenBarOrigin(visibleOrigin: CGPoint, size: CGSize, screen: CGRect, position: DockPosition) -> CGPoint {
+    switch position {
+    case .bottom: CGPoint(x: visibleOrigin.x, y: screen.minY - size.height - 6)
+    case .top: CGPoint(x: visibleOrigin.x, y: screen.maxY + 6)
+    case .left: CGPoint(x: screen.minX - size.width - 6, y: visibleOrigin.y)
+    case .right: CGPoint(x: screen.maxX + 6, y: visibleOrigin.y)
+    }
+}
+
+/// 종료된 정규 앱을 최근 사용 앱 목록 맨 앞에 기록한다(고정 앱·Finder 제외, 최대 maxCount).
+func updateRecentApps(_ recent: [String], terminatedID: String, pinnedIDs: Set<String>, maxCount: Int = 3) -> [String] {
+    guard canPinApp(terminatedID), !pinnedIDs.contains(terminatedID), maxCount > 0 else { return recent }
+    var next = recent.filter { $0 != terminatedID }
+    next.insert(terminatedID, at: 0)
+    if next.count > maxCount { next = Array(next.prefix(maxCount)) }
+    return next
+}
+
+/// 최근 사용 앱 중 현재 실행 중이거나 고정된 앱·미설치 앱을 제외하고 표시할 목록을 추린다.
+func visibleRecentApps(_ recent: [String], running: Set<String>, pinnedIDs: Set<String>, installed: (String) -> Bool, maxCount: Int = 3) -> [String] {
+    Array(recent.filter { !running.contains($0) && !pinnedIDs.contains($0) && installed($0) }.prefix(maxCount))
+}
+
+/// 폴더 스택 디렉터리 안의 보이는 항목을 지정한 정렬 기준으로 나열한다.
+func listStackEntries(at directoryURL: URL, sortBy: StackSortBy, limit: Int = 40) -> [URL] {
+    let keys: [URLResourceKey] = [.nameKey, .contentModificationDateKey, .addedToDirectoryDateKey, .localizedTypeDescriptionKey, .isHiddenKey]
+    guard let raw = try? FileManager.default.contentsOfDirectory(
+        at: directoryURL,
+        includingPropertiesForKeys: keys,
+        options: [.skipsHiddenFiles]
+    ) else { return [] }
+    let sorted = raw.sorted { a, b in
+        let va = try? a.resourceValues(forKeys: Set(keys))
+        let vb = try? b.resourceValues(forKeys: Set(keys))
+        switch sortBy {
+        case .name:
+            return a.lastPathComponent.localizedStandardCompare(b.lastPathComponent) == .orderedAscending
+        case .dateModified:
+            let da = va?.contentModificationDate ?? .distantPast
+            let db = vb?.contentModificationDate ?? .distantPast
+            return da == db ? a.lastPathComponent.localizedStandardCompare(b.lastPathComponent) == .orderedAscending : da > db
+        case .dateAdded:
+            let da = va?.addedToDirectoryDate ?? va?.contentModificationDate ?? .distantPast
+            let db = vb?.addedToDirectoryDate ?? vb?.contentModificationDate ?? .distantPast
+            return da == db ? a.lastPathComponent.localizedStandardCompare(b.lastPathComponent) == .orderedAscending : da > db
+        case .kind:
+            let ka = va?.localizedTypeDescription ?? a.pathExtension
+            let kb = vb?.localizedTypeDescription ?? b.pathExtension
+            let cmp = ka.localizedStandardCompare(kb)
+            return cmp == .orderedSame ? a.lastPathComponent.localizedStandardCompare(b.lastPathComponent) == .orderedAscending : cmp == .orderedAscending
+        }
+    }
+    return Array(sorted.prefix(max(0, limit)))
 }
 
 // MARK: 사용량

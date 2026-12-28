@@ -855,6 +855,36 @@ do {
     check("휴지통 상태·비우기 및 이름 풍선 4방향 배치",
           emptyAtStart && fullAfterAdd && emptyAfterClear
           && bBottom.y == 64 && bTop.y == 784 && bLeft.x == 64 && bRight.x == 1290)
+
+    // 확대·자동 가리기·최근 앱·폴더 스택 정렬 검증
+    check("확대 배율·자동 가리기 가장자리 판정 및 숨김 원점",
+          abs(magnifiedScale(distance: 0, radius: 100, maxScale: 1.45) - 1.45) < 0.001
+          && magnifiedScale(distance: 100, radius: 100, maxScale: 1.45) == 1.0
+          && magnifiedScale(distance: 50, radius: 100, maxScale: 1.45) > 1.2
+          && isInAutoHideTriggerZone(point: CGPoint(x: 500, y: 2), screen: screenRect, position: .bottom)
+          && !isInAutoHideTriggerZone(point: CGPoint(x: 500, y: 40), screen: screenRect, position: .bottom)
+          && isInAutoHideTriggerZone(point: CGPoint(x: 1438, y: 400), screen: screenRect, position: .right)
+          && hiddenBarOrigin(visibleOrigin: CGPoint(x: 500, y: 8), size: CGSize(width: 400, height: 60), screen: screenRect, position: .bottom).y < 0)
+
+    var recent: [String] = []
+    recent = updateRecentApps(recent, terminatedID: "com.a", pinnedIDs: ["com.pinned"])
+    recent = updateRecentApps(recent, terminatedID: "com.pinned", pinnedIDs: ["com.pinned"])
+    recent = updateRecentApps(recent, terminatedID: "com.b", pinnedIDs: ["com.pinned"])
+    recent = updateRecentApps(recent, terminatedID: "com.c", pinnedIDs: ["com.pinned"])
+    recent = updateRecentApps(recent, terminatedID: "com.d", pinnedIDs: ["com.pinned"])
+    let visRecent = visibleRecentApps(recent, running: ["com.d"], pinnedIDs: ["com.pinned"], installed: { $0 != "com.b" })
+    check("최근 사용 앱: 고정 앱 제외·최대 3개 유지·실행/미설치 제외",
+          recent == ["com.d", "com.c", "com.b"] && visRecent == ["com.c"])
+
+    let stackDir = FileManager.default.temporaryDirectory.appendingPathComponent("dock-stack-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: stackDir, withIntermediateDirectories: true)
+    try Data("a".utf8).write(to: stackDir.appendingPathComponent("b.txt"))
+    try Data("b".utf8).write(to: stackDir.appendingPathComponent("a.md"))
+    try Data("h".utf8).write(to: stackDir.appendingPathComponent(".hidden"))
+    let byName = listStackEntries(at: stackDir, sortBy: .name)
+    try FileManager.default.removeItem(at: stackDir)
+    check("폴더 스택: 숨김 파일 제외 및 이름 정렬",
+          byName.map(\.lastPathComponent) == ["a.md", "b.txt"])
 }
 
 check("셸을 거치지 않음", try runCommand(["/bin/echo", "$HOME;", "a b"]) == Data("$HOME; a b\n".utf8))

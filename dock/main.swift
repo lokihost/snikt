@@ -44,6 +44,8 @@ final class BarButton: NSButton {
     }
     weak var tileView: NSView?
     var axWindow: AXWindowHandle?
+    var stackIndex: Int?
+    var stackFileURL: URL?
     var hoverTitle: String?
     var onHoverChange: ((BarButton, Bool) -> Void)?
     var onLeftMouseDown: ((BarButton, NSEvent) -> Void)?
@@ -124,6 +126,17 @@ final class FolderIconMenu: NSMenu {
 /// 휴지통 타일 컨텍스트 메뉴.
 final class TrashIconMenu: NSMenu {
     init() {
+        super.init(title: "")
+        autoenablesItems = false
+    }
+    required init(coder: NSCoder) { fatalError() }
+}
+
+/// 폴더 스택 타일 컨텍스트 메뉴.
+final class StackIconMenu: NSMenu {
+    let stackIndex: Int
+    init(stackIndex: Int) {
+        self.stackIndex = stackIndex
         super.init(title: "")
         autoenablesItems = false
     }
@@ -445,8 +458,20 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var renderedPosition: DockPosition = .bottom
     var drawerPlate: BlockPlateView?
     weak var drawerBarButton: BarButton?
+    var recentAppIDs: [String] = []
+    var recentPlate: BlockPlateView?
+    var recentSignature: [String] = []
     var minimizedPlate: BlockPlateView?
     var minimizedSignature: [String] = []
+    var stacksPlate: BlockPlateView?
+    var renderedStacks: [FolderStack] = []
+    var renderedStacksPosition: DockPosition = .bottom
+    var stackPopover: NSPopover?
+    var isBarAutoHidden = false
+    var autoHideTimer: Timer?
+    var pointerGlobalMonitor: Any?
+    var pointerLocalMonitor: Any?
+    var isMagnified = false
     weak var trashButton: BarButton?
     var trashWatchSource: DispatchSourceFileSystemObject?
     var nameBalloonPanel: NSPanel?
@@ -504,11 +529,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         applyConfigLoad(isStartup: true)
 
         let workspace = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
+        for name in [NSWorkspace.didLaunchApplicationNotification,
                      NSWorkspace.didActivateApplicationNotification, NSWorkspace.didDeactivateApplicationNotification,
                      NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification] {
             workspace.addObserver(self, selector: #selector(appsChanged), name: name, object: nil)
         }
+        workspace.addObserver(self, selector: #selector(appTerminated(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(layoutBar),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         let timer = Timer.scheduledTimer(timeInterval: 300, target: self, selector: #selector(refreshUsage), userInfo: nil, repeats: true)
@@ -516,6 +542,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let minTimer = Timer.scheduledTimer(timeInterval: 4, target: self, selector: #selector(refreshMinimizedWindows), userInfo: nil, repeats: true)
         minTimer.tolerance = 1
         startWatchingTrash()
+        installPointerMonitors()
         refreshMinimizedWindows()
         panel.orderFrontRegardless()
     }
@@ -638,9 +665,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
 
         let size = bar.fittingSize
-        let origin = barOrigin(size: size, screen: screen.frame, visible: screen.visibleFrame,
-                               dock: readSystemDock(), replaceSystemDock: config.replaceSystemDock,
-                               position: position)
+        let visibleOrigin = barOrigin(size: size, screen: screen.frame, visible: screen.visibleFrame,
+                                      dock: readSystemDock(), replaceSystemDock: config.replaceSystemDock,
+                                      position: position)
+        let origin = (config.appearance.autoHide && isBarAutoHidden)
+            ? hiddenBarOrigin(visibleOrigin: visibleOrigin, size: size, screen: screen.frame, position: position)
+            : visibleOrigin
         let targetFrame = NSRect(origin: origin, size: size)
         if animatedDuration > 0, panel.isVisible, panel.frame.size != .zero {
             NSAnimationContext.runAnimationGroup { ctx in
@@ -670,6 +700,15 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     // MARK: 앱
 
+    @objc func appTerminated(_ notification: Notification) {
+        if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+           let id = app.bundleIdentifier, canPinApp(id) {
+            let pinned = allPinnedAppIDs(in: config.blocks)
+            recentAppIDs = updateRecentApps(recentAppIDs, terminatedID: id, pinnedIDs: pinned)
+        }
+        appsChanged()
+    }
+
     @objc func appsChanged() {
         // 종료 알림 시점에는 목록이 아직 안 바뀌었을 수 있어 다음 차례에 읽는다.
         DispatchQueue.main.async { self.refreshApps() }
@@ -697,8 +736,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         if orientationChanged {
             bar.arrangedSubviews.forEach { $0.removeFromSuperview() }
             drawerPlate = nil
+            recentPlate = nil
+            recentSignature = []
             minimizedPlate = nil
             minimizedSignature = []
+            stacksPlate = nil
+            renderedStacks = []
         }
         if drawerPlate == nil {
             let plate = makeDrawerBlockView(position: position)
@@ -706,8 +749,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             bar.insertArrangedSubview(plate, at: 0)
         }
 
-        // 방향이 같으면 바뀐 블록만 새로 만든다(맨 앞 0번 앱 서랍 칸·최소화 창 칸은 분리 관리).
-        let currentBlockViews = bar.arrangedSubviews.dropFirst(1).filter { $0 !== minimizedPlate }
+        // 방향이 같으면 바뀐 블록만 새로 만든다(앱 서랍·최근 앱·최소화 창·폴더 스택 판은 분리 관리).
+        let auxiliaryPlates: [NSView?] = [recentPlate, minimizedPlate, stacksPlate]
+        let currentBlockViews = bar.arrangedSubviews.dropFirst(1).filter { view in
+            !auxiliaryPlates.contains(where: { $0 === view })
+        }
         var old = (orientationChanged || needsInitialDrawer) ? [] : Array(zip(shown, currentBlockViews))
         let views = blocks.map { block in
             if let index = old.firstIndex(where: { $0.0 == block }) { return old.remove(at: index).1 }
@@ -728,10 +774,390 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         shown = blocks
         renderedPosition = position
-        positionMinimizedPlate()
+        refreshRecentPlate(runningIDs: Set(order))
+        refreshStacksPlate()
+        positionAuxiliaryPlates()
         layoutBar()
         refreshOpenFolderIfNeeded()
         refreshMinimizedWindows()
+    }
+
+    func positionAuxiliaryPlates() {
+        let aux: [BlockPlateView] = [recentPlate, minimizedPlate, stacksPlate].compactMap { $0 }
+        for plate in aux where plate.superview === bar {
+            bar.removeArrangedSubview(plate)
+            plate.removeFromSuperview()
+        }
+        // 휴지통 블록 바로 앞에 최근 앱 → 최소화 창 → 폴더 스택 순으로 배치
+        let trashIndex = shown.firstIndex(where: { $0.type == .trash }).map { $0 + 1 }
+        var insertAt = min(trashIndex ?? bar.arrangedSubviews.count, bar.arrangedSubviews.count)
+        for plate in aux {
+            bar.insertArrangedSubview(plate, at: insertAt)
+            insertAt += 1
+        }
+    }
+
+    func refreshRecentPlate(runningIDs: Set<String>) {
+        let pinned = allPinnedAppIDs(in: config.blocks)
+        let ids = visibleRecentApps(recentAppIDs, running: runningIDs, pinnedIDs: pinned, installed: {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil
+        })
+        guard ids != recentSignature || (ids.isEmpty && recentPlate != nil) || (!ids.isEmpty && recentPlate == nil) else { return }
+        recentSignature = ids
+        if let existing = recentPlate {
+            bar.removeArrangedSubview(existing)
+            existing.removeFromSuperview()
+            recentPlate = nil
+        }
+        guard !ids.isEmpty else { return }
+        let position = config.appearance.position
+        let tiles = ids.map { id in
+            tile(AppEntry(id: id, running: false), app: nil, pinnedBlockIndex: nil, position: position)
+        }
+        let row = stack(tiles, position.isVertical ? .vertical : .horizontal, spacing: 6, align: .centerY)
+        recentPlate = BlockPlateView(content: row, isVertical: position.isVertical, isEmptyApps: false, opacity: config.appearance.opacity)
+    }
+
+    func refreshStacksPlate() {
+        let position = config.appearance.position
+        let validStacks = config.stacks
+        guard validStacks != renderedStacks || position != renderedStacksPosition || (validStacks.isEmpty && stacksPlate != nil) else { return }
+        renderedStacks = validStacks
+        renderedStacksPosition = position
+        if let existing = stacksPlate {
+            bar.removeArrangedSubview(existing)
+            existing.removeFromSuperview()
+            stacksPlate = nil
+        }
+        guard !validStacks.isEmpty else { return }
+        let tiles: [NSView] = validStacks.enumerated().map { idx, folderStack in
+            let url = folderStack.expandedURL
+            let button = BarButton(title: "", target: self, action: #selector(toggleStackPopover(_:)))
+            button.stackIndex = idx
+            button.url = url
+            button.isBordered = false
+            button.image = NSWorkspace.shared.icon(forFile: url.path)
+            button.imagePosition = .imageOnly
+            button.imageScaling = .scaleProportionallyUpOrDown
+            button.hoverTitle = folderStack.displayName
+            button.onHoverChange = { [weak self] btn, entered in self?.handleButtonHover(btn, entered: entered) }
+            let stackMenu = StackIconMenu(stackIndex: idx)
+            stackMenu.delegate = self
+            button.menu = stackMenu
+            button.setAccessibilityLabel("\(folderStack.displayName) 폴더")
+            let width = button.widthAnchor.constraint(equalToConstant: config.appearance.iconSize)
+            iconWidths.add(width)
+            width.isActive = true
+            button.heightAnchor.constraint(equalTo: button.widthAnchor).isActive = true
+            return makeTileContainer(button: button, running: false, position: position)
+        }
+        let row = stack(tiles, position.isVertical ? .vertical : .horizontal, spacing: 6, align: .centerY)
+        stacksPlate = BlockPlateView(content: row, isVertical: position.isVertical, isEmptyApps: false, opacity: config.appearance.opacity)
+    }
+
+    @objc func toggleStackPopover(_ sender: BarButton) {
+        hideNameBalloon()
+        if let existing = stackPopover, existing.isShown {
+            existing.performClose(nil)
+            stackPopover = nil
+            return
+        }
+        guard let idx = sender.stackIndex, config.stacks.indices.contains(idx) else { return }
+        let folderStack = config.stacks[idx]
+        let entries = listStackEntries(at: folderStack.expandedURL, sortBy: folderStack.sortBy)
+        let pop = NSPopover()
+        pop.behavior = .transient
+        let vc = NSViewController()
+        let contentView: NSView
+        if entries.isEmpty {
+            let empty = label("비어 있음", size: 12, color: .secondaryLabelColor)
+            let box = stack([empty], .vertical, spacing: 8, align: .centerX)
+            box.edgeInsets = NSEdgeInsets(top: 16, left: 24, bottom: 16, right: 24)
+            contentView = box
+        } else if folderStack.viewMode == .list {
+            let rows: [NSView] = entries.map { fileURL in
+                let btn = BarButton(title: "  " + fileURL.lastPathComponent, target: self, action: #selector(openStackFile(_:)))
+                btn.stackFileURL = fileURL
+                btn.isBordered = false
+                btn.image = NSWorkspace.shared.icon(forFile: fileURL.path)
+                btn.image?.size = NSSize(width: 18, height: 18)
+                btn.imagePosition = .imageLeading
+                btn.alignment = .left
+                btn.font = .systemFont(ofSize: 12)
+                btn.widthAnchor.constraint(equalToConstant: 240).isActive = true
+                return btn
+            }
+            let listStack = stack(rows, .vertical, spacing: 4, align: .leading)
+            listStack.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 270, height: min(340, CGFloat(entries.count * 26 + 24))))
+            scroll.drawsBackground = false
+            scroll.hasVerticalScroller = true
+            scroll.documentView = listStack
+            contentView = scroll
+        } else {
+            let cols = 4
+            var gridRows: [NSView] = []
+            for rowStart in stride(from: 0, to: entries.count, by: cols) {
+                let slice = entries[rowStart..<min(rowStart + cols, entries.count)]
+                let cells: [NSView] = slice.map { fileURL in
+                    let iconBtn = BarButton(title: "", target: self, action: #selector(openStackFile(_:)))
+                    iconBtn.stackFileURL = fileURL
+                    iconBtn.isBordered = false
+                    iconBtn.image = NSWorkspace.shared.icon(forFile: fileURL.path)
+                    iconBtn.imagePosition = .imageOnly
+                    iconBtn.imageScaling = .scaleProportionallyUpOrDown
+                    iconBtn.widthAnchor.constraint(equalToConstant: 44).isActive = true
+                    iconBtn.heightAnchor.constraint(equalToConstant: 44).isActive = true
+                    let nameLbl = NSTextField(labelWithString: fileURL.lastPathComponent)
+                    nameLbl.font = .systemFont(ofSize: 10)
+                    nameLbl.lineBreakMode = .byTruncatingMiddle
+                    nameLbl.alignment = .center
+                    nameLbl.maximumNumberOfLines = 2
+                    nameLbl.widthAnchor.constraint(equalToConstant: 68).isActive = true
+                    return stack([iconBtn, nameLbl], .vertical, spacing: 3, align: .centerX)
+                }
+                gridRows.append(stack(cells, .horizontal, spacing: 8, align: .top))
+            }
+            let gridStack = stack(gridRows, .vertical, spacing: 10, align: .leading)
+            gridStack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+            let rowCount = (entries.count + cols - 1) / cols
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 324, height: min(360, CGFloat(rowCount * 82 + 24))))
+            scroll.drawsBackground = false
+            scroll.hasVerticalScroller = true
+            scroll.documentView = gridStack
+            contentView = scroll
+        }
+        let openInFinderBtn = NSButton(title: "Finder 에서 열기", target: self, action: #selector(openStackFolderInFinderFromButton(_:)))
+        openInFinderBtn.tag = idx
+        openInFinderBtn.bezelStyle = .rounded
+        openInFinderBtn.controlSize = .small
+        let footer = stack([openInFinderBtn], .horizontal, spacing: 0, align: .centerY)
+        footer.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 8, right: 10)
+        let root = stack([contentView, footer], .vertical, spacing: 4, align: .centerX)
+        vc.view = root
+        pop.contentViewController = vc
+        let edge: NSRectEdge = switch config.appearance.position {
+        case .bottom: .maxY
+        case .top: .minY
+        case .left: .maxX
+        case .right: .minX
+        }
+        pop.show(relativeTo: sender.bounds, of: sender, preferredEdge: edge)
+        stackPopover = pop
+    }
+
+    @objc func openStackFile(_ sender: BarButton) {
+        stackPopover?.performClose(nil)
+        stackPopover = nil
+        guard let url = sender.stackFileURL else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    @objc func openStackFolderInFinderFromButton(_ sender: NSButton) {
+        stackPopover?.performClose(nil)
+        stackPopover = nil
+        guard config.stacks.indices.contains(sender.tag) else { return }
+        NSWorkspace.shared.open(config.stacks[sender.tag].expandedURL)
+    }
+
+    func editStacks(_ transform: @escaping ([FolderStack]) -> [FolderStack]) {
+        guard configError == nil else { return }
+        do {
+            let updated = try Config.update(at: configURL, fallback: config, .stacks(transform))
+            config.stacks = updated.stacks
+            lastError = nil
+            refreshStacksPlate()
+            positionAuxiliaryPlates()
+            layoutBar()
+        } catch {
+            reportError("폴더 스택 저장 실패", error)
+        }
+    }
+
+    @objc func addFolderStack() {
+        let openPanel = NSOpenPanel()
+        openPanel.canChooseFiles = false
+        openPanel.canChooseDirectories = true
+        openPanel.allowsMultipleSelection = false
+        openPanel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Downloads")
+        openPanel.prompt = "Dock 에 추가"
+        NSApp.activate(ignoringOtherApps: true)
+        guard openPanel.runModal() == .OK, let url = openPanel.url else { return }
+        let path = url.path
+        editStacks { current in
+            if current.contains(where: { $0.expandedURL.path == path }) { return current }
+            return current + [FolderStack(path: path)]
+        }
+    }
+
+    @objc func setStackSortBy(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? [String], payload.count == 2,
+              let idx = Int(payload[0]), let sort = StackSortBy(rawValue: payload[1]) else { return }
+        editStacks { current in
+            guard current.indices.contains(idx) else { return current }
+            var next = current
+            next[idx].sortBy = sort
+            return next
+        }
+    }
+
+    @objc func setStackViewMode(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? [String], payload.count == 2,
+              let idx = Int(payload[0]), let mode = StackViewMode(rawValue: payload[1]) else { return }
+        editStacks { current in
+            guard current.indices.contains(idx) else { return current }
+            var next = current
+            next[idx].viewMode = mode
+            return next
+        }
+    }
+
+    @objc func openStackInFinder(_ sender: NSMenuItem) {
+        guard let idx = sender.representedObject as? Int, config.stacks.indices.contains(idx) else { return }
+        NSWorkspace.shared.open(config.stacks[idx].expandedURL)
+    }
+
+    @objc func removeFolderStack(_ sender: NSMenuItem) {
+        guard let idx = sender.representedObject as? Int else { return }
+        editStacks { current in
+            guard current.indices.contains(idx) else { return current }
+            var next = current
+            next.remove(at: idx)
+            return next
+        }
+    }
+
+    // MARK: 자동 가리기 · 확대
+
+    func installPointerMonitors() {
+        if let pointerGlobalMonitor { NSEvent.removeMonitor(pointerGlobalMonitor) }
+        if let pointerLocalMonitor { NSEvent.removeMonitor(pointerLocalMonitor) }
+        pointerGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+            let pt = NSEvent.mouseLocation
+            Task { @MainActor [weak self] in
+                self?.handlePointerMoved(at: pt)
+            }
+        }
+        pointerLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+            let pt = NSEvent.mouseLocation
+            Task { @MainActor [weak self] in
+                self?.handlePointerMoved(at: pt)
+            }
+            return event
+        }
+    }
+
+    func canAutoHideNow() -> Bool {
+        config.appearance.autoHide
+            && !isDragging && !isExternalDragging
+            && folderPanel == nil && !popover.isShown
+            && !(stackPopover?.isShown ?? false)
+            && !appDrawer.isOpen
+    }
+
+    func setBarAutoHidden(_ hidden: Bool) {
+        guard isBarAutoHidden != hidden else { return }
+        isBarAutoHidden = hidden
+        if hidden {
+            hideNameBalloon()
+            resetMagnification()
+        }
+        performLayoutBar(animatedDuration: hidden ? currentMotion.popupCloseDuration : currentMotion.popupOpenDuration)
+    }
+
+    func handlePointerMoved(at screenPoint: NSPoint) {
+        guard let screen = NSScreen.screens.first else { return }
+        if config.appearance.autoHide {
+            let inTrigger = isInAutoHideTriggerZone(point: screenPoint, screen: screen.frame, position: config.appearance.position)
+            let inBar = !isBarAutoHidden && panel.frame.insetBy(dx: -16, dy: -16).contains(screenPoint)
+            if inTrigger || inBar || !canAutoHideNow() {
+                autoHideTimer?.invalidate()
+                autoHideTimer = nil
+                if isBarAutoHidden { setBarAutoHidden(false) }
+            } else if !isBarAutoHidden && autoHideTimer == nil {
+                autoHideTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.autoHideTimer = nil
+                        if self.canAutoHideNow() { self.setBarAutoHidden(true) }
+                    }
+                }
+            }
+        } else if isBarAutoHidden {
+            autoHideTimer?.invalidate()
+            autoHideTimer = nil
+            setBarAutoHidden(false)
+        }
+
+        if config.appearance.magnification && !currentMotion.reduceMotion && !isDragging && !isExternalDragging && !isBarAutoHidden {
+            if panel.frame.insetBy(dx: -12, dy: -12).contains(screenPoint) {
+                applyMagnification(at: screenPoint)
+            } else if isMagnified {
+                resetMagnification()
+            }
+        } else if isMagnified {
+            resetMagnification()
+        }
+    }
+
+    func applyMagnification(at screenPoint: NSPoint) {
+        let isVertical = config.appearance.position.isVertical
+        let radius = max(72, currentIconWidth() * 2.2)
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.08)
+        for plate in blockPlates() {
+            for view in plate.contentStack.arrangedSubviews {
+                guard let btn = tileButton(for: view), btn.window === panel else { continue }
+                btn.wantsLayer = true
+                guard let layer = btn.layer else { continue }
+                let rect = panel.convertToScreen(btn.convert(btn.bounds, to: nil))
+                let dist = isVertical ? (screenPoint.y - rect.midY) : (screenPoint.x - rect.midX)
+                let scale = magnifiedScale(distance: dist, radius: radius, maxScale: 1.45)
+                let cx = btn.bounds.midX
+                let cy = btn.bounds.midY
+                var t = CATransform3DIdentity
+                t = CATransform3DTranslate(t, cx, cy, 0)
+                t = CATransform3DScale(t, scale, scale, 1)
+                t = CATransform3DTranslate(t, -cx, -cy, 0)
+                layer.transform = t
+            }
+        }
+        CATransaction.commit()
+        isMagnified = true
+    }
+
+    func resetMagnification() {
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(currentMotion.reduceMotion ? 0 : 0.14)
+        for plate in blockPlates() {
+            for view in plate.contentStack.arrangedSubviews {
+                if let btn = tileButton(for: view), let layer = btn.layer {
+                    layer.transform = CATransform3DIdentity
+                }
+            }
+        }
+        CATransaction.commit()
+        isMagnified = false
+    }
+
+    @objc func toggleAutoHide() {
+        let snapshot = config
+        let nextVal = !config.appearance.autoHide
+        config.appearance.autoHide = nextVal
+        if !nextVal {
+            autoHideTimer?.invalidate()
+            autoHideTimer = nil
+            setBarAutoHidden(false)
+        }
+        commitAppearance({ var a = $0; a.autoHide = nextVal; return a }, fallback: snapshot)
+    }
+
+    @objc func toggleMagnification() {
+        let snapshot = config
+        let nextVal = !config.appearance.magnification
+        config.appearance.magnification = nextVal
+        if !nextVal { resetMagnification() }
+        commitAppearance({ var a = $0; a.magnification = nextVal; return a }, fallback: snapshot)
     }
 
     // MARK: 열린 창 · 최소화 창 (손쉬운 사용 권한이 있을 때 동작)
@@ -787,15 +1213,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func positionMinimizedPlate() {
-        guard let minPlate = minimizedPlate else { return }
-        if minPlate.superview === bar {
-            bar.removeArrangedSubview(minPlate)
-            minPlate.removeFromSuperview()
-        }
-        // 휴지통 블록 바로 앞(휴지통이 없으면 맨 끝)에 배치
-        let trashIndex = shown.firstIndex(where: { $0.type == .trash }).map { $0 + 1 }
-        let insertAt = min(trashIndex ?? bar.arrangedSubviews.count, bar.arrangedSubviews.count)
-        bar.insertArrangedSubview(minPlate, at: insertAt)
+        positionAuxiliaryPlates()
     }
 
     func makeMinimizedTileIcon(appIcon: NSImage?) -> NSImage {
@@ -3113,6 +3531,48 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         suppressNextFolderToggle = nil
         hideNameBalloon()
         targetMenu.removeAllItems()
+        if let stackMenu = targetMenu as? StackIconMenu, config.stacks.indices.contains(stackMenu.stackIndex) {
+            let stackObj = config.stacks[stackMenu.stackIndex]
+            let sortItem = NSMenuItem(title: "정렬 기준", action: nil, keyEquivalent: "")
+            let sortMenu = NSMenu(title: "정렬 기준")
+            sortMenu.autoenablesItems = false
+            for sort in StackSortBy.allCases {
+                let sub = NSMenuItem(title: sort.label, action: #selector(setStackSortBy(_:)), keyEquivalent: "")
+                sub.target = self
+                sub.representedObject = ["\(stackMenu.stackIndex)", sort.rawValue]
+                sub.state = stackObj.sortBy == sort ? .on : .off
+                sub.isEnabled = configError == nil
+                sortMenu.addItem(sub)
+            }
+            sortItem.submenu = sortMenu
+            targetMenu.addItem(sortItem)
+
+            let viewItem = NSMenuItem(title: "보기 방식", action: nil, keyEquivalent: "")
+            let viewMenu = NSMenu(title: "보기 방식")
+            viewMenu.autoenablesItems = false
+            for mode in StackViewMode.allCases {
+                let sub = NSMenuItem(title: mode.label, action: #selector(setStackViewMode(_:)), keyEquivalent: "")
+                sub.target = self
+                sub.representedObject = ["\(stackMenu.stackIndex)", mode.rawValue]
+                sub.state = stackObj.viewMode == mode ? .on : .off
+                sub.isEnabled = configError == nil
+                viewMenu.addItem(sub)
+            }
+            viewItem.submenu = viewMenu
+            targetMenu.addItem(viewItem)
+
+            let openItem = NSMenuItem(title: "Finder 에서 열기", action: #selector(openStackInFinder(_:)), keyEquivalent: "")
+            openItem.target = self
+            openItem.representedObject = stackMenu.stackIndex
+            targetMenu.addItem(openItem)
+
+            let removeItem = NSMenuItem(title: "Dock 에서 제거", action: #selector(removeFolderStack(_:)), keyEquivalent: "")
+            removeItem.target = self
+            removeItem.representedObject = stackMenu.stackIndex
+            removeItem.isEnabled = configError == nil
+            targetMenu.addItem(removeItem)
+            targetMenu.addItem(.separator())
+        }
         if targetMenu is TrashIconMenu {
             let openItem = NSMenuItem(title: "열기", action: #selector(openTrash), keyEquivalent: "")
             openItem.target = self
@@ -3193,7 +3653,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             }
             targetMenu.addItem(.separator())
         }
-        if !(targetMenu is AppIconMenu) && !(targetMenu is FolderIconMenu) && !(targetMenu is TrashIconMenu) {
+        if !(targetMenu is AppIconMenu) && !(targetMenu is FolderIconMenu) && !(targetMenu is TrashIconMenu) && !(targetMenu is StackIconMenu) {
             let snapshot = config
             let sizeItem = makeSliderMenuItem(
                 title: "크기",
@@ -3261,6 +3721,23 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             positionItem.submenu = posMenu
             positionItem.isEnabled = configError == nil
             targetMenu.addItem(positionItem)
+
+            let autoHideItem = NSMenuItem(title: "자동으로 Dock 가리기와 보기", action: #selector(toggleAutoHide), keyEquivalent: "")
+            autoHideItem.target = self
+            autoHideItem.state = config.appearance.autoHide ? .on : .off
+            autoHideItem.isEnabled = configError == nil
+            targetMenu.addItem(autoHideItem)
+
+            let magItem = NSMenuItem(title: "확대", action: #selector(toggleMagnification), keyEquivalent: "")
+            magItem.target = self
+            magItem.state = config.appearance.magnification ? .on : .off
+            magItem.isEnabled = configError == nil
+            targetMenu.addItem(magItem)
+
+            let addStackItem = NSMenuItem(title: "폴더 스택 추가 (다운로드 등)…", action: #selector(addFolderStack), keyEquivalent: "")
+            addStackItem.target = self
+            addStackItem.isEnabled = configError == nil
+            targetMenu.addItem(addStackItem)
             targetMenu.addItem(.separator())
         }
         let replaceItem = NSMenuItem(title: "원래 Dock 숨기기", action: #selector(toggleReplaceSystemDock), keyEquivalent: "")
