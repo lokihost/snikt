@@ -843,8 +843,8 @@ do {
     let emptyAtStart = !trashIsNonEmpty(at: fakeTrash)
     try Data("hi".utf8).write(to: fakeTrash.appendingPathComponent("sample.txt"))
     let fullAfterAdd = trashIsNonEmpty(at: fakeTrash)
-    try emptyDirectoryContents(at: fakeTrash)
-    let emptyAfterClear = !trashIsNonEmpty(at: fakeTrash)
+    let emptyAfterClearErrors = emptyDirectoryContents(at: fakeTrash)
+    let emptyAfterClear = emptyAfterClearErrors.isEmpty && !trashIsNonEmpty(at: fakeTrash)
     try FileManager.default.removeItem(at: fakeTrash)
 
     let screenRect = CGRect(x: 0, y: 0, width: 1440, height: 900)
@@ -943,6 +943,41 @@ do {
           && dropAonC == .intoFolder(targetGlobalIndex: 2)
           && dropGonD == .intoFolder(targetGlobalIndex: 3)
           && dropFonB == .intoFolder(targetGlobalIndex: 1))
+
+    // 재리뷰 should 3: PID 일치·번들 ID 불일치·종료된 PID 검증
+    let runningSnapshot = [
+        RunningAppTarget(pid: 101, bundleID: "com.example.App", isHidden: false, isTerminated: false),
+        RunningAppTarget(pid: 202, bundleID: "com.example.App", isHidden: false, isTerminated: false),
+        RunningAppTarget(pid: 303, bundleID: "com.other.App", isHidden: false, isTerminated: false),
+        RunningAppTarget(pid: 404, bundleID: "com.example.App", isHidden: false, isTerminated: true),
+    ]
+    check("재리뷰 should 3: PID+번들 ID 일치 시에만 종료 허용, 불일치·종료됨·Finder 거부",
+          validatedTerminationPID(targetPID: 202, expectedBundleID: "com.example.App", runningApps: runningSnapshot) == 202
+          && validatedTerminationPID(targetPID: 303, expectedBundleID: "com.example.App", runningApps: runningSnapshot) == nil
+          && validatedTerminationPID(targetPID: 404, expectedBundleID: "com.example.App", runningApps: runningSnapshot) == nil
+          && validatedTerminationPID(targetPID: 999, expectedBundleID: "com.example.App", runningApps: runningSnapshot) == nil
+          && validatedTerminationPID(targetPID: 101, expectedBundleID: finderBundleID, runningApps: [
+              RunningAppTarget(pid: 101, bundleID: finderBundleID, isHidden: false, isTerminated: false)
+          ]) == nil)
+
+    // 재리뷰 should 4: 휴지통 읽기 실패를 빈 상태와 구분
+    let unreadableTrash = FileManager.default.temporaryDirectory.appendingPathComponent("dock-no-such-trash-\(UUID().uuidString)")
+    check("재리뷰 should 4: 휴지통 읽기 실패(.unreadable)와 빈 상태(.empty) 구분",
+          trashState(at: unreadableTrash) == .unreadable)
+
+    // 재리뷰 should 7: 맞붙은 모니터(아래쪽·왼쪽·오른쪽·위쪽 바깥 좌표)는 불러내기 영역에서 배제
+    check("재리뷰 should 7: 맞붙은 인접 모니터 좌표는 자동 가리기 불러내기 판정 제외",
+          !isInAutoHideTriggerZone(point: CGPoint(x: 500, y: -50), screen: screenRect, position: .bottom)
+          && !isInAutoHideTriggerZone(point: CGPoint(x: -100, y: 400), screen: screenRect, position: .left)
+          && !isInAutoHideTriggerZone(point: CGPoint(x: 1500, y: 400), screen: screenRect, position: .right)
+          && !isInAutoHideTriggerZone(point: CGPoint(x: 500, y: 950), screen: screenRect, position: .top)
+          && isInAutoHideTriggerZone(point: CGPoint(x: 500, y: 2), screen: screenRect, position: .bottom)
+          && isInAutoHideTriggerZone(point: CGPoint(x: 2, y: 400), screen: screenRect, position: .left))
+
+    // 재리뷰 nit 18: 고정 앱 옵션 메뉴 제목은 "Dock 에 유지" + 체크
+    check("재리뷰 nit 18: 고정 앱 옵션 항목은 'Dock 에 유지' 체크 상태",
+          runningSpec.options.first(where: { $0.action == .toggleKeepInDock })?.title == "Dock 에 유지"
+          && runningSpec.options.first(where: { $0.action == .toggleKeepInDock })?.isChecked == true)
 }
 
 check("셸을 거치지 않음", try runCommand(["/bin/echo", "$HOME;", "a b"]) == Data("$HOME; a b\n".utf8))

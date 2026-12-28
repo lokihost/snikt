@@ -97,19 +97,30 @@ final class BarButton: NSButton {
     }
 }
 
-/// 앱 아이콘별 컨텍스트 메뉴. 버튼마다 독립으로 붙어 오른쪽 클릭·Control+클릭·손쉬운 사용 모두 정확한 앱을 가리킨다.
+/// 앱 아이콘별 컨텍스트 메뉴. 버튼마다 독립으로 붙어 오른쪽 클릭·Control+클릭·손쉬운 사용 모두 정확한 앱과 PID 를 가리킨다.
 final class AppIconMenu: NSMenu {
     let appID: String
     let isPinned: Bool
     let inFolder: FolderLocation?
-    init(appID: String, isPinned: Bool, inFolder: FolderLocation? = nil) {
+    let pid: pid_t?
+    init(appID: String, isPinned: Bool, inFolder: FolderLocation? = nil, pid: pid_t? = nil) {
         self.appID = appID
         self.isPinned = isPinned
         self.inFolder = inFolder
+        self.pid = pid
         super.init(title: "")
         autoenablesItems = false
     }
     required init(coder: NSCoder) { fatalError() }
+}
+
+final class AppActionPayload: NSObject {
+    let appID: String
+    let pid: pid_t?
+    init(appID: String, pid: pid_t?) {
+        self.appID = appID
+        self.pid = pid
+    }
 }
 
 /// 폴더 타일 컨텍스트 메뉴.
@@ -472,6 +483,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var pointerGlobalMonitor: Any?
     var pointerLocalMonitor: Any?
     var isMagnified = false
+    var knownLoginItemPaths: Set<String>?
     weak var trashButton: BarButton?
     var trashWatchSource: DispatchSourceFileSystemObject?
     var nameBalloonPanel: NSPanel?
@@ -1053,13 +1065,14 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     func installPointerMonitors() {
         if let pointerGlobalMonitor { NSEvent.removeMonitor(pointerGlobalMonitor) }
         if let pointerLocalMonitor { NSEvent.removeMonitor(pointerLocalMonitor) }
-        pointerGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged]
+        pointerGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
             let pt = NSEvent.mouseLocation
             Task { @MainActor [weak self] in
                 self?.handlePointerMoved(at: pt)
             }
         }
-        pointerLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+        pointerLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
             let pt = NSEvent.mouseLocation
             Task { @MainActor [weak self] in
                 self?.handlePointerMoved(at: pt)
@@ -1082,8 +1095,41 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         if hidden {
             hideNameBalloon()
             resetMagnification()
+            let dur = currentMotion.popupCloseDuration
+            panel.ignoresMouseEvents = true
+            if dur > 0 {
+                performLayoutBar(animatedDuration: dur)
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = dur
+                    ctx.timingFunction = uiEaseOut
+                    panel.animator().alphaValue = 0
+                }, completionHandler: { [weak self] in
+                    Task { @MainActor in
+                        guard let self, self.isBarAutoHidden else { return }
+                        self.panel.orderOut(nil)
+                    }
+                })
+            } else {
+                panel.alphaValue = 0
+                panel.orderOut(nil)
+                performLayoutBar(animatedDuration: 0)
+            }
+        } else {
+            panel.ignoresMouseEvents = false
+            panel.orderFrontRegardless()
+            let dur = currentMotion.popupOpenDuration
+            if dur > 0 {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = dur
+                    ctx.timingFunction = uiEaseOut
+                    panel.animator().alphaValue = 1
+                }
+                performLayoutBar(animatedDuration: dur)
+            } else {
+                panel.alphaValue = 1
+                performLayoutBar(animatedDuration: 0)
+            }
         }
-        performLayoutBar(animatedDuration: hidden ? currentMotion.popupCloseDuration : currentMotion.popupOpenDuration)
     }
 
     func handlePointerMoved(at screenPoint: NSPoint) {
@@ -1530,7 +1576,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     @objc func emptyTrash() {
         hideNameBalloon()
-        guard trashIsNonEmpty(at: trashURL) else { return }
+        let state = trashState(at: trashURL)
+        guard state != .empty else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "휴지통을 비우시겠습니까?"
@@ -1539,11 +1586,30 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         alert.addButton(withTitle: "취소")
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        do {
-            try emptyDirectoryContents(at: trashURL)
-            updateTrashIcon()
-        } catch {
-            reportError("휴지통 비우기 실패", error)
+
+        let url = trashURL
+        if state == .unreadable {
+            DispatchQueue.global(qos: .utility).async {
+                let result = Result {
+                    try runCommand(["/usr/bin/osascript", "-e", #"tell application "Finder" to empty trash"#], timeout: 60)
+                }
+                DispatchQueue.main.async {
+                    self.updateTrashIcon()
+                    if case .failure(let error) = result {
+                        self.reportError("Finder 로 휴지통 비우기 실패 (자동화 권한 확인 필요)", error)
+                    }
+                }
+            }
+        } else {
+            DispatchQueue.global(qos: .utility).async {
+                let errors = emptyDirectoryContents(at: url)
+                DispatchQueue.main.async {
+                    self.updateTrashIcon()
+                    if let first = errors.first {
+                        self.reportError("휴지통 일부 항목 삭제 실패 (\(errors.count)건)", first)
+                    }
+                }
+            }
         }
     }
 
@@ -1665,7 +1731,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         button.imageScaling = .scaleProportionallyUpOrDown
         button.hoverTitle = name
         button.onHoverChange = { [weak self] btn, entered in self?.handleButtonHover(btn, entered: entered) }
-        let itemMenu = AppIconMenu(appID: entry.id, isPinned: pinnedBlockIndex != nil)
+        let itemMenu = AppIconMenu(appID: entry.id, isPinned: pinnedBlockIndex != nil, pid: app?.processIdentifier)
         itemMenu.delegate = self
         button.menu = itemMenu
         button.onLeftMouseDown = { [weak self] btn, event in self?.handleAppMouseDown(btn, event: event) }
@@ -2176,10 +2242,15 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             clearDropPlaceholder(animate: false)
             purgeRetiringPlaceholders()
             clearHighlightedDropTarget()
+            externalBaselineDropAreas = nil
+            externalStickyOnto = nil
             isExternalDragging = false
+            finishDragWithoutEdit()
             NSWorkspace.shared.recycle(urls) { _, error in
                 DispatchQueue.main.async {
-                    if let error { NSLog("휴지통 이동 실패: %@", error.localizedDescription) }
+                    if let error {
+                        self.reportError("휴지통 이동 실패", error)
+                    }
                     self.updateTrashIcon()
                 }
             }
@@ -2190,7 +2261,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             clearDropPlaceholder(animate: false)
             purgeRetiringPlaceholders()
             clearHighlightedDropTarget()
+            externalBaselineDropAreas = nil
+            externalStickyOnto = nil
             isExternalDragging = false
+            finishDragWithoutEdit()
             if let targetBtn = barButton(at: point), let appFileURL = appURL(for: targetBtn.appID, fallback: targetBtn.url) {
                 NSWorkspace.shared.open(urls, withApplicationAt: appFileURL, configuration: NSWorkspace.OpenConfiguration()) { _, error in
                     if let error { NSLog("앱으로 파일 열기 실패: %@", error.localizedDescription) }
@@ -2277,12 +2351,20 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         editBlocks { extractAppFromFolder(id, in: $0) }
     }
 
-    func runningApp(for id: String) -> NSRunningApplication? {
-        NSWorkspace.shared.runningApplications.first { app in
+    func runningApps(for id: String) -> [NSRunningApplication] {
+        NSWorkspace.shared.runningApplications.filter { app in
             guard app.activationPolicy == .regular && !app.isTerminated else { return false }
             let bundleID = app.bundleIdentifier ?? "pid:\(app.processIdentifier)"
             return bundleID == id
         }
+    }
+
+    func runningApp(for id: String, preferredPID: pid_t? = nil) -> NSRunningApplication? {
+        let matches = runningApps(for: id)
+        if let preferredPID, let exact = matches.first(where: { $0.processIdentifier == preferredPID }) {
+            return exact
+        }
+        return matches.first
     }
 
     func appURL(for id: String, fallback: URL? = nil) -> URL? {
@@ -2320,7 +2402,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
               let url = appURL(for: id) else { return }
         let appPath = url.path
         let appName = url.deletingPathExtension().lastPathComponent
-        // System Events 로 해당 앱의 로그인 항목 유무를 보고 추가/삭제한다(클릭 시에만 실행).
+        // System Events 로 해당 앱의 로그인 항목 유무를 보고 추가/삭제한다(권한 창 대기 시간 포함 60초).
         let script = """
         on run argv
             set targetPath to item 1 of argv
@@ -2329,18 +2411,29 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 set matched to (every login item whose path is targetPath)
                 if (count of matched) > 0 then
                     delete matched
-                    return "removed"
+                    set statusWord to "removed"
                 else
                     make login item at end with properties {name:targetName, path:targetPath, hidden:false}
-                    return "added"
+                    set statusWord to "added"
                 end if
+                set allPaths to path of every login item
+                set AppleScript's text item delimiters to linefeed
+                return statusWord & linefeed & (allPaths as text)
             end tell
         end run
         """
         DispatchQueue.global(qos: .utility).async {
-            let result = Result { try runCommand(["/usr/bin/osascript", "-e", script, appPath, appName], timeout: 5) }
+            let result = Result { try runCommand(["/usr/bin/osascript", "-e", script, appPath, appName], timeout: 60) }
             DispatchQueue.main.async {
-                if case .failure(let error) = result {
+                switch result {
+                case .success(let data):
+                    let lines = String(decoding: data, as: UTF8.self)
+                        .split(separator: "\n", omittingEmptySubsequences: true)
+                        .map(String.init)
+                    if lines.count >= 1 {
+                        self.knownLoginItemPaths = Set(lines.dropFirst())
+                    }
+                case .failure(let error):
                     self.reportError("로그인 시 열기 변경 실패 (자동화 권한 확인 필요)", error)
                 }
             }
@@ -2348,8 +2441,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     @objc func showAllContextAppWindows(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String,
-              let app = runningApp(for: id) else { return }
+        let payload = sender.representedObject as? AppActionPayload
+        let id = payload?.appID ?? (sender.representedObject as? String ?? "")
+        guard !id.isEmpty, let app = runningApp(for: id, preferredPID: payload?.pid) else { return }
         if app.isHidden { app.unhide() }
         if AXIsProcessTrusted() {
             let wins = queryAppWindows(pid: app.processIdentifier, appID: id, appName: app.localizedName ?? id)
@@ -2361,21 +2455,25 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     @objc func hideContextApp(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String,
-              let app = runningApp(for: id) else { return }
+        let payload = sender.representedObject as? AppActionPayload
+        let id = payload?.appID ?? (sender.representedObject as? String ?? "")
+        guard !id.isEmpty, let app = runningApp(for: id, preferredPID: payload?.pid) else { return }
         app.hide()
     }
 
     @objc func unhideContextApp(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String,
-              let app = runningApp(for: id) else { return }
+        let payload = sender.representedObject as? AppActionPayload
+        let id = payload?.appID ?? (sender.representedObject as? String ?? "")
+        guard !id.isEmpty, let app = runningApp(for: id, preferredPID: payload?.pid) else { return }
         app.unhide()
         app.activate(options: [.activateAllWindows])
     }
 
     @objc func hideOtherContextApps(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
-        if let target = runningApp(for: id) {
+        let payload = sender.representedObject as? AppActionPayload
+        let id = payload?.appID ?? (sender.representedObject as? String ?? "")
+        guard !id.isEmpty else { return }
+        if let target = runningApp(for: id, preferredPID: payload?.pid) {
             if target.isHidden { target.unhide() }
             target.activate(options: [.activateAllWindows])
         }
@@ -2387,17 +2485,29 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
     }
 
+    private func validatedRunningAppForTermination(_ payload: AppActionPayload?) -> NSRunningApplication? {
+        guard let payload, let targetPID = payload.pid else { return nil }
+        let snapshot: [RunningAppTarget] = NSWorkspace.shared.runningApplications.map { app in
+            RunningAppTarget(
+                pid: app.processIdentifier,
+                bundleID: app.bundleIdentifier ?? "pid:\(app.processIdentifier)",
+                isHidden: app.isHidden,
+                isTerminated: app.isTerminated
+            )
+        }
+        guard let verifiedPID = validatedTerminationPID(targetPID: targetPID, expectedBundleID: payload.appID, runningApps: snapshot) else {
+            return nil
+        }
+        return NSRunningApplication(processIdentifier: verifiedPID)
+    }
+
     @objc func quitContextApp(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String,
-              id != finderBundleID,
-              let app = runningApp(for: id) else { return }
+        guard let app = validatedRunningAppForTermination(sender.representedObject as? AppActionPayload) else { return }
         app.terminate()
     }
 
     @objc func forceQuitContextApp(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String,
-              id != finderBundleID,
-              let app = runningApp(for: id) else { return }
+        guard let app = validatedRunningAppForTermination(sender.representedObject as? AppActionPayload) else { return }
         app.forceTerminate()
     }
 
@@ -3521,7 +3631,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 }
 
 @MainActor extension AppDelegate: NSMenuDelegate {
-    private func makeAppContextMenuItem(_ entry: AppContextMenuEntry, appID: String, isPinned: Bool) -> NSMenuItem {
+    private func makeAppContextMenuItem(_ entry: AppContextMenuEntry, appID: String, isPinned: Bool, pid: pid_t?, appPath: String?, showPID: Bool = false) -> NSMenuItem {
         let selector: Selector = switch entry.action {
         case .open: #selector(openContextApp(_:))
         case .showInFinder: #selector(showContextAppInFinder(_:))
@@ -3536,10 +3646,23 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         case .quit: #selector(quitContextApp(_:))
         case .forceQuit: #selector(forceQuitContextApp(_:))
         }
-        let item = NSMenuItem(title: entry.title, action: selector, keyEquivalent: "")
+        var title = entry.title
+        if showPID, let pid, (entry.action == .quit || entry.action == .forceQuit) {
+            title = "\(entry.title) (PID \(pid))"
+        }
+        let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
         item.target = self
-        item.representedObject = appID
-        item.state = entry.isChecked ? .on : .off
+        switch entry.action {
+        case .showAllWindows, .hide, .unhide, .hideOthers, .quit, .forceQuit:
+            item.representedObject = AppActionPayload(appID: appID, pid: pid)
+        default:
+            item.representedObject = appID
+        }
+        if entry.action == .toggleLoginItem, let appPath, let known = knownLoginItemPaths {
+            item.state = known.contains(appPath) ? .on : .off
+        } else {
+            item.state = entry.isChecked ? .on : .off
+        }
         item.isEnabled = entry.isEnabled
         if entry.isAlternate {
             item.isAlternate = true
@@ -3598,9 +3721,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             let openItem = NSMenuItem(title: "열기", action: #selector(openTrash), keyEquivalent: "")
             openItem.target = self
             targetMenu.addItem(openItem)
+            let state = trashState(at: trashURL)
             let emptyItem = NSMenuItem(title: "휴지통 비우기…", action: #selector(emptyTrash), keyEquivalent: "")
             emptyItem.target = self
-            emptyItem.isEnabled = trashIsNonEmpty(at: trashURL)
+            emptyItem.isEnabled = state != .empty
             targetMenu.addItem(emptyItem)
             targetMenu.addItem(.separator())
         }
@@ -3612,8 +3736,16 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             targetMenu.addItem(.separator())
         }
         if let appItemMenu = targetMenu as? AppIconMenu {
-            let running = runningApp(for: appItemMenu.appID)
+            let instances = runningApps(for: appItemMenu.appID)
+            let running = runningApp(for: appItemMenu.appID, preferredPID: appItemMenu.pid)
             let url = appURL(for: appItemMenu.appID)
+            let targetPID = running?.processIdentifier
+            let multipleInstances = instances.count > 1
+            if multipleInstances, let targetPID {
+                let instHeader = NSMenuItem(title: "실행 중 인스턴스 \(instances.count)개 (PID \(targetPID))", action: nil, keyEquivalent: "")
+                instHeader.isEnabled = false
+                targetMenu.addItem(instHeader)
+            }
             if let running {
                 if AXIsProcessTrusted() {
                     let wins = queryAppWindows(pid: running.processIdentifier, appID: appItemMenu.appID, appName: running.localizedName ?? appItemMenu.appID)
@@ -3649,7 +3781,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 let optionsSubmenu = NSMenu(title: "옵션")
                 optionsSubmenu.autoenablesItems = false
                 for entry in spec.options {
-                    optionsSubmenu.addItem(makeAppContextMenuItem(entry, appID: appItemMenu.appID, isPinned: appItemMenu.isPinned))
+                    optionsSubmenu.addItem(makeAppContextMenuItem(entry, appID: appItemMenu.appID, isPinned: appItemMenu.isPinned, pid: targetPID, appPath: url?.path))
                 }
                 optionsItem.submenu = optionsSubmenu
                 targetMenu.addItem(optionsItem)
@@ -3657,7 +3789,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             if !spec.actions.isEmpty {
                 if !spec.options.isEmpty { targetMenu.addItem(.separator()) }
                 for entry in spec.actions {
-                    targetMenu.addItem(makeAppContextMenuItem(entry, appID: appItemMenu.appID, isPinned: appItemMenu.isPinned))
+                    targetMenu.addItem(makeAppContextMenuItem(entry, appID: appItemMenu.appID, isPinned: appItemMenu.isPinned, pid: targetPID, appPath: url?.path, showPID: multipleInstances))
                 }
             }
             targetMenu.addItem(.separator())

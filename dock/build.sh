@@ -21,6 +21,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleVersion</key><string>$version</string>
     <key>LSMinimumSystemVersion</key><string>26.0</string>
     <key>LSUIElement</key><true/>
+    <key>NSAppleEventsUsageDescription</key><string>로그인 시 열기 설정과 휴지통 비우기를 위해 System Events 및 Finder 를 제어합니다.</string>
 </dict></plist>
 PLIST
 # 서명이 같아야 다시 설치해도 손쉬운 사용 같은 허가가 유지된다.

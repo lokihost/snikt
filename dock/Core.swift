@@ -509,6 +509,24 @@ func blocksToShow(_ blocks: [Block], running: [String], installed: (String) -> B
 let finderBundleID = "com.apple.finder"
 let unremovableApps: Set<String> = [finderBundleID]
 
+struct RunningAppTarget: Equatable, Sendable {
+    let pid: Int32
+    let bundleID: String
+    let isHidden: Bool
+    let isTerminated: Bool
+}
+
+/// 종료·강제 종료 직전에 대상 PID 가 여전히 같은 번들 ID 로 살아 있는지 확인한다(불일치 시 아무 앱에도 보내지 않음).
+func validatedTerminationPID(targetPID: Int32, expectedBundleID: String, runningApps: [RunningAppTarget]) -> Int32? {
+    guard expectedBundleID != finderBundleID else { return nil }
+    guard let match = runningApps.first(where: { $0.pid == targetPID }),
+          !match.isTerminated,
+          match.bundleID == expectedBundleID else {
+        return nil
+    }
+    return match.pid
+}
+
 enum AppContextMenuAction: Equatable {
     case open
     case showInFinder
@@ -557,14 +575,14 @@ func appContextMenuSpec(
     if canPinApp(appID) {
         let canToggle = isPinned ? canRemovePinnedApp(appID) : true
         options.append(AppContextMenuEntry(
-            isPinned ? "Dock 에서 제거" : "Dock 에 유지",
+            "Dock 에 유지",
             action: .toggleKeepInDock,
             isChecked: isPinned,
             isEnabled: configEditable && canToggle
         ))
     }
     if hasURL {
-        options.append(AppContextMenuEntry("로그인 시 열기 전환", action: .toggleLoginItem))
+        options.append(AppContextMenuEntry("로그인 시 열기", action: .toggleLoginItem))
         options.append(AppContextMenuEntry("Finder 에서 보기", action: .showInFinder))
     }
     if !inFolder && canPutAppInFolder(appID) {
@@ -1739,19 +1757,46 @@ func fittedIconSize(base: CGFloat, count: Int, measuredLength: CGFloat,
     return iconSize(base: Appearance.clampIconSize(base), count: count, overflow: measuredLength - maxLen)
 }
 
-/// 휴지통 디렉터리에 실제 항목(.DS_Store·.localized 제외)이 있는지 확인한다.
-func trashIsNonEmpty(at url: URL) -> Bool {
-    guard let items = try? FileManager.default.contentsOfDirectory(atPath: url.path) else { return false }
-    return items.contains { $0 != ".DS_Store" && $0 != ".localized" }
+enum TrashState: Equatable, Sendable {
+    case empty
+    case nonEmpty
+    case unreadable
 }
 
-/// 지정한 디렉터리(예: 휴지통)의 내용을 모두 비운다.
-func emptyDirectoryContents(at url: URL) throws {
-    let fm = FileManager.default
-    let items = try fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
-    for item in items {
-        try fm.removeItem(at: item)
+/// 휴지통 디렉터리 상태를 빈 상태·찬 상태·읽기 불가(권한 부족 등)로 구분한다.
+func trashState(at url: URL) -> TrashState {
+    do {
+        let items = try FileManager.default.contentsOfDirectory(atPath: url.path)
+        return items.contains { $0 != ".DS_Store" && $0 != ".localized" } ? .nonEmpty : .empty
+    } catch {
+        return .unreadable
     }
+}
+
+/// 휴지통 디렉터리에 실제 항목(.DS_Store·.localized 제외)이 있는지 확인한다.
+func trashIsNonEmpty(at url: URL) -> Bool {
+    trashState(at: url) == .nonEmpty
+}
+
+/// 지정한 디렉터리(예: 휴지통)의 내용을 모두 비운다. 한 항목이 실패해도 나머지를 계속 시도하고 실패 목록을 돌려준다.
+@discardableResult
+func emptyDirectoryContents(at url: URL) -> [Error] {
+    let fm = FileManager.default
+    let items: [URL]
+    do {
+        items = try fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+    } catch {
+        return [error]
+    }
+    var errors: [Error] = []
+    for item in items {
+        do {
+            try fm.removeItem(at: item)
+        } catch {
+            errors.append(error)
+        }
+    }
+    return errors
 }
 
 /// 아이콘 호버 이름 풍선의 화면 원점을 네 방향 배치에 맞춰 계산한다.
@@ -1784,13 +1829,17 @@ func magnifiedScale(distance: CGFloat, radius: CGFloat, maxScale: CGFloat = 1.45
     return 1 + (maxScale - 1) * t
 }
 
-/// 자동 가리기 활성화 시 포인터가 막대를 불러내는 화면 가장자리 영역에 들어왔는지 판정한다.
+/// 자동 가리기 활성화 시 포인터가 주 화면 안쪽 가장자리 영역에 들어왔는지 판정한다(인접 모니터 배제).
 func isInAutoHideTriggerZone(point: CGPoint, screen: CGRect, position: DockPosition, edgeMargin: CGFloat = 6) -> Bool {
+    guard point.x >= screen.minX && point.x <= screen.maxX
+            && point.y >= screen.minY && point.y <= screen.maxY else {
+        return false
+    }
     switch position {
-    case .bottom: point.y <= screen.minY + edgeMargin
-    case .top: point.y >= screen.maxY - edgeMargin
-    case .left: point.x <= screen.minX + edgeMargin
-    case .right: point.x >= screen.maxX - edgeMargin
+    case .bottom: return point.y <= screen.minY + edgeMargin
+    case .top: return point.y >= screen.maxY - edgeMargin
+    case .left: return point.x <= screen.minX + edgeMargin
+    case .right: return point.x >= screen.maxX - edgeMargin
     }
 }
 
