@@ -4,8 +4,75 @@ import AppKit
 final class BarButton: NSButton {
     var appID = ""
     var url: URL?
+    var pinnedBlockIndex: Int?
+    weak var tileView: NSView?
+    var onLeftMouseDown: ((BarButton, NSEvent) -> Void)?
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
+    override func mouseDown(with event: NSEvent) {
+        if let onLeftMouseDown, !event.modifierFlags.contains(.control) {
+            onLeftMouseDown(self, event)
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+}
+
+/// 앱 아이콘별 컨텍스트 메뉴. 버튼마다 독립으로 붙어 오른쪽 클릭·Control+클릭·손쉬운 사용 모두 정확한 앱을 가리킨다.
+final class AppIconMenu: NSMenu {
+    let appID: String
+    let isPinned: Bool
+    init(appID: String, isPinned: Bool) {
+        self.appID = appID
+        self.isPinned = isPinned
+        super.init(title: "")
+        autoenablesItems = false
+    }
+    required init(coder: NSCoder) { fatalError() }
+}
+
+/// Finder 에서 .app 을 막대에 끌어다 놓을 수 있게 받는 Liquid Glass 묶음 뷰.
+final class DockDropView: NSGlassEffectContainerView {
+    var onExternalDrag: (([URL], NSPoint) -> NSDragOperation)?
+    var onExternalExit: (() -> Void)?
+    var onExternalDrop: (([URL], NSPoint) -> Bool)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func appURLs(from sender: NSDraggingInfo) -> [URL] {
+        let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
+                                                         options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        return urls.filter { $0.pathExtension.lowercased() == "app" }
+    }
+
+    private func screenPoint(for sender: NSDraggingInfo) -> NSPoint {
+        window?.convertPoint(toScreen: sender.draggingLocation) ?? NSEvent.mouseLocation
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let urls = appURLs(from: sender)
+        guard !urls.isEmpty else { return [] }
+        return onExternalDrag?(urls, screenPoint(for: sender)) ?? []
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let urls = appURLs(from: sender)
+        guard !urls.isEmpty else { return [] }
+        return onExternalDrag?(urls, screenPoint(for: sender)) ?? []
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) { onExternalExit?() }
+    override func draggingEnded(_ sender: NSDraggingInfo) { onExternalExit?() }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = appURLs(from: sender)
+        guard !urls.isEmpty else { return false }
+        return onExternalDrop?(urls, screenPoint(for: sender)) ?? false
+    }
 }
 
 final class Gauge: NSView {
@@ -43,29 +110,112 @@ final class Gauge: NSView {
     return stack
 }
 
-/// 유리 위에 바탕색을 깐다. 유리만으로는 어두운 창 위에서 글자 대비가 모자란다.
-@MainActor func plate(_ content: NSView, fill: NSColor, radius: CGFloat, x: CGFloat, y: CGFloat) -> NSView {
-    let box = NSBox()
-    box.boxType = .custom
-    box.borderWidth = 0
-    box.cornerRadius = radius
-    box.fillColor = fill
+/// 유리 판 안쪽 여백만 잡는다. 배경색을 덮지 않아 Liquid Glass 질감과 시스템 투명도 설정을 그대로 따른다.
+@MainActor func inset(_ content: NSView, x: CGFloat, y: CGFloat) -> NSView {
+    let container = NSView()
     content.translatesAutoresizingMaskIntoConstraints = false
-    box.addSubview(content)
-    let safe = box.safeAreaLayoutGuide  // 팝오버 화살표 자리를 뺀 안쪽
+    container.addSubview(content)
+    let safe = container.safeAreaLayoutGuide  // 팝오버 화살표 자리를 뺀 안쪽
     NSLayoutConstraint.activate([
         content.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: x),
         content.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -x),
         content.topAnchor.constraint(equalTo: safe.topAnchor, constant: y),
         content.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -y),
     ])
-    return box
+    return container
+}
+
+/// macOS 26 공개 API 기반 Liquid Glass 판.
+@MainActor func glassPlate(_ content: NSView, radius: CGFloat, x: CGFloat, y: CGFloat) -> NSGlassEffectView {
+    let glass = NSGlassEffectView()
+    glass.style = .regular
+    glass.cornerRadius = radius
+    glass.contentView = inset(content, x: x, y: y)
+    return glass
+}
+
+/// com.apple.dock 숨김·복구를 직렬화한다. SIGTERM·SIGINT 에서도 안전하게 부를 수 있다.
+final class SystemDockController: @unchecked Sendable {
+    let restoreURL: URL
+    private let lock = NSLock()
+
+    init(restoreURL: URL) { self.restoreURL = restoreURL }
+
+    var hasRestoreFile: Bool { FileManager.default.fileExists(atPath: restoreURL.path) }
+
+    func readDefaults() -> DockDefaults {
+        let domain = "com.apple.dock" as CFString
+        CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        func raw(_ key: String) -> Any? {
+            CFPreferencesCopyValue(key as CFString, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        }
+        return DockDefaults(
+            autohide: (raw("autohide") as? NSNumber)?.boolValue,
+            autohideDelay: (raw("autohide-delay") as? NSNumber)?.doubleValue
+        )
+    }
+
+    func hide() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let plan = try prepareDockHide(current: readDefaults(), restoreURL: restoreURL)
+        if let snapshot = plan.snapshotToSave {
+            if try !saveDockRestore(snapshot, to: restoreURL) {
+                _ = try loadDockRestore(from: restoreURL)
+            }
+        }
+        for argv in plan.commands {
+            _ = try runCommand(argv, timeout: 10)
+        }
+    }
+
+    @discardableResult
+    func restoreIfNeeded() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard hasRestoreFile else { return false }
+        do {
+            let saved = try loadDockRestore(from: restoreURL)
+            for argv in dockRestoreCommands(for: saved) {
+                if argv.count == 4, argv[1] == "delete" {
+                    let domain = "com.apple.dock" as CFString
+                    CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+                    if CFPreferencesCopyValue(argv[3] as CFString, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) == nil {
+                        continue
+                    }
+                }
+                _ = try runCommand(argv, timeout: 10)
+            }
+            try FileManager.default.removeItem(at: restoreURL)
+            return true
+        } catch {
+            NSLog("원래 Dock 복구 실패: %@", error.localizedDescription)
+            return false
+        }
+    }
+}
+
+/// @MainActor 밖에서 시그널 핸들러를 만든다(Swift 6 는 @MainActor 안의 클로저에 메인 스레드 검사를 붙인다).
+func makeSignalSources(for controller: SystemDockController, queue: DispatchQueue) -> [DispatchSourceSignal] {
+    [SIGTERM, SIGINT].map { sig in
+        signal(sig, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: sig, queue: queue)
+        source.setEventHandler {
+            controller.restoreIfNeeded()
+            _exit(0)
+        }
+        source.resume()
+        return source
+    }
 }
 
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
-    let configURL = URL.applicationSupportDirectory.appending(path: "DockLab/config.json")
+    let supportDir: URL
+    let configURL: URL
+    let dockController: SystemDockController
     var config = Config()
     var configError: String?
+    var lastError: String?
 
     var providers: [Provider] = []
     var updatedAt: Date?
@@ -75,12 +225,33 @@ final class Gauge: NSView {
 
     let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     let usageButton = BarButton(title: "", target: nil, action: nil)
+    let glassContainer = DockDropView()
     let bar = stack([], .horizontal, spacing: 10, align: .centerY)
     let menu = NSMenu()
+    let usageMenu = NSMenu()
     var shown: [ShownBlock] = []
+    var appsBlockRows: [Int: (glass: NSView, row: NSStackView, hasTitle: Bool)] = [:]
+    var isDragging = false
+    var isExternalDragging = false
+    var pendingAppsRefresh = false
+    var dropPlaceholder: NSView?
+    var currentDropSlot: (blockIndex: Int, beforeAppID: String?)?
     let iconWidths = NSHashTable<NSLayoutConstraint>.weakObjects()  // 블록을 버리면 같이 사라진다
     let popover = NSPopover()
     var clickMonitor: Any?
+    let signalQueue = DispatchQueue(label: "lab.docklab.signal")
+    var signalSources: [DispatchSourceSignal] = []
+
+    override init() {
+        let dir = ProcessInfo.processInfo.environment["DOCKLAB_SUPPORT_DIR"]
+            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+            ?? URL.applicationSupportDirectory.appending(path: "DockLab")
+        supportDir = dir
+        configURL = dir.appending(path: "config.json")
+        dockController = SystemDockController(restoreURL: dir.appending(path: "dock-restore.json"))
+        super.init()
+        installSignalHandlers()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildPanel()
@@ -98,6 +269,14 @@ final class Gauge: NSView {
         panel.orderFrontRegardless()
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        dockController.restoreIfNeeded()
+    }
+
+    func installSignalHandlers() {
+        signalSources = makeSignalSources(for: dockController, queue: signalQueue)
+    }
+
     // MARK: 막대
 
     func buildPanel() {
@@ -105,14 +284,21 @@ final class Gauge: NSView {
         usageButton.target = self
         usageButton.action = #selector(togglePopover)
 
-        for (title, action) in [("사용량 지금 갱신", #selector(refreshUsage)), ("설정 파일 열기", #selector(openConfig)),
-                                ("설정 다시 읽기", #selector(reloadConfig)), ("DockLab 종료", #selector(quit))] {
-            menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
-        }
+        menu.autoenablesItems = false
+        usageMenu.autoenablesItems = false
+        menu.delegate = self
+        usageMenu.delegate = self
+        menuNeedsUpdate(menu)
+        menuNeedsUpdate(usageMenu)
         bar.menu = menu
-        usageButton.menu = menu  // 손쉬운 사용의 '메뉴 보기'는 버튼 자신의 메뉴만 연다
+        usageButton.menu = usageMenu  // 손쉬운 사용의 '메뉴 보기'는 버튼 자신의 메뉴만 연다
 
-        panel.contentView = bar
+        glassContainer.spacing = 0  // 블록 사이는 띄운 채 유리 렌더링만 한 묶음으로 처리한다
+        glassContainer.contentView = bar
+        glassContainer.onExternalDrag = { [weak self] urls, point in self?.handleExternalDrag(urls: urls, at: point) ?? [] }
+        glassContainer.onExternalExit = { [weak self] in self?.handleExternalExit() }
+        glassContainer.onExternalDrop = { [weak self] urls, point in self?.handleExternalDrop(urls: urls, at: point) ?? false }
+        panel.contentView = glassContainer
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.level = .floating
@@ -121,7 +307,6 @@ final class Gauge: NSView {
         panel.allowsToolTipsWhenApplicationIsInactive = true
         panel.title = "DockLab"
         popover.behavior = .transient
-        popover.hasFullSizeContent = true
         popover.delegate = self
     }
 
@@ -129,15 +314,18 @@ final class Gauge: NSView {
         guard let screen = NSScreen.screens.first else { return }
         let icons = iconWidths.allObjects.filter { ($0.firstItem as? NSView)?.window != nil }
         icons.forEach { $0.constant = 44 }
-        let overflow = bar.fittingSize.width - (screen.visibleFrame.width - 32)
+        let availableWidth = config.replaceSystemDock ? screen.frame.width : screen.visibleFrame.width
+        let overflow = bar.fittingSize.width - (availableWidth - 32)
         icons.forEach { $0.constant = iconSize(count: icons.count, overflow: overflow) }
         let size = bar.fittingSize
-        let origin = barOrigin(size: size, screen: screen.frame, visible: screen.visibleFrame, dock: readSystemDock())
+        let origin = barOrigin(size: size, screen: screen.frame, visible: screen.visibleFrame,
+                               dock: readSystemDock(), replaceSystemDock: config.replaceSystemDock)
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
     }
 
     /// 원래 Dock 의 위치·크기를 읽기만 한다.
     func readSystemDock() -> SystemDock {
+        CFPreferencesAppSynchronize("com.apple.dock" as CFString)
         func value(_ key: String) -> Any? { CFPreferencesCopyAppValue(key as CFString, "com.apple.dock" as CFString) }
         func number(_ key: String) -> CGFloat { CGFloat((value(key) as? NSNumber)?.doubleValue ?? 64) }
         let magnified = value("magnification") as? Bool ?? false
@@ -153,7 +341,11 @@ final class Gauge: NSView {
         DispatchQueue.main.async { self.refreshApps() }
     }
 
-    func refreshApps() {
+    func refreshApps(forDragTransition: Bool = false) {
+        if !forDragTransition && (isDragging || isExternalDragging) {
+            pendingAppsRefresh = true
+            return
+        }
         var running: [String: NSRunningApplication] = [:]
         var order: [String] = []
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && !app.isTerminated {
@@ -162,7 +354,7 @@ final class Gauge: NSView {
         }
         let blocks = blocksToShow(config.blocks, running: order, installed: {
             NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil
-        }, needsUsage: configError != nil)
+        }, needsUsage: configError != nil, includeEmptyApps: isDragging || isExternalDragging)
         guard blocks != shown else { return }
 
         // 바뀐 블록만 새로 만든다. 그대로인 블록(열린 팝오버의 기준점 포함)은 건드리지 않는다.
@@ -175,13 +367,26 @@ final class Gauge: NSView {
         for (index, view) in views.enumerated() where index >= bar.arrangedSubviews.count || bar.arrangedSubviews[index] !== view {
             bar.insertArrangedSubview(view, at: index)
         }
+        appsBlockRows = [:]
+        for (block, view) in zip(blocks, views) where block.type == .apps {
+            if let idx = block.blockIndex,
+               let glass = view as? NSGlassEffectView,
+               let row = glass.contentView?.subviews.first as? NSStackView {
+                appsBlockRows[idx] = (glass: glass, row: row, hasTitle: block.title != nil)
+            }
+        }
         shown = blocks
         layoutBar()
     }
 
     /// 블록은 모두 같은 높이·같은 모양의 판이다.
     func blockView(_ block: ShownBlock, running: [String: NSRunningApplication]) -> NSView {
-        var views: [NSView] = block.type == .usage ? [usageButton] : block.apps.map { tile($0, app: running[$0.id]) }
+        var views: [NSView] = switch block.type {
+        case .usage: [usageButton]
+        case .trash: [trashTile()]
+        case .apps: block.apps.map { tile($0, app: running[$0.id], pinnedBlockIndex: block.blockIndex) }
+        case .running: block.apps.map { tile($0, app: running[$0.id], pinnedBlockIndex: nil) }
+        }
         if let title = block.title {
             let field = label(title, size: 11, weight: .semibold, color: .secondaryLabelColor)
             field.lineBreakMode = .byTruncatingTail
@@ -189,25 +394,67 @@ final class Gauge: NSView {
             views.insert(field, at: 0)
         }
         let row = stack(views, .horizontal, spacing: 6, align: .centerY)
-        let glass = NSGlassEffectView()
-        glass.cornerRadius = 18
-        glass.contentView = plate(row, fill: .windowBackgroundColor.withAlphaComponent(0.65), radius: 18, x: 12, y: 0)
+        let glass = glassPlate(row, radius: 20, x: 12, y: 0)
         glass.heightAnchor.constraint(equalToConstant: 64).isActive = true
+        if block.type == .apps && block.apps.isEmpty {
+            glass.widthAnchor.constraint(greaterThanOrEqualToConstant: 68).isActive = true
+        }
+        if block.type == .usage { glass.menu = usageMenu }
         return glass
     }
 
-    func tile(_ entry: AppEntry, app: NSRunningApplication?) -> NSView {
+    func trashTile() -> NSView {
+        let button = BarButton(title: "", target: self, action: #selector(openTrash))
+        button.isBordered = false
+        button.image = NSImage(contentsOfFile: "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/TrashIcon.icns")
+            ?? NSImage(systemSymbolName: "trash", accessibilityDescription: "휴지통")
+        button.imagePosition = .imageOnly
+        button.imageScaling = .scaleProportionallyUpOrDown
+        button.toolTip = "휴지통"
+        button.menu = menu
+        button.setAccessibilityLabel("휴지통")
+        let width = button.widthAnchor.constraint(equalToConstant: 44)
+        iconWidths.add(width)
+        width.isActive = true
+        button.heightAnchor.constraint(equalTo: button.widthAnchor).isActive = true
+
+        let spacer = NSBox()
+        spacer.boxType = .custom
+        spacer.setAccessibilityElement(false)
+        spacer.borderWidth = 0
+        spacer.fillColor = .clear
+        spacer.widthAnchor.constraint(equalToConstant: 12).isActive = true
+        spacer.heightAnchor.constraint(equalToConstant: 3).isActive = true
+        return stack([button, spacer], .vertical, spacing: 3, align: .centerX)
+    }
+
+    @objc func openTrash() {
+        let trashURL = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".Trash")
+        if let finderURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.finder") {
+            NSWorkspace.shared.open([trashURL], withApplicationAt: finderURL, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                if let error { NSLog("휴지통을 열지 못함: %@", error.localizedDescription) }
+            }
+        } else {
+            NSWorkspace.shared.open(trashURL)
+        }
+    }
+
+    func tile(_ entry: AppEntry, app: NSRunningApplication?, pinnedBlockIndex: Int?) -> NSView {
         let url = app?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: entry.id)
         let name = app?.localizedName ?? url.map { FileManager.default.displayName(atPath: $0.path) } ?? entry.id
         let button = BarButton(title: "", target: self, action: #selector(openApp))
         button.appID = entry.id
         button.url = url
+        button.pinnedBlockIndex = pinnedBlockIndex
         button.isBordered = false
         button.image = url.map { NSWorkspace.shared.icon(forFile: $0.path) } ?? app?.icon
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleProportionallyUpOrDown
         button.toolTip = name
-        button.menu = menu
+        let itemMenu = AppIconMenu(appID: entry.id, isPinned: pinnedBlockIndex != nil)
+        itemMenu.delegate = self
+        button.menu = itemMenu
+        button.onLeftMouseDown = { [weak self] btn, event in self?.handleAppMouseDown(btn, event: event) }
         button.setAccessibilityLabel(entry.running ? "\(name), 실행 중" : name)
         let width = button.widthAnchor.constraint(equalToConstant: 44)
         iconWidths.add(width)
@@ -222,10 +469,263 @@ final class Gauge: NSView {
         mark.fillColor = entry.running ? .secondaryLabelColor : .clear
         mark.widthAnchor.constraint(equalToConstant: 12).isActive = true
         mark.heightAnchor.constraint(equalToConstant: 3).isActive = true
-        return stack([button, mark], .vertical, spacing: 3, align: .centerX)
+        let container = stack([button, mark], .vertical, spacing: 3, align: .centerX)
+        button.tileView = container
+        return container
     }
 
-    /// 실행과 전환이 같은 길: 실행 중이면 앞으로 나오고 닫힌 창도 다시 열린다.
+    // MARK: 아이콘 끌기·놓기·편집
+
+    func currentIconWidth() -> CGFloat {
+        iconWidths.allObjects.first(where: { ($0.firstItem as? NSView)?.window != nil })?.constant ?? 44
+    }
+
+    func tileAppID(for view: NSView) -> String? {
+        ((view as? NSStackView)?.arrangedSubviews.first as? BarButton)?.appID
+    }
+
+    func hasHiddenAppsBlock() -> Bool {
+        config.blocks.enumerated().contains { index, block in
+            block.type == .apps && !shown.contains { $0.type == .apps && $0.blockIndex == index }
+        }
+    }
+
+    func appsDropAreas(excluding excludedTile: NSView? = nil) -> [AppsBlockDropArea] {
+        appsBlockRows.keys.sorted().compactMap { blockIndex in
+            guard let entry = appsBlockRows[blockIndex], entry.glass.window != nil else { return nil }
+            let glassRect = panel.convertToScreen(entry.glass.convert(entry.glass.bounds, to: nil))
+            let start = entry.hasTitle ? 1 : 0
+            let icons: [AppsBlockDropArea.IconSlot] = entry.row.arrangedSubviews.dropFirst(start).compactMap { view in
+                guard view !== dropPlaceholder, view !== excludedTile, !view.isHidden,
+                      let appID = tileAppID(for: view) else { return nil }
+                let rect = panel.convertToScreen(view.convert(view.bounds, to: nil))
+                return AppsBlockDropArea.IconSlot(appID: appID, midX: rect.midX)
+            }
+            return AppsBlockDropArea(blockIndex: blockIndex, frame: glassRect, icons: icons)
+        }
+    }
+
+    func showDropPlaceholder(blockIndex: Int, beforeAppID: String?) {
+        if currentDropSlot?.blockIndex == blockIndex && currentDropSlot?.beforeAppID == beforeAppID { return }
+        clearDropPlaceholder(animate: false)
+        guard let entry = appsBlockRows[blockIndex] else { return }
+        let iconW = currentIconWidth()
+        let spacer = NSView()
+        spacer.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            spacer.widthAnchor.constraint(equalToConstant: iconW),
+            spacer.heightAnchor.constraint(equalToConstant: iconW),
+        ])
+        let start = entry.hasTitle ? 1 : 0
+        let insertAt = beforeAppID.flatMap { targetID in
+            entry.row.arrangedSubviews.enumerated().first { offset, view in
+                offset >= start && !view.isHidden && tileAppID(for: view) == targetID
+            }?.offset
+        } ?? entry.row.arrangedSubviews.count
+        entry.row.insertArrangedSubview(spacer, at: insertAt)
+        dropPlaceholder = spacer
+        currentDropSlot = (blockIndex, beforeAppID)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.12
+            ctx.allowsImplicitAnimation = true
+            self.layoutBar()
+        }
+    }
+
+    func clearDropPlaceholder(animate: Bool) {
+        guard let placeholder = dropPlaceholder else { return }
+        placeholder.removeFromSuperview()
+        dropPlaceholder = nil
+        currentDropSlot = nil
+        if animate {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.12
+                ctx.allowsImplicitAnimation = true
+                self.layoutBar()
+            }
+        }
+    }
+
+    func makeDragGhost(image: NSImage?, size: CGFloat) -> (panel: NSPanel, removeBadge: NSView) {
+        let iconView = NSImageView(image: image ?? NSImage())
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.widthAnchor.constraint(equalToConstant: size).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: size).isActive = true
+
+        let badge = glassPlate(label("삭제", size: 11, weight: .semibold), radius: 8, x: 8, y: 2)
+        badge.isHidden = true
+
+        let content = stack([iconView, badge], .vertical, spacing: 4, align: .centerX)
+        let ghost = NSPanel(contentRect: NSRect(x: 0, y: 0, width: max(size + 16, 64), height: size + 28),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        ghost.isOpaque = false
+        ghost.backgroundColor = .clear
+        ghost.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        ghost.ignoresMouseEvents = true
+        ghost.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
+        ghost.contentView = content
+        return (ghost, badge)
+    }
+
+    func handleAppMouseDown(_ button: BarButton, event: NSEvent) {
+        let startScreen = NSEvent.mouseLocation
+        let canDrag = configError == nil && canPinApp(button.appID)
+        let isRemovable = button.pinnedBlockIndex != nil && canRemovePinnedApp(button.appID)
+        var started = false
+        var ghost: (panel: NSPanel, removeBadge: NSView)?
+        var finalDrop: DockDropResult = .cancel
+        let iconW = currentIconWidth()
+
+        panel.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { event, stop in
+            guard let event else { return }
+            let screenPos = NSEvent.mouseLocation
+            switch event.type {
+            case .leftMouseDragged:
+                if !started {
+                    guard canDrag && isDragStart(from: startScreen, to: screenPos) else { return }
+                    started = true
+                    self.isDragging = true
+                    if self.hasHiddenAppsBlock() { self.refreshApps(forDragTransition: true) }
+                    button.tileView?.isHidden = true
+                    let g = self.makeDragGhost(image: button.image, size: iconW)
+                    ghost = g
+                    g.panel.setFrameOrigin(NSPoint(x: screenPos.x - g.panel.frame.width / 2, y: screenPos.y - iconW / 2 - 20))
+                    g.panel.orderFrontRegardless()
+                    self.layoutBar()
+                }
+                if let g = ghost {
+                    g.panel.setFrameOrigin(NSPoint(x: screenPos.x - g.panel.frame.width / 2, y: screenPos.y - iconW / 2 - 20))
+                }
+                let drop = classifyDrop(point: screenPos, barFrame: self.panel.frame,
+                                        appsBlocks: self.appsDropAreas(excluding: button.tileView),
+                                        removable: isRemovable)
+                finalDrop = drop
+                switch drop {
+                case .move(let blockIndex, let beforeAppID):
+                    self.showDropPlaceholder(blockIndex: blockIndex, beforeAppID: beforeAppID)
+                    ghost?.removeBadge.isHidden = true
+                    ghost?.panel.alphaValue = 1
+                case .remove:
+                    self.clearDropPlaceholder(animate: true)
+                    ghost?.removeBadge.isHidden = false
+                    ghost?.panel.alphaValue = 0.65
+                case .cancel:
+                    self.clearDropPlaceholder(animate: true)
+                    ghost?.removeBadge.isHidden = true
+                    ghost?.panel.alphaValue = 0.9
+                }
+            case .leftMouseUp:
+                stop.pointee = true
+                if !started {
+                    let local = button.convert(event.locationInWindow, from: nil)
+                    if button.bounds.contains(local) { self.openApp(button) }
+                    return
+                }
+                finalDrop = classifyDrop(point: screenPos, barFrame: self.panel.frame,
+                                         appsBlocks: self.appsDropAreas(excluding: button.tileView),
+                                         removable: isRemovable)
+            default:
+                break
+            }
+        }
+
+        guard started else { return }
+        ghost?.panel.orderOut(nil)
+        clearDropPlaceholder(animate: false)
+        button.tileView?.isHidden = false
+        isDragging = false
+
+        switch finalDrop {
+        case .move(let targetBlock, let beforeAppID):
+            editBlocks { movePinnedApp(button.appID, in: $0, toBlock: targetBlock, before: beforeAppID) }
+        case .remove:
+            editBlocks { removePinnedApp(button.appID, from: $0) }
+        case .cancel:
+            finishDragWithoutEdit()
+        }
+    }
+
+    func finishDragWithoutEdit() {
+        let needsRefresh = pendingAppsRefresh || shown.contains { $0.type == .apps && $0.apps.isEmpty }
+        pendingAppsRefresh = false
+        if needsRefresh { refreshApps() }
+        layoutBar()
+    }
+
+    func externalDropTarget(at point: NSPoint) -> (blockIndex: Int, beforeAppID: String?)? {
+        let areas = appsDropAreas()
+        if case .move(let blockIndex, let beforeAppID) = classifyDrop(point: point, barFrame: panel.frame, appsBlocks: areas, removable: false) {
+            return (blockIndex, beforeAppID)
+        }
+        if let first = areas.first {
+            return (first.blockIndex, nil)
+        }
+        return nil
+    }
+
+    func handleExternalDrag(urls: [URL], at point: NSPoint) -> NSDragOperation {
+        guard configError == nil, urls.contains(where: { Bundle(url: $0)?.bundleIdentifier != nil }) else { return [] }
+        if !isExternalDragging {
+            isExternalDragging = true
+            if hasHiddenAppsBlock() { refreshApps(forDragTransition: true) }
+        }
+        if let target = externalDropTarget(at: point) {
+            showDropPlaceholder(blockIndex: target.blockIndex, beforeAppID: target.beforeAppID)
+        }
+        return .copy
+    }
+
+    func handleExternalExit() {
+        clearDropPlaceholder(animate: true)
+        guard isExternalDragging else { return }
+        isExternalDragging = false
+        finishDragWithoutEdit()
+    }
+
+    func handleExternalDrop(urls: [URL], at point: NSPoint) -> Bool {
+        let target = currentDropSlot ?? externalDropTarget(at: point)
+        clearDropPlaceholder(animate: false)
+        isExternalDragging = false
+        guard configError == nil else { finishDragWithoutEdit(); return false }
+        let ids = urls.compactMap { Bundle(url: $0)?.bundleIdentifier }.filter(canPinApp)
+        guard !ids.isEmpty else { finishDragWithoutEdit(); return false }
+        editBlocks { blocks in
+            var next = blocks
+            for id in ids {
+                next = pinApp(id, into: next, blockIndex: target?.blockIndex, before: target?.beforeAppID)
+            }
+            return next
+        }
+        return true
+    }
+
+    func editBlocks(_ transform: @escaping ([Block]) -> [Block]) {
+        guard configError == nil else { return }
+        do {
+            let updated = try Config.update(at: configURL, .blocks(transform))
+            config.blocks = updated.blocks
+            lastError = nil
+        } catch {
+            reportError("설정 저장 실패", error)
+            finishDragWithoutEdit()
+            return
+        }
+        pendingAppsRefresh = false
+        refreshApps()
+        layoutBar()
+    }
+
+    @objc func pinContextApp(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        editBlocks { pinApp(id, into: $0) }
+    }
+
+    @objc func unpinContextApp(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        editBlocks { removePinnedApp(id, from: $0) }
+    }
+
+    /// 실행과 전환이 같은 길: 실행 중이면 앞으로 나오고 닫히거나 최소화된 창도 다시 열린다(다시 열기 이벤트).
     @objc func openApp(_ sender: BarButton) {
         guard let url = sender.url else {
             NSWorkspace.shared.runningApplications.first { "pid:\($0.processIdentifier)" == sender.appID }?.activate()
@@ -260,13 +760,18 @@ final class Gauge: NSView {
         }
     }
 
+    var shownProviders: [Provider] {
+        visibleProviders(providers, hidden: config.hiddenProviders)
+    }
+
     func showUsage() {
+        let visible = shownProviders
         let content: NSStackView
         if let message = usageMessage {
             content = stack([label("AI 사용량", size: 11, weight: .semibold), label(message, size: 11, color: .secondaryLabelColor)],
                             .vertical, spacing: 3, align: .leading)
         } else {
-            content = stack(providers.map(providerView), .horizontal, spacing: 16, align: .top)
+            content = stack(visible.map(providerView), .horizontal, spacing: 16, align: .top)
             content.alphaValue = usageError == nil ? 1 : 0.4
         }
         usageButton.subviews.forEach { $0.removeFromSuperview() }
@@ -278,7 +783,7 @@ final class Gauge: NSView {
             content.topAnchor.constraint(equalTo: usageButton.topAnchor),
             content.bottomAnchor.constraint(equalTo: usageButton.bottomAnchor),
         ])
-        let summary = usageMessage ?? providers.map { provider in
+        let summary = usageMessage ?? visible.map { provider in
             let values = provider.meters.map { "\($0.name) \(percentText($0.leftPct)) 남음" }
             return "\(provider.label) \(values.isEmpty ? "값 없음" : values.joined(separator: " "))"
         }.joined(separator: ", ")
@@ -289,11 +794,9 @@ final class Gauge: NSView {
 
     /// 공급자 대신 보일 안내. nil 이면 공급자를 그린다.
     var usageMessage: String? {
-        if configError != nil { return "설정 파일 오류" }
-        if config.usageCommand.isEmpty { return "usageCommand 를 설정하세요" }
-        if !providers.isEmpty { return nil }
-        if usageError != nil { return "— 읽지 못함" }
-        return updatedAt == nil ? "— 읽는 중" : "— 표시할 공급자 없음"
+        usageNotice(configBroken: configError != nil, commandEmpty: config.usageCommand.isEmpty,
+                    totalProviders: providers.count, visibleProviders: shownProviders.count,
+                    updated: updatedAt != nil, failed: usageError != nil)
     }
 
     func providerView(_ provider: Provider) -> NSView {
@@ -370,7 +873,12 @@ final class Gauge: NSView {
             rows.append(label("AI 사용량 명령이 없습니다", weight: .semibold))
             rows.append(note("설정 파일의 usageCommand 에 JSON 을 출력하는 명령을 절대경로로 적고, 막대를 오른쪽 클릭해 ‘설정 다시 읽기’를 고르세요."))
         } else {
-            if !providers.isEmpty { rows.append(usageTable()) }
+            let visible = shownProviders
+            if !visible.isEmpty {
+                rows.append(usageTable(visible))
+            } else if !providers.isEmpty {
+                rows.append(label("표시할 에이전트 없음", color: .secondaryLabelColor))
+            }
             rows.append(label("마지막 갱신 \(timeText(updatedAt))", size: 11, color: .secondaryLabelColor))
             if let usageError {
                 rows.append(note("갱신 실패: \(usageError)"))
@@ -378,19 +886,24 @@ final class Gauge: NSView {
                 rows.append(note("읽지 못한 항목 \(usageBroken)개"))
             }
         }
+        if let lastError {
+            rows.append(note(lastError))
+        }
         if configError != nil || config.usageCommand.isEmpty {
             rows.append(NSButton(title: "설정 파일 열기", target: self, action: #selector(openConfig)))
         }
         let content = stack(rows, .vertical, spacing: 10, align: .leading)
         let controller = NSViewController()
-        controller.view = plate(content, fill: .windowBackgroundColor, radius: 0, x: 16, y: 14)
+        let view = inset(content, x: 16, y: 14)
+        view.menu = usageMenu
+        controller.view = view
         controller.preferredContentSize = NSSize(width: content.fittingSize.width + 32, height: content.fittingSize.height + 28)
         return controller
     }
 
-    func usageTable() -> NSView {
+    func usageTable(_ visible: [Provider]) -> NSView {
         let head = ["", "세션 초기화", "주간 초기화", "오늘 토큰", "30일 토큰"].map { label($0, size: 11, color: .secondaryLabelColor) }
-        let grid = NSGridView(views: [head] + providers.map { provider in
+        let grid = NSGridView(views: [head] + visible.map { provider in
             [label(provider.label, weight: .semibold), label(resetText(provider.session)), label(resetText(provider.weekly)),
              label(tokenText(provider.tokens?.today)), label(tokenText(provider.tokens?.last30d))]
         })
@@ -411,14 +924,95 @@ final class Gauge: NSView {
 
     // MARK: 메뉴
 
+    func reportError(_ title: String, _ error: Error, alert: Bool = true) {
+        let detail = error.localizedDescription
+        NSLog("%@: %@", title, detail)
+        lastError = "\(title): \(detail)"
+        if popover.isShown { popover.contentViewController = popoverContent() }
+        guard alert else { return }
+        let box = NSAlert()
+        box.alertStyle = .warning
+        box.messageText = title
+        box.informativeText = detail
+        box.addButton(withTitle: "확인")
+        NSApp.activate(ignoringOtherApps: true)
+        box.runModal()
+    }
+
+    func syncSystemDock() {
+        switch dockSyncAction(replaceSystemDock: config.replaceSystemDock,
+                              hasRestoreFile: dockController.hasRestoreFile,
+                              configBroken: configError != nil) {
+        case .none:
+            break
+        case .hide:
+            do {
+                try dockController.hide()
+                lastError = nil
+            } catch {
+                dockController.restoreIfNeeded()
+                reportError("원래 Dock 숨기기 실패", error, alert: false)
+            }
+        case .restore:
+            dockController.restoreIfNeeded()
+        }
+    }
+
+    @objc func toggleProvider(_ sender: NSMenuItem) {
+        guard configError == nil, let id = sender.representedObject as? String else { return }
+        do {
+            let updated = try Config.update(at: configURL, .hiddenProviders { togglingHiddenProvider(id, in: $0) })
+            config.hiddenProviders = updated.hiddenProviders
+            lastError = nil
+        } catch {
+            reportError("설정 저장 실패", error)
+            return
+        }
+        showUsage()
+    }
+
+    @objc func toggleReplaceSystemDock() {
+        guard configError == nil else { return }
+        let enable = !config.replaceSystemDock
+        if enable {
+            do {
+                try dockController.hide()
+            } catch {
+                dockController.restoreIfNeeded()
+                reportError("원래 Dock 숨기기 실패", error)
+                return
+            }
+            do {
+                let updated = try Config.update(at: configURL, .replaceSystemDock(true))
+                config.replaceSystemDock = updated.replaceSystemDock
+                lastError = nil
+            } catch {
+                dockController.restoreIfNeeded()
+                reportError("설정 저장 실패", error)
+                return
+            }
+        } else {
+            dockController.restoreIfNeeded()
+            do {
+                let updated = try Config.update(at: configURL, .replaceSystemDock(false))
+                config.replaceSystemDock = updated.replaceSystemDock
+                lastError = nil
+            } catch {
+                reportError("설정 저장 실패", error)
+            }
+        }
+        layoutBar()
+    }
+
     @objc func reloadConfig() {
         do {
             let loaded = try Config.load(from: configURL)
             if loaded.usageCommand != config.usageCommand { (providers, usageBroken, updatedAt, usageError) = ([], 0, nil, nil) }
-            (config, configError) = (loaded, nil)
+            (config, configError, lastError) = (loaded, nil, nil)
         } catch {
             configError = "\(configURL.path)\n\(error)"
         }
+        syncSystemDock()
         refreshApps()
         showUsage()
         refreshUsage()
@@ -426,6 +1020,51 @@ final class Gauge: NSView {
 
     @objc func openConfig() { NSWorkspace.shared.open(configURL) }
     @objc func quit() { NSApp.terminate(nil) }
+}
+
+@MainActor extension AppDelegate: NSMenuDelegate {
+    func menuNeedsUpdate(_ targetMenu: NSMenu) {
+        targetMenu.removeAllItems()
+        if let appItemMenu = targetMenu as? AppIconMenu {
+            if !appItemMenu.isPinned && canPinApp(appItemMenu.appID) {
+                let item = NSMenuItem(title: "Dock 에 추가", action: #selector(pinContextApp), keyEquivalent: "")
+                item.target = self
+                item.representedObject = appItemMenu.appID
+                item.isEnabled = configError == nil
+                targetMenu.addItem(item)
+                targetMenu.addItem(.separator())
+            } else if appItemMenu.isPinned && canRemovePinnedApp(appItemMenu.appID) {
+                let item = NSMenuItem(title: "Dock 에서 삭제", action: #selector(unpinContextApp), keyEquivalent: "")
+                item.target = self
+                item.representedObject = appItemMenu.appID
+                item.isEnabled = configError == nil
+                targetMenu.addItem(item)
+                targetMenu.addItem(.separator())
+            }
+        }
+        if targetMenu === usageMenu && !providers.isEmpty {
+            let hidden = Set(config.hiddenProviders)
+            for provider in providers {
+                let item = NSMenuItem(title: provider.label, action: #selector(toggleProvider), keyEquivalent: "")
+                item.target = self
+                item.representedObject = provider.provider
+                item.state = hidden.contains(provider.provider) ? .off : .on
+                item.isEnabled = configError == nil
+                targetMenu.addItem(item)
+            }
+            targetMenu.addItem(.separator())
+        }
+        let replaceItem = NSMenuItem(title: "원래 Dock 숨기기", action: #selector(toggleReplaceSystemDock), keyEquivalent: "")
+        replaceItem.target = self
+        replaceItem.state = config.replaceSystemDock ? .on : .off
+        replaceItem.isEnabled = configError == nil
+        targetMenu.addItem(replaceItem)
+        targetMenu.addItem(.separator())
+        for (title, action) in [("사용량 지금 갱신", #selector(refreshUsage)), ("설정 파일 열기", #selector(openConfig)),
+                                ("설정 다시 읽기", #selector(reloadConfig)), ("DockLab 종료", #selector(quit))] {
+            targetMenu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
+        }
+    }
 }
 
 @MainActor extension AppDelegate: NSPopoverDelegate {
