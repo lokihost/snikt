@@ -155,6 +155,15 @@ let keepPlan = dockHidePlan(current: DockDefaults(autohide: true, autohideDelay:
 check("복구 파일이 있고 이미 숨김 상태면 덮어쓰지 않고 유지", keepPlan.snapshotToSave == nil && keepPlan.commands.isEmpty)
 let reapplyPlan = dockHidePlan(current: DockDefaults(autohide: false, autohideDelay: nil), hasRestoreFile: true)
 check("복구 파일이 있으면 덮어쓰지 않고 숨김만 다시 적용", reapplyPlan.snapshotToSave == nil && reapplyPlan.commands == expectedHideCommands)
+let hiddenWithoutRestore = dockHidePlan(current: DockDefaults(autohide: true, autohideDelay: 1000), hasRestoreFile: false)
+check("should 3: 이미 숨겨진 상태(true, 1000)인데 복구 파일이 없으면 autohide-delay 를 없음으로 저장",
+      hiddenWithoutRestore.snapshotToSave == DockDefaults(autohide: true, autohideDelay: nil)
+      && hiddenWithoutRestore.commands == expectedHideCommands
+      && dockRestoreCommands(for: hiddenWithoutRestore.snapshotToSave!) == [
+          ["/usr/bin/defaults", "write", "com.apple.dock", "autohide", "-bool", "true"],
+          ["/usr/bin/defaults", "delete", "com.apple.dock", "autohide-delay"],
+          ["/usr/bin/killall", "Dock"],
+      ])
 
 check("복구 명령: false + 없음", dockRestoreCommands(for: DockDefaults(autohide: false, autohideDelay: nil)) == [
     ["/usr/bin/defaults", "write", "com.apple.dock", "autohide", "-bool", "false"],
@@ -177,13 +186,35 @@ check("복구 명령: autohide 없음 + delay 0", dockRestoreCommands(for: DockD
     ["/usr/bin/killall", "Dock"],
 ])
 
-check("시작 시 정리 판정 (설정 오류여도 복구 파일 있으면 복구)",
+check("시작 시 정리 판정 (설정 오류 자동 복구는 시작 때만)",
       dockSyncAction(replaceSystemDock: false, hasRestoreFile: false) == .none
       && dockSyncAction(replaceSystemDock: false, hasRestoreFile: true) == .restore
       && dockSyncAction(replaceSystemDock: true, hasRestoreFile: false) == .hide
       && dockSyncAction(replaceSystemDock: true, hasRestoreFile: true) == .hide
-      && dockSyncAction(replaceSystemDock: true, hasRestoreFile: true, configBroken: true) == .restore
-      && dockSyncAction(replaceSystemDock: true, hasRestoreFile: false, configBroken: true) == .none)
+      && dockSyncAction(replaceSystemDock: true, hasRestoreFile: true, configBroken: true, isStartup: true) == .restore
+      && dockSyncAction(replaceSystemDock: true, hasRestoreFile: false, configBroken: true, isStartup: true) == .none
+      && dockSyncAction(replaceSystemDock: true, hasRestoreFile: true, configBroken: true, isStartup: false) == .none)
+
+let dummyConfigURL = URL(fileURLWithPath: "/tmp/dock-eval-config.json")
+var activeConfig = Config()
+activeConfig.replaceSystemDock = true
+activeConfig.usageCommand = ["/bin/usage"]
+let startupBroken = evaluateConfigLoad(.failure(Failure("문법 오류")), configURL: dummyConfigURL,
+                                       previous: Config(), previousError: nil, hasRestoreFile: true, isStartup: true)
+let reloadBrokenAfterValid = evaluateConfigLoad(.failure(Failure("문법 오류")), configURL: dummyConfigURL,
+                                                previous: activeConfig, previousError: nil, hasRestoreFile: true, isStartup: false)
+let reloadBrokenAfterStartupError = evaluateConfigLoad(.failure(Failure("새 오류")), configURL: dummyConfigURL,
+                                                       previous: Config(), previousError: startupBroken.configError, hasRestoreFile: true, isStartup: false)
+check("should 1: 자동 복구는 시작 때만 하고, 다시 읽기 실패 시 직전 설정과 대체 상태를 유지하며 오류만 알림",
+      startupBroken.syncAction == .restore && startupBroken.configError != nil && startupBroken.alertMessage == nil
+      && reloadBrokenAfterValid.config == activeConfig
+      && reloadBrokenAfterValid.config.replaceSystemDock == true
+      && reloadBrokenAfterValid.configError == nil
+      && reloadBrokenAfterValid.syncAction == .none
+      && reloadBrokenAfterValid.alertMessage == "문법 오류"
+      && reloadBrokenAfterStartupError.syncAction == .none
+      && reloadBrokenAfterStartupError.configError?.contains("새 오류") == true
+      && reloadBrokenAfterStartupError.alertMessage == "새 오류")
 
 // 사용량 해석
 let sample = try parse("""
@@ -222,9 +253,11 @@ check("전부 끄면 빈 목록 + 작은 안내",
       visibleProviders(allProviders, hidden: ["claude", "codex", "gemini"]).isEmpty
       && usageNotice(configBroken: false, commandEmpty: false, totalProviders: 3, visibleProviders: 0, updated: true, failed: false) == "표시할 에이전트 없음"
       && usageNotice(configBroken: false, commandEmpty: false, totalProviders: 3, visibleProviders: 1, updated: true, failed: false) == nil)
-check("토글 시 목록에 없는 기존 id 유지",
+check("토글·명시 지정 시 목록에 없는 기존 id 유지",
       togglingHiddenProvider("codex", in: ["stale"]) == ["stale", "codex"]
-      && togglingHiddenProvider("codex", in: ["stale", "codex"]) == ["stale"])
+      && togglingHiddenProvider("codex", in: ["stale", "codex"]) == ["stale"]
+      && settingHiddenProvider("codex", hidden: true, in: ["stale", "codex"]) == ["stale", "codex"]
+      && settingHiddenProvider("codex", hidden: false, in: ["stale", "codex"]) == ["stale"])
 
 // 공급자 아이콘
 func icon(_ id: String, _ label: String = "x", icons: [String: String] = [:], installed: Bool = true) -> IconSource {
@@ -285,13 +318,28 @@ check("must 1 회귀(블록 편집 + 블록 내 모르는 키 보존): 디스크
       && (rawBlocksAfterEdit?[1]["color"] as? Int) == 1
       && (rawAfterBlocks?["usageCommand"] as? [String]) == ["/new"])
 
+// should 2: 앱이 떠 있는 동안 config.json 이 사라져도 다음 편집은 메모리의 설정(fallback)을 바탕으로 저장
+try FileManager.default.removeItem(at: file)
+let memoryConfig = afterBlocksEdit
+let afterMissingEdit = try Config.update(at: file, fallback: memoryConfig, .hiddenProviders {
+    settingHiddenProvider("claude", hidden: true, in: $0)
+})
+let reloadedAfterMissing = try Config.load(from: file)
+check("should 2: config.json 이 없어진 뒤 편집해도 기본값이 아니라 메모리 설정을 바탕으로 저장",
+      FileManager.default.fileExists(atPath: file.path)
+      && afterMissingEdit.usageCommand == ["/new"]
+      && afterMissingEdit.icons == ["claude": "/c.png"]
+      && afterMissingEdit.replaceSystemDock == true
+      && afterMissingEdit.blocks == memoryConfig.blocks
+      && afterMissingEdit.hiddenProviders == ["codex", "old", "gemini", "claude"]
+      && reloadedAfterMissing == afterMissingEdit)
+
 // must 1 회귀 (3): 문법 오류뿐 아니라 잘못된 type·자료형 파일에도 저장 중단 및 비덮어쓰기
 for badJSON in [#"{"blocks":"#, #"{"blocks":[{"type":"clock"}]}"#, #"{"usageCommand":"/not-array"}"#] {
     let rawBad = Data(badJSON.utf8)
     try rawBad.write(to: file)
     check("must 1 회귀(잘못된 설정 비덮어쓰기): \(badJSON)",
-          try message { _ = try Config.update(at: file, .replaceSystemDock(false)) } != nil
-          && message { try loadedRich.save(to: file) } != nil
+          try message { _ = try Config.update(at: file, fallback: loadedRich, .replaceSystemDock(false)) } != nil
           && Data(contentsOf: file) == rawBad)
 }
 
@@ -317,6 +365,27 @@ try corruptRestore.write(to: restoreFile)
 check("must 3 회귀: 깨진 JSON 복구 파일이면 숨김 중단하고 원본 보존",
       try message { _ = try prepareDockHide(current: firstSaved, restoreURL: restoreFile) } != nil
       && Data(contentsOf: restoreFile) == corruptRestore)
+
+// nit 4: 복구 결과에서 파일 없음(.noFile)과 실패(.failed)를 구분
+var ranRestoreCommands: [[String]] = []
+let failedCorruptOutcome = performDockRestore(restoreURL: restoreFile, hasPreferenceKey: { _ in true }, execute: { ranRestoreCommands.append($0) })
+let isFailedCorrupt: Bool = if case .failed = failedCorruptOutcome { true } else { false }
+check("nit 4: 깨진 복구 파일은 .failed 를 돌려주고 파일을 남김",
+      isFailedCorrupt && ranRestoreCommands.isEmpty && FileManager.default.fileExists(atPath: restoreFile.path))
+try FileManager.default.removeItem(at: restoreFile)
+let noFileOutcome = performDockRestore(restoreURL: restoreFile, hasPreferenceKey: { _ in true }, execute: { ranRestoreCommands.append($0) })
+let isNoFile: Bool = if case .noFile = noFileOutcome { true } else { false }
+check("nit 4: 복구 파일이 없으면 .noFile", isNoFile && ranRestoreCommands.isEmpty)
+_ = try saveDockRestore(DockDefaults(autohide: false, autohideDelay: nil), to: restoreFile)
+let restoredOutcome = performDockRestore(restoreURL: restoreFile, hasPreferenceKey: { _ in false }, execute: { ranRestoreCommands.append($0) })
+let isRestored: Bool = if case .restored = restoredOutcome { true } else { false }
+check("nit 4: 정상 복구 시 없는 키 delete 는 건너뛰고 파일을 지운 뒤 .restored",
+      isRestored
+      && !FileManager.default.fileExists(atPath: restoreFile.path)
+      && ranRestoreCommands == [
+          ["/usr/bin/defaults", "write", "com.apple.dock", "autohide", "-bool", "false"],
+          ["/usr/bin/killall", "Dock"],
+      ])
 try Data(#"{"blocks":[{"type":"clock"}]}"#.utf8).write(to: file)
 check("모르는 블록 종류는 오류", message { _ = try Config.load(from: file) } != nil)
 try FileManager.default.removeItem(at: folder)

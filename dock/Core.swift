@@ -63,27 +63,22 @@ struct Config: Codable, Equatable {
         }
     }
 
-    func save(to url: URL) throws {
-        let encoded = try JSONEncoder().encode(self)
-        var merged = (try JSONSerialization.jsonObject(with: encoded) as? [String: Any]) ?? [:]
+    /// 파일이 없으면 기본값으로 만든다. 읽을 수 없는 파일은 덮어쓰지 않고 오류를 낸다.
+    static func load(from url: URL) throws -> Config {
         if FileManager.default.fileExists(atPath: url.path) {
-            let data = try Data(contentsOf: url)
-            let existingConfig = try JSONDecoder().decode(Config.self, from: data)
-            guard var existing = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                throw Failure("설정 파일 최상위가 JSON 객체가 아닙니다.")
-            }
-            if let existingRawBlocks = existing["blocks"] as? [[String: Any]] {
-                merged["blocks"] = try Self.mergeBlocks(blocks, with: existingRawBlocks, previousCount: existingConfig.blocks.count)
-            }
-            for (key, value) in merged { existing[key] = value }
-            merged = existing
+            return try JSONDecoder().decode(Config.self, from: Data(contentsOf: url))
         }
-        try Self.writeJSON(merged, to: url)
+        let defaults = Config()
+        let encoded = try JSONEncoder().encode(defaults)
+        let raw = (try JSONSerialization.jsonObject(with: encoded) as? [String: Any]) ?? [:]
+        try writeJSON(raw, to: url)
+        return defaults
     }
 
-    /// 저장 직전에 디스크의 설정을 다시 읽어 해석하고, 실패하면 중단한다. 이번에 바꾼 키만 고쳐 쓴다.
+    /// 저장 직전에 디스크의 설정을 다시 읽어 해석하고, 실패하면 중단한다.
+    /// 파일이 중간에 사라졌으면 메모리의 설정(fallback)을 바탕으로 이번에 바꾼 키만 고쳐 쓴다.
     @discardableResult
-    static func update(at url: URL, _ patch: Patch) throws -> Config {
+    static func update(at url: URL, fallback: Config = Config(), _ patch: Patch) throws -> Config {
         var disk: Config
         var raw: [String: Any]
         let existed = FileManager.default.fileExists(atPath: url.path)
@@ -95,7 +90,7 @@ struct Config: Codable, Equatable {
             }
             raw = object
         } else {
-            disk = Config()
+            disk = fallback
             let encoded = try JSONEncoder().encode(disk)
             raw = (try JSONSerialization.jsonObject(with: encoded) as? [String: Any]) ?? [:]
         }
@@ -117,16 +112,6 @@ struct Config: Codable, Equatable {
         }
         try writeJSON(raw, to: url)
         return disk
-    }
-
-    /// 파일이 없으면 기본값으로 만든다. 읽을 수 없는 파일은 덮어쓰지 않고 오류를 낸다.
-    static func load(from url: URL) throws -> Config {
-        if FileManager.default.fileExists(atPath: url.path) {
-            return try JSONDecoder().decode(Config.self, from: Data(contentsOf: url))
-        }
-        let defaults = Config()
-        try defaults.save(to: url)
-        return defaults
     }
 }
 
@@ -316,12 +301,51 @@ enum DockSyncAction: Equatable, Sendable {
     case restore
 }
 
+enum DockRestoreOutcome {
+    case noFile
+    case restored
+    case failed(Error)
+}
+
+struct ReloadOutcome: Equatable {
+    var config: Config
+    var configError: String?
+    var syncAction: DockSyncAction
+    var alertMessage: String?
+}
+
 /// 설정과 복구 파일 유무로 지금 원래 Dock 에 할 일을 정한다.
-/// 설정 파일이 깨져 있어도 복구 파일이 남아 있으면 시작 때 복구한다.
-func dockSyncAction(replaceSystemDock: Bool, hasRestoreFile: Bool, configBroken: Bool = false) -> DockSyncAction {
-    if configBroken { return hasRestoreFile ? .restore : .none }
+/// 설정 파일이 깨져 있을 때의 자동 복구는 앱 시작 때만 한다.
+func dockSyncAction(replaceSystemDock: Bool, hasRestoreFile: Bool,
+                    configBroken: Bool = false, isStartup: Bool = true) -> DockSyncAction {
+    if configBroken { return (isStartup && hasRestoreFile) ? .restore : .none }
     if replaceSystemDock { return .hide }
     return hasRestoreFile ? .restore : .none
+}
+
+/// 시작 또는 "설정 다시 읽기" 결과를 판정한다.
+/// 다시 읽기에서 설정이 깨졌을 때 직전의 올바른 설정이 있으면 설정과 대체 상태를 그대로 두고 오류만 알린다.
+func evaluateConfigLoad(_ result: Result<Config, Error>, configURL: URL,
+                        previous: Config, previousError: String?,
+                        hasRestoreFile: Bool, isStartup: Bool) -> ReloadOutcome {
+    switch result {
+    case .success(let loaded):
+        let action = dockSyncAction(replaceSystemDock: loaded.replaceSystemDock,
+                                    hasRestoreFile: hasRestoreFile,
+                                    configBroken: false, isStartup: isStartup)
+        return ReloadOutcome(config: loaded, configError: nil, syncAction: action, alertMessage: nil)
+    case .failure(let error):
+        let formatted = "\(configURL.path)\n\(error)"
+        if isStartup {
+            let action = dockSyncAction(replaceSystemDock: previous.replaceSystemDock,
+                                        hasRestoreFile: hasRestoreFile,
+                                        configBroken: true, isStartup: true)
+            return ReloadOutcome(config: previous, configError: formatted, syncAction: action, alertMessage: nil)
+        }
+        let nextError = previousError == nil ? nil : formatted
+        return ReloadOutcome(config: previous, configError: nextError,
+                             syncAction: .none, alertMessage: error.localizedDescription)
+    }
 }
 
 /// 숨기기 직전 기존 복구 파일이 읽히는지 검사하고 실행 계획을 세운다.
@@ -339,6 +363,7 @@ func prepareDockHide(current: DockDefaults, restoreURL: URL) throws -> DockHideP
 }
 
 /// 숨길 때 저장할 값과 실행할 명령. 복구 파일이 이미 있으면 덮어쓰지 않고, 이미 숨김 상태면 다시 띄우지 않는다.
+/// 이미 숨겨진 상태(true, 1000)인데 복구 파일이 없으면 autohide-delay 를 "없음"(nil)으로 저장한다.
 func dockHidePlan(current: DockDefaults, hasRestoreFile: Bool) -> DockHidePlan {
     let alreadyHidden = current.autohide == true && current.autohideDelay == 1000
     let commands: [[String]] = hasRestoreFile && alreadyHidden ? [] : [
@@ -346,7 +371,14 @@ func dockHidePlan(current: DockDefaults, hasRestoreFile: Bool) -> DockHidePlan {
         ["/usr/bin/defaults", "write", "com.apple.dock", "autohide-delay", "-float", "1000"],
         ["/usr/bin/killall", "Dock"],
     ]
-    return DockHidePlan(snapshotToSave: hasRestoreFile ? nil : current, commands: commands)
+    let snapshot: DockDefaults? = if hasRestoreFile {
+        nil
+    } else if alreadyHidden {
+        DockDefaults(autohide: current.autohide, autohideDelay: nil)
+    } else {
+        current
+    }
+    return DockHidePlan(snapshotToSave: snapshot, commands: commands)
 }
 
 /// 저장해 둔 값으로 되돌리는 명령. 원래 없던 키는 지운다.
@@ -386,6 +418,26 @@ func saveDockRestore(_ snapshot: DockDefaults, to url: URL) throws -> Bool {
 
 func loadDockRestore(from url: URL) throws -> DockDefaults {
     try JSONDecoder().decode(DockDefaults.self, from: Data(contentsOf: url))
+}
+
+/// 복구 파일이 없으면 .noFile, 복구 성공 시 파일을 지우고 .restored, 실패 시 파일을 남기고 .failed 를 돌려준다.
+func performDockRestore(restoreURL: URL,
+                        hasPreferenceKey: (String) -> Bool,
+                        execute: ([String]) throws -> Void) -> DockRestoreOutcome {
+    guard FileManager.default.fileExists(atPath: restoreURL.path) else { return .noFile }
+    do {
+        let saved = try loadDockRestore(from: restoreURL)
+        for argv in dockRestoreCommands(for: saved) {
+            if argv.count == 4, argv[1] == "delete", !hasPreferenceKey(argv[3]) {
+                continue
+            }
+            try execute(argv)
+        }
+        try FileManager.default.removeItem(at: restoreURL)
+        return .restored
+    } catch {
+        return .failed(error)
+    }
 }
 
 /// 기본 크기로 놓았을 때 화면을 넘는 폭(overflow)을 아이콘 수로 나눠 줄인다.
@@ -460,9 +512,17 @@ func visibleProviders(_ providers: [Provider], hidden: [String]) -> [Provider] {
     return providers.filter { !hiddenSet.contains($0.provider) }
 }
 
+/// 공급자 숨김 여부를 지정한 값으로 맞춘 hiddenProviders 를 돌려준다. 목록에 없는 기존 id 는 지우지 않는다.
+func settingHiddenProvider(_ id: String, hidden shouldHide: Bool, in hidden: [String]) -> [String] {
+    if shouldHide {
+        return hidden.contains(id) ? hidden : hidden + [id]
+    }
+    return hidden.filter { $0 != id }
+}
+
 /// 공급자 표시 여부를 뒤집은 hiddenProviders 를 돌려준다. 목록에 없는 기존 id 는 지우지 않는다.
 func togglingHiddenProvider(_ id: String, in hidden: [String]) -> [String] {
-    hidden.contains(id) ? hidden.filter { $0 != id } : hidden + [id]
+    settingHiddenProvider(id, hidden: !hidden.contains(id), in: hidden)
 }
 
 /// 사용량 블록에서 공급자 대신 보일 안내. nil 이면 공급자를 그린다.

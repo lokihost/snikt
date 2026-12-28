@@ -170,28 +170,24 @@ final class SystemDockController: @unchecked Sendable {
     }
 
     @discardableResult
-    func restoreIfNeeded() -> Bool {
+    func restoreIfNeeded() -> DockRestoreOutcome {
         lock.lock()
         defer { lock.unlock() }
-        guard hasRestoreFile else { return false }
-        do {
-            let saved = try loadDockRestore(from: restoreURL)
-            for argv in dockRestoreCommands(for: saved) {
-                if argv.count == 4, argv[1] == "delete" {
-                    let domain = "com.apple.dock" as CFString
-                    CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-                    if CFPreferencesCopyValue(argv[3] as CFString, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) == nil {
-                        continue
-                    }
-                }
+        let outcome = performDockRestore(
+            restoreURL: restoreURL,
+            hasPreferenceKey: { key in
+                let domain = "com.apple.dock" as CFString
+                CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+                return CFPreferencesCopyValue(key as CFString, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) != nil
+            },
+            execute: { argv in
                 _ = try runCommand(argv, timeout: 10)
             }
-            try FileManager.default.removeItem(at: restoreURL)
-            return true
-        } catch {
+        )
+        if case .failed(let error) = outcome {
             NSLog("원래 Dock 복구 실패: %@", error.localizedDescription)
-            return false
         }
+        return outcome
     }
 }
 
@@ -255,7 +251,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildPanel()
-        reloadConfig()
+        applyConfigLoad(isStartup: true)
 
         let workspace = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
@@ -702,7 +698,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     func editBlocks(_ transform: @escaping ([Block]) -> [Block]) {
         guard configError == nil else { return }
         do {
-            let updated = try Config.update(at: configURL, .blocks(transform))
+            let updated = try Config.update(at: configURL, fallback: config, .blocks(transform))
             config.blocks = updated.blocks
             lastError = nil
         } catch {
@@ -939,10 +935,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         box.runModal()
     }
 
-    func syncSystemDock() {
-        switch dockSyncAction(replaceSystemDock: config.replaceSystemDock,
-                              hasRestoreFile: dockController.hasRestoreFile,
-                              configBroken: configError != nil) {
+    func applySyncAction(_ action: DockSyncAction, alertOnFailure: Bool) {
+        switch action {
         case .none:
             break
         case .hide:
@@ -950,18 +944,25 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 try dockController.hide()
                 lastError = nil
             } catch {
-                dockController.restoreIfNeeded()
-                reportError("원래 Dock 숨기기 실패", error, alert: false)
+                if case .failed(let restoreError) = dockController.restoreIfNeeded() {
+                    reportError("원래 Dock 복구 실패", restoreError, alert: false)
+                }
+                reportError("원래 Dock 숨기기 실패", error, alert: alertOnFailure)
             }
         case .restore:
-            dockController.restoreIfNeeded()
+            if case .failed(let error) = dockController.restoreIfNeeded() {
+                reportError("원래 Dock 복구 실패", error, alert: alertOnFailure)
+            }
         }
     }
 
     @objc func toggleProvider(_ sender: NSMenuItem) {
         guard configError == nil, let id = sender.representedObject as? String else { return }
+        let shouldHide = !config.hiddenProviders.contains(id)
         do {
-            let updated = try Config.update(at: configURL, .hiddenProviders { togglingHiddenProvider(id, in: $0) })
+            let updated = try Config.update(at: configURL, fallback: config, .hiddenProviders {
+                settingHiddenProvider(id, hidden: shouldHide, in: $0)
+            })
             config.hiddenProviders = updated.hiddenProviders
             lastError = nil
         } catch {
@@ -978,44 +979,70 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             do {
                 try dockController.hide()
             } catch {
-                dockController.restoreIfNeeded()
+                if case .failed(let restoreError) = dockController.restoreIfNeeded() {
+                    reportError("원래 Dock 복구 실패", restoreError, alert: false)
+                }
                 reportError("원래 Dock 숨기기 실패", error)
                 return
             }
             do {
-                let updated = try Config.update(at: configURL, .replaceSystemDock(true))
+                let updated = try Config.update(at: configURL, fallback: config, .replaceSystemDock(true))
                 config.replaceSystemDock = updated.replaceSystemDock
                 lastError = nil
             } catch {
-                dockController.restoreIfNeeded()
+                if case .failed(let restoreError) = dockController.restoreIfNeeded() {
+                    reportError("원래 Dock 복구 실패", restoreError, alert: false)
+                }
                 reportError("설정 저장 실패", error)
                 return
             }
         } else {
-            dockController.restoreIfNeeded()
+            let restoreOutcome = dockController.restoreIfNeeded()
             do {
-                let updated = try Config.update(at: configURL, .replaceSystemDock(false))
+                let updated = try Config.update(at: configURL, fallback: config, .replaceSystemDock(false))
                 config.replaceSystemDock = updated.replaceSystemDock
-                lastError = nil
+                if case .failed = restoreOutcome {} else { lastError = nil }
             } catch {
+                config.replaceSystemDock = false
                 reportError("설정 저장 실패", error)
+            }
+            if case .failed(let error) = restoreOutcome {
+                reportError("원래 Dock 복구 실패", error)
             }
         }
         layoutBar()
     }
 
-    @objc func reloadConfig() {
-        do {
-            let loaded = try Config.load(from: configURL)
-            if loaded.usageCommand != config.usageCommand { (providers, usageBroken, updatedAt, usageError) = ([], 0, nil, nil) }
+    func applyConfigLoad(isStartup: Bool) {
+        let result = Result { try Config.load(from: configURL) }
+        let outcome = evaluateConfigLoad(result, configURL: configURL,
+                                         previous: config, previousError: configError,
+                                         hasRestoreFile: dockController.hasRestoreFile,
+                                         isStartup: isStartup)
+        if case .success(let loaded) = result {
+            if loaded.usageCommand != config.usageCommand {
+                (providers, usageBroken, updatedAt, usageError) = ([], 0, nil, nil)
+            }
             (config, configError, lastError) = (loaded, nil, nil)
-        } catch {
-            configError = "\(configURL.path)\n\(error)"
+            applySyncAction(outcome.syncAction, alertOnFailure: !isStartup)
+            refreshApps()
+            showUsage()
+            refreshUsage()
+        } else {
+            configError = outcome.configError
+            applySyncAction(outcome.syncAction, alertOnFailure: !isStartup)
+            if isStartup || configError != nil {
+                refreshApps()
+                showUsage()
+            }
+            if case .failure(let error) = result, outcome.alertMessage != nil {
+                reportError("설정 다시 읽기 실패", error)
+            }
         }
-        syncSystemDock()
-        refreshApps()
-        showUsage()
-        refreshUsage()
+    }
+
+    @objc func reloadConfig() {
+        applyConfigLoad(isStartup: false)
     }
 
     @objc func openConfig() { NSWorkspace.shared.open(configURL) }

@@ -77,9 +77,9 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
 
 - 오른쪽 클릭 메뉴에서 **원래 Dock 숨기기**를 끌 때
 - DockLab 을 정상 종료하거나 `SIGTERM`·`SIGINT` 로 종료할 때
-- 비정상 종료 뒤 `replaceSystemDock` 이 꺼진 상태로 DockLab 을 다시 켤 때
+- 비정상 종료 뒤 `replaceSystemDock` 이 꺼져 있거나 설정 파일이 깨진 상태로 DockLab 을 다시 켤 때
 
-`replaceSystemDock` 이 켜진 채 DockLab 을 다시 켜면 기존 `dock-restore.json` 을 유지한 채 숨김 상태를 이어갑니다.
+앱이 떠 있는 동안 **설정 다시 읽기**에서 설정 파일 오류가 나면 직전의 올바른 설정과 대체 상태를 그대로 유지하고 오류만 알립니다. `replaceSystemDock` 이 켜진 채 DockLab 을 다시 켜면 기존 `dock-restore.json` 을 유지한 채 숨김 상태를 이어갑니다.
 
 앱 없이 원래 Dock 을 바로 되돌리려면 복구 스크립트를 실행하세요.
 
