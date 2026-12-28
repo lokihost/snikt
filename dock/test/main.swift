@@ -887,29 +887,25 @@ do {
     check("폴더 스택: 숨김 파일 제외 및 이름 정렬",
           byName.map(\.lastPathComponent) == ["a.md", "b.txt"])
 
-    // 재리뷰 must 1: 폴더 스택 스크롤 뷰 제약(격자·목록 모두 높이 > 0, 위에서부터 시작하는 뒤집힌 문서 뷰)
+    // 재리뷰 must 1 + 마지막 재리뷰 should 3: 앱이 실제로 부르는 makeStackScrollView 를 직접 검증(격자·목록 높이 > 0 + 뒤집힌 문서 뷰)
     let gridViewport = stackScrollViewportSize(entryCount: 30, viewMode: .grid)
     let listViewport = stackScrollViewportSize(entryCount: 30, viewMode: .list)
-    let gridScroll = NSScrollView(frame: NSRect(origin: .zero, size: gridViewport))
-    gridScroll.translatesAutoresizingMaskIntoConstraints = false
-    NSLayoutConstraint.activate([
-        gridScroll.widthAnchor.constraint(equalToConstant: gridViewport.width),
-        gridScroll.heightAnchor.constraint(equalToConstant: gridViewport.height),
-    ])
+    let gridDocContent = NSStackView(views: (0..<8).map { NSTextField(labelWithString: "row \($0)") })
+    gridDocContent.orientation = .vertical
+    let gridScroll = makeStackScrollView(documentContent: gridDocContent, viewportSize: gridViewport)
     let gridRoot = NSStackView(views: [gridScroll, NSButton(title: "Finder 에서 열기", target: nil, action: nil)])
     gridRoot.orientation = .vertical
     gridRoot.layoutSubtreeIfNeeded()
-    let listScroll = NSScrollView(frame: NSRect(origin: .zero, size: listViewport))
-    listScroll.translatesAutoresizingMaskIntoConstraints = false
-    NSLayoutConstraint.activate([
-        listScroll.widthAnchor.constraint(equalToConstant: listViewport.width),
-        listScroll.heightAnchor.constraint(equalToConstant: listViewport.height),
-    ])
+    let listDocContent = NSStackView(views: (0..<30).map { NSTextField(labelWithString: "item \($0)") })
+    listDocContent.orientation = .vertical
+    let listScroll = makeStackScrollView(documentContent: listDocContent, viewportSize: listViewport)
     let listRoot = NSStackView(views: [listScroll, NSButton(title: "Finder 에서 열기", target: nil, action: nil)])
     listRoot.orientation = .vertical
     listRoot.layoutSubtreeIfNeeded()
-    check("재리뷰 must 1: 폴더 스택 격자·목록 스크롤 뷰 높이 > 0 유지",
+    check("재리뷰 must 1·should 3: 공용 makeStackScrollView 격자·목록 높이 > 0 및 뒤집힌 문서 뷰",
           gridViewport.height > 0 && listViewport.height > 0
+          && gridScroll.documentView?.isFlipped == true
+          && listScroll.documentView?.isFlipped == true
           && gridScroll.fittingSize.height >= gridViewport.height
           && listScroll.fittingSize.height >= listViewport.height
           && gridRoot.fittingSize.height > gridViewport.height
@@ -946,10 +942,10 @@ do {
 
     // 재리뷰 should 3: PID 일치·번들 ID 불일치·종료된 PID 검증
     let runningSnapshot = [
-        RunningAppTarget(pid: 101, bundleID: "com.example.App", isHidden: false, isTerminated: false),
-        RunningAppTarget(pid: 202, bundleID: "com.example.App", isHidden: false, isTerminated: false),
-        RunningAppTarget(pid: 303, bundleID: "com.other.App", isHidden: false, isTerminated: false),
-        RunningAppTarget(pid: 404, bundleID: "com.example.App", isHidden: false, isTerminated: true),
+        RunningAppTarget(pid: 101, bundleID: "com.example.App", isTerminated: false),
+        RunningAppTarget(pid: 202, bundleID: "com.example.App", isTerminated: false),
+        RunningAppTarget(pid: 303, bundleID: "com.other.App", isTerminated: false),
+        RunningAppTarget(pid: 404, bundleID: "com.example.App", isTerminated: true),
     ]
     check("재리뷰 should 3: PID+번들 ID 일치 시에만 종료 허용, 불일치·종료됨·Finder 거부",
           validatedTerminationPID(targetPID: 202, expectedBundleID: "com.example.App", runningApps: runningSnapshot) == 202
@@ -957,8 +953,23 @@ do {
           && validatedTerminationPID(targetPID: 404, expectedBundleID: "com.example.App", runningApps: runningSnapshot) == nil
           && validatedTerminationPID(targetPID: 999, expectedBundleID: "com.example.App", runningApps: runningSnapshot) == nil
           && validatedTerminationPID(targetPID: 101, expectedBundleID: finderBundleID, runningApps: [
-              RunningAppTarget(pid: 101, bundleID: finderBundleID, isHidden: false, isTerminated: false)
+              RunningAppTarget(pid: 101, bundleID: finderBundleID, isTerminated: false)
           ]) == nil)
+
+    // 마지막 재리뷰 should 1: 로그인 시 열기 상태 미확인 시 이미 켜진 항목은 삭제하지 않고 유지
+    check("마지막 재리뷰 should 1: 로그인 시 열기 판정(미확인+켜짐=유지, 미확인+꺼짐=추가, 확인+켜짐=삭제, 확인+꺼짐=추가)",
+          planLoginItemAction(wasStateKnown: false, isCurrentlyEnabled: true) == .keepExisting
+          && planLoginItemAction(wasStateKnown: false, isCurrentlyEnabled: false) == .add
+          && planLoginItemAction(wasStateKnown: true, isCurrentlyEnabled: true) == .remove
+          && planLoginItemAction(wasStateKnown: true, isCurrentlyEnabled: false) == .add)
+
+    // 마지막 재리뷰 should 2: AX 창 선택 시 순번+제목 일치 우선, 어긋나면 유일 제목만 허용(중복·부재 시 nil)
+    check("마지막 재리뷰 should 2: AX 창 순번·제목 안전 일치(순번 어긋남·중복 제목·부재 처리)",
+          resolveAXWindowIndex(savedIndex: 1, savedTitle: "문서 B", currentTitles: ["문서 A", "문서 B", "문서 C"]) == 1
+          && resolveAXWindowIndex(savedIndex: 1, savedTitle: "문서 B", currentTitles: ["문서 B", "문서 A"]) == 0
+          && resolveAXWindowIndex(savedIndex: 5, savedTitle: "문서 C", currentTitles: ["문서 A", "문서 C"]) == 1
+          && resolveAXWindowIndex(savedIndex: 1, savedTitle: "제목 없음", currentTitles: ["제목 없음", "다른 창", "제목 없음"]) == nil
+          && resolveAXWindowIndex(savedIndex: 1, savedTitle: "사라진 창", currentTitles: ["문서 A", "문서 B"]) == nil)
 
     // 재리뷰 should 4: 휴지통 읽기 실패를 빈 상태와 구분
     let unreadableTrash = FileManager.default.temporaryDirectory.appendingPathComponent("dock-no-such-trash-\(UUID().uuidString)")

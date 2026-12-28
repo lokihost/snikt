@@ -111,16 +111,16 @@ private func raiseAXWindowOffMain(snapshot: AXWindowSnapshot, timeout: Float = 0
     var rawWindows: CFTypeRef?
     guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWindows) == .success,
           let list = rawWindows as? [AXUIElement], !list.isEmpty else { return }
-    let chosen: AXUIElement? = if list.indices.contains(snapshot.windowIndex) {
-        list[snapshot.windowIndex]
-    } else {
-        list.first { win in
-            var titleRef: CFTypeRef?
-            return AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleRef) == .success
-                && (titleRef as? String) == snapshot.title
-        }
+    let titles: [String] = list.map { win in
+        AXUIElementSetMessagingTimeout(win, timeout)
+        var titleRef: CFTypeRef?
+        return (AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleRef) == .success
+                ? (titleRef as? String) : nil) ?? ""
     }
-    guard let win = chosen else { return }
+    guard let resolvedIdx = resolveAXWindowIndex(savedIndex: snapshot.windowIndex,
+                                                 savedTitle: snapshot.title,
+                                                 currentTitles: titles) else { return }
+    let win = list[resolvedIdx]
     AXUIElementSetMessagingTimeout(win, timeout)
     if snapshot.isMinimized {
         AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
@@ -1048,34 +1048,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let row = stack(tiles, position.isVertical ? .vertical : .horizontal, spacing: 6,
                         align: position.isVertical ? .centerX : .centerY)
         stacksPlate = BlockPlateView(content: row, isVertical: position.isVertical, isEmptyApps: false, opacity: config.appearance.opacity)
-    }
-
-    func makeStackScrollView(documentContent: NSView, viewportSize: CGSize) -> NSScrollView {
-        documentContent.layoutSubtreeIfNeeded()
-        let contentSize = documentContent.fittingSize
-        let docWidth = max(viewportSize.width, contentSize.width)
-        let docHeight = max(viewportSize.height, contentSize.height)
-        let doc = FlippedDocumentView(frame: NSRect(x: 0, y: 0, width: docWidth, height: docHeight))
-        documentContent.translatesAutoresizingMaskIntoConstraints = false
-        doc.addSubview(documentContent)
-        NSLayoutConstraint.activate([
-            documentContent.topAnchor.constraint(equalTo: doc.topAnchor),
-            documentContent.leadingAnchor.constraint(equalTo: doc.leadingAnchor),
-            documentContent.trailingAnchor.constraint(lessThanOrEqualTo: doc.trailingAnchor),
-        ])
-        doc.layoutSubtreeIfNeeded()
-
-        let scroll = NSScrollView(frame: NSRect(origin: .zero, size: viewportSize))
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.drawsBackground = false
-        scroll.hasVerticalScroller = true
-        scroll.documentView = doc
-        NSLayoutConstraint.activate([
-            scroll.widthAnchor.constraint(equalToConstant: viewportSize.width),
-            scroll.heightAnchor.constraint(equalToConstant: viewportSize.height),
-        ])
-        doc.scroll(.zero)
-        return scroll
     }
 
     @objc func toggleStackPopover(_ sender: BarButton) {
@@ -2604,44 +2576,83 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         revealAppInFinder(appID: id)
     }
 
+    func notifyInfo(_ title: String, _ message: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "확인")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
     @objc func toggleContextAppLoginItem(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String,
               let url = appURL(for: id) else { return }
         let appPath = url.path
         let appName = url.deletingPathExtension().lastPathComponent
-        // System Events 로 해당 앱의 로그인 항목 유무를 보고 추가/삭제한다(권한 창 대기 시간 포함 60초).
-        let script = """
+        let wasKnown = knownLoginItemPaths != nil
+        // 1단계: 현재 로그인 항목 목록을 먼저 조회한 뒤, planLoginItemAction 으로 추가/삭제/유지를 결정한다.
+        let queryScript = """
+        tell application "System Events"
+            set allPaths to path of every login item
+            set AppleScript's text item delimiters to linefeed
+            return allPaths as text
+        end tell
+        """
+        let mutateScript = """
         on run argv
-            set targetPath to item 1 of argv
-            set targetName to item 2 of argv
+            set mode to item 1 of argv
+            set targetPath to item 2 of argv
+            set targetName to item 3 of argv
             tell application "System Events"
-                set matched to (every login item whose path is targetPath)
-                if (count of matched) > 0 then
-                    delete matched
-                    set statusWord to "removed"
-                else
+                if mode is "remove" then
+                    delete (every login item whose path is targetPath)
+                else if mode is "add" then
                     make login item at end with properties {name:targetName, path:targetPath, hidden:false}
-                    set statusWord to "added"
                 end if
                 set allPaths to path of every login item
                 set AppleScript's text item delimiters to linefeed
-                return statusWord & linefeed & (allPaths as text)
+                return allPaths as text
             end tell
         end run
         """
         DispatchQueue.global(qos: .utility).async {
-            let result = Result { try runCommand(["/usr/bin/osascript", "-e", script, appPath, appName], timeout: 60) }
-            DispatchQueue.main.async {
-                switch result {
-                case .success(let data):
-                    let lines = String(decoding: data, as: UTF8.self)
-                        .split(separator: "\n", omittingEmptySubsequences: true)
-                        .map(String.init)
-                    if lines.count >= 1 {
-                        self.knownLoginItemPaths = Set(lines.dropFirst())
+            let queryResult = Result { try runCommand(["/usr/bin/osascript", "-e", queryScript], timeout: 60) }
+            switch queryResult {
+            case .failure(let error):
+                DispatchQueue.main.async {
+                    self.reportError("로그인 시 열기 조회 실패 (자동화 권한 확인 필요)", error)
+                }
+            case .success(let data):
+                let currentPaths = Set(String(decoding: data, as: UTF8.self)
+                    .split(separator: "\n", omittingEmptySubsequences: true)
+                    .map(String.init))
+                let action = planLoginItemAction(wasStateKnown: wasKnown, isCurrentlyEnabled: currentPaths.contains(appPath))
+                if action == .keepExisting {
+                    DispatchQueue.main.async {
+                        self.knownLoginItemPaths = currentPaths
+                        self.notifyInfo("로그인 시 열기", "\(appName) 은(는) 이미 로그인 시 열기에 등록되어 있습니다.")
                     }
-                case .failure(let error):
-                    self.reportError("로그인 시 열기 변경 실패 (자동화 권한 확인 필요)", error)
+                    return
+                }
+                let modeArg = action == .add ? "add" : "remove"
+                let mutateResult = Result { try runCommand(["/usr/bin/osascript", "-e", mutateScript, modeArg, appPath, appName], timeout: 60) }
+                DispatchQueue.main.async {
+                    switch mutateResult {
+                    case .success(let outData):
+                        let updatedPaths = Set(String(decoding: outData, as: UTF8.self)
+                            .split(separator: "\n", omittingEmptySubsequences: true)
+                            .map(String.init))
+                        self.knownLoginItemPaths = updatedPaths
+                        let msg = action == .add
+                            ? "\(appName) 을(를) 로그인 시 열기에 추가했습니다."
+                            : "\(appName) 을(를) 로그인 시 열기에서 삭제했습니다."
+                        self.notifyInfo("로그인 시 열기", msg)
+                    case .failure(let error):
+                        self.knownLoginItemPaths = currentPaths
+                        self.reportError("로그인 시 열기 변경 실패 (자동화 권한 확인 필요)", error)
+                    }
                 }
             }
         }
@@ -2649,9 +2660,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     @objc func showAllContextAppWindows(_ sender: NSMenuItem) {
         if appDrawer.isOpen { appDrawer.close(animate: true) }
-        let payload = sender.representedObject as? AppActionPayload
-        let id = payload?.appID ?? (sender.representedObject as? String ?? "")
-        guard !id.isEmpty, let app = runningApp(for: id, preferredPID: payload?.pid) else { return }
+        guard let payload = sender.representedObject as? AppActionPayload,
+              let app = runningApp(for: payload.appID, preferredPID: payload.pid) else { return }
         let pid = app.processIdentifier
         if app.isHidden { app.unhide() }
         if AXIsProcessTrusted() {
@@ -2667,31 +2677,27 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     @objc func hideContextApp(_ sender: NSMenuItem) {
-        let payload = sender.representedObject as? AppActionPayload
-        let id = payload?.appID ?? (sender.representedObject as? String ?? "")
-        guard !id.isEmpty, let app = runningApp(for: id, preferredPID: payload?.pid) else { return }
+        guard let payload = sender.representedObject as? AppActionPayload,
+              let app = runningApp(for: payload.appID, preferredPID: payload.pid) else { return }
         app.hide()
     }
 
     @objc func unhideContextApp(_ sender: NSMenuItem) {
-        let payload = sender.representedObject as? AppActionPayload
-        let id = payload?.appID ?? (sender.representedObject as? String ?? "")
-        guard !id.isEmpty, let app = runningApp(for: id, preferredPID: payload?.pid) else { return }
+        guard let payload = sender.representedObject as? AppActionPayload,
+              let app = runningApp(for: payload.appID, preferredPID: payload.pid) else { return }
         app.unhide()
         app.activate(options: [.activateAllWindows])
     }
 
     @objc func hideOtherContextApps(_ sender: NSMenuItem) {
-        let payload = sender.representedObject as? AppActionPayload
-        let id = payload?.appID ?? (sender.representedObject as? String ?? "")
-        guard !id.isEmpty else { return }
-        if let target = runningApp(for: id, preferredPID: payload?.pid) {
+        guard let payload = sender.representedObject as? AppActionPayload else { return }
+        if let target = runningApp(for: payload.appID, preferredPID: payload.pid) {
             if target.isHidden { target.unhide() }
             target.activate(options: [.activateAllWindows])
         }
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && !app.isTerminated {
             let bundleID = app.bundleIdentifier ?? "pid:\(app.processIdentifier)"
-            if bundleID != id {
+            if bundleID != payload.appID {
                 app.hide()
             }
         }
@@ -2703,7 +2709,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             RunningAppTarget(
                 pid: app.processIdentifier,
                 bundleID: app.bundleIdentifier ?? "pid:\(app.processIdentifier)",
-                isHidden: app.isHidden,
                 isTerminated: app.isTerminated
             )
         }
@@ -3870,8 +3875,13 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         default:
             item.representedObject = appID
         }
-        if entry.action == .toggleLoginItem, let appPath, let known = knownLoginItemPaths {
-            item.state = known.contains(appPath) ? .on : .off
+        if entry.action == .toggleLoginItem {
+            if let appPath, let known = knownLoginItemPaths {
+                item.state = known.contains(appPath) ? .on : .off
+            } else {
+                item.state = .mixed
+                item.title = "로그인 시 열기 (상태 미확인)"
+            }
         } else {
             item.state = entry.isChecked ? .on : .off
         }
@@ -4120,10 +4130,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
 @MainActor extension AppDelegate: NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) { removeClickMonitor() }
-}
-
-final class FlippedDocumentView: NSView {
-    override var isFlipped: Bool { true }
 }
 
 @MainActor extension AppDelegate: NSTextFieldDelegate {

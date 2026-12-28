@@ -1,5 +1,6 @@
 // 화면과 무관한 로직. test.sh 가 검사한다.
 import CoreGraphics
+import AppKit
 import Foundation
 
 // MARK: 설정
@@ -512,8 +513,30 @@ let unremovableApps: Set<String> = [finderBundleID]
 struct RunningAppTarget: Equatable, Sendable {
     let pid: Int32
     let bundleID: String
-    let isHidden: Bool
     let isTerminated: Bool
+}
+
+enum LoginItemAction: Equatable, Sendable {
+    case add
+    case remove
+    case keepExisting
+}
+
+/// 로그인 시 열기 클릭 시 현재 상태 파악 여부와 실제 등록 여부에 따라 수행할 동작을 정한다.
+/// 상태를 모르던 상태에서 이미 켜져 있는 항목을 누르면 삭제하지 않고 상태만 맞춘다.
+func planLoginItemAction(wasStateKnown: Bool, isCurrentlyEnabled: Bool) -> LoginItemAction {
+    if !wasStateKnown && isCurrentlyEnabled { return .keepExisting }
+    return isCurrentlyEnabled ? .remove : .add
+}
+
+/// 보관한 창 순번의 제목이 현재와 같으면 그 순번을 쓰고, 다르면 제목으로 유일하게 일치하는 창만 고른다.
+/// 같은 제목이 여럿이거나 없으면 nil 을 돌려주어 엉뚱한 창을 올리지 않는다.
+func resolveAXWindowIndex(savedIndex: Int, savedTitle: String, currentTitles: [String]) -> Int? {
+    if currentTitles.indices.contains(savedIndex), currentTitles[savedIndex] == savedTitle {
+        return savedIndex
+    }
+    let matches = currentTitles.indices.filter { currentTitles[$0] == savedTitle }
+    return matches.count == 1 ? matches[0] : nil
 }
 
 /// 종료·강제 종료 직전에 대상 PID 가 여전히 같은 번들 ID 로 살아 있는지 확인한다(불일치 시 아무 앱에도 보내지 않음).
@@ -1861,6 +1884,40 @@ func updateRecentApps(_ recent: [String], terminatedID: String, pinnedIDs: Set<S
 /// 최근 사용 앱 중 현재 실행 중이거나 고정된 앱·미설치 앱을 제외하고 표시할 목록을 추린다.
 func visibleRecentApps(_ recent: [String], running: Set<String>, pinnedIDs: Set<String>, installed: (String) -> Bool, maxCount: Int = 3) -> [String] {
     Array(recent.filter { !running.contains($0) && !pinnedIDs.contains($0) && installed($0) }.prefix(maxCount))
+}
+
+final class FlippedDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// 폴더 스택 팝오버의 스크롤 뷰를 너비·높이 제약과 위에서부터 보이는 뒤집힌 문서 뷰로 구성한다.
+@MainActor
+func makeStackScrollView(documentContent: NSView, viewportSize: CGSize) -> NSScrollView {
+    documentContent.layoutSubtreeIfNeeded()
+    let contentSize = documentContent.fittingSize
+    let docWidth = max(viewportSize.width, contentSize.width)
+    let docHeight = max(viewportSize.height, contentSize.height)
+    let doc = FlippedDocumentView(frame: NSRect(x: 0, y: 0, width: docWidth, height: docHeight))
+    documentContent.translatesAutoresizingMaskIntoConstraints = false
+    doc.addSubview(documentContent)
+    NSLayoutConstraint.activate([
+        documentContent.topAnchor.constraint(equalTo: doc.topAnchor),
+        documentContent.leadingAnchor.constraint(equalTo: doc.leadingAnchor),
+        documentContent.trailingAnchor.constraint(lessThanOrEqualTo: doc.trailingAnchor),
+    ])
+    doc.layoutSubtreeIfNeeded()
+
+    let scroll = NSScrollView(frame: NSRect(origin: .zero, size: viewportSize))
+    scroll.translatesAutoresizingMaskIntoConstraints = false
+    scroll.drawsBackground = false
+    scroll.hasVerticalScroller = true
+    scroll.documentView = doc
+    NSLayoutConstraint.activate([
+        scroll.widthAnchor.constraint(equalToConstant: viewportSize.width),
+        scroll.heightAnchor.constraint(equalToConstant: viewportSize.height),
+    ])
+    doc.scroll(.zero)
+    return scroll
 }
 
 /// 폴더 스택 팝오버의 스크롤 뷰 크기(격자·목록)를 계산한다.
