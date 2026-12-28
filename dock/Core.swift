@@ -1311,25 +1311,39 @@ enum DrawerDropAction: Equatable, Sendable {
     case intoFolder(targetGlobalIndex: Int)
 }
 
+/// 서랍 끌기 중 미리보기 순서(원본 인덱스 배열)를 계산한다.
+func drawerPreviewOrder(totalCount: Int, from sourceIndex: Int, to destIndex: Int) -> [Int] {
+    guard totalCount > 0, (0..<totalCount).contains(sourceIndex) else { return Array(0..<max(0, totalCount)) }
+    var order = Array(0..<totalCount)
+    let moved = order.remove(at: sourceIndex)
+    order.insert(moved, at: min(max(0, destIndex), totalCount - 1))
+    return order
+}
+
 /// 서랍 한 쪽(flipped 좌표)에서 포인터 위치로 아이콘 위(중심 50% 폴더 만들기·넣기)와 사이(순서 이동)를 판정한다.
+/// `visualOrder` 가 주어지면 현재 화면에 비켜나 보이는 자리의 실제 원본 인덱스로 폴더 대상을 고른다.
 func classifyDrawerDrop(flippedPoint: CGPoint,
                         pageIndex: Int,
                         pageItemCount: Int,
                         totalItemCount: Int,
                         metrics: DrawerGridMetrics,
                         draggedGlobalIndex: Int,
+                        visualOrder: [Int]? = nil,
                         iconLength: CGFloat = 64,
                         canAcceptFolderDrop: (Int) -> Bool) -> DrawerDropAction {
     let pageStart = pageIndex * metrics.pageCapacity
     for slot in 0..<pageItemCount {
-        let globalIdx = pageStart + slot
+        let visualGlobal = pageStart + slot
+        let targetIdx = (visualOrder != nil && visualOrder!.indices.contains(visualGlobal))
+            ? visualOrder![visualGlobal]
+            : visualGlobal
         let cell = drawerCellFrame(slotIndex: slot, metrics: metrics)
         let iconCenter = CGPoint(x: cell.midX, y: cell.minY + iconLength / 2 + 12)
-        if globalIdx != draggedGlobalIndex,
-           canAcceptFolderDrop(globalIdx),
+        if targetIdx != draggedGlobalIndex,
+           canAcceptFolderDrop(targetIdx),
            isInsideIconCenterHalf(coord: flippedPoint.x, mid: iconCenter.x, length: iconLength),
            isInsideIconCenterHalf(coord: flippedPoint.y, mid: iconCenter.y, length: iconLength) {
-            return .intoFolder(targetGlobalIndex: globalIdx)
+            return .intoFolder(targetGlobalIndex: targetIdx)
         }
     }
 
@@ -1802,6 +1816,18 @@ func updateRecentApps(_ recent: [String], terminatedID: String, pinnedIDs: Set<S
 /// 최근 사용 앱 중 현재 실행 중이거나 고정된 앱·미설치 앱을 제외하고 표시할 목록을 추린다.
 func visibleRecentApps(_ recent: [String], running: Set<String>, pinnedIDs: Set<String>, installed: (String) -> Bool, maxCount: Int = 3) -> [String] {
     Array(recent.filter { !running.contains($0) && !pinnedIDs.contains($0) && installed($0) }.prefix(maxCount))
+}
+
+/// 폴더 스택 팝오버의 스크롤 뷰 크기(격자·목록)를 계산한다.
+func stackScrollViewportSize(entryCount: Int, viewMode: StackViewMode) -> CGSize {
+    let count = max(1, entryCount)
+    switch viewMode {
+    case .list:
+        return CGSize(width: 270, height: min(340, CGFloat(count * 26 + 24)))
+    case .grid:
+        let rows = (count + 3) / 4
+        return CGSize(width: 324, height: min(360, CGFloat(rows * 82 + 24)))
+    }
 }
 
 /// 폴더 스택 디렉터리 안의 보이는 항목을 지정한 정렬 기준으로 나열한다.

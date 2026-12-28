@@ -855,6 +855,34 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         stacksPlate = BlockPlateView(content: row, isVertical: position.isVertical, isEmptyApps: false, opacity: config.appearance.opacity)
     }
 
+    func makeStackScrollView(documentContent: NSView, viewportSize: CGSize) -> NSScrollView {
+        documentContent.layoutSubtreeIfNeeded()
+        let contentSize = documentContent.fittingSize
+        let docWidth = max(viewportSize.width, contentSize.width)
+        let docHeight = max(viewportSize.height, contentSize.height)
+        let doc = FlippedDocumentView(frame: NSRect(x: 0, y: 0, width: docWidth, height: docHeight))
+        documentContent.translatesAutoresizingMaskIntoConstraints = false
+        doc.addSubview(documentContent)
+        NSLayoutConstraint.activate([
+            documentContent.topAnchor.constraint(equalTo: doc.topAnchor),
+            documentContent.leadingAnchor.constraint(equalTo: doc.leadingAnchor),
+            documentContent.trailingAnchor.constraint(lessThanOrEqualTo: doc.trailingAnchor),
+        ])
+        doc.layoutSubtreeIfNeeded()
+
+        let scroll = NSScrollView(frame: NSRect(origin: .zero, size: viewportSize))
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.documentView = doc
+        NSLayoutConstraint.activate([
+            scroll.widthAnchor.constraint(equalToConstant: viewportSize.width),
+            scroll.heightAnchor.constraint(equalToConstant: viewportSize.height),
+        ])
+        doc.scroll(.zero)
+        return scroll
+    }
+
     @objc func toggleStackPopover(_ sender: BarButton) {
         hideNameBalloon()
         if let existing = stackPopover, existing.isShown {
@@ -889,11 +917,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             }
             let listStack = stack(rows, .vertical, spacing: 4, align: .leading)
             listStack.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
-            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 270, height: min(340, CGFloat(entries.count * 26 + 24))))
-            scroll.drawsBackground = false
-            scroll.hasVerticalScroller = true
-            scroll.documentView = listStack
-            contentView = scroll
+            contentView = makeStackScrollView(documentContent: listStack,
+                                              viewportSize: stackScrollViewportSize(entryCount: entries.count, viewMode: .list))
         } else {
             let cols = 4
             var gridRows: [NSView] = []
@@ -920,12 +945,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             }
             let gridStack = stack(gridRows, .vertical, spacing: 10, align: .leading)
             gridStack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
-            let rowCount = (entries.count + cols - 1) / cols
-            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 324, height: min(360, CGFloat(rowCount * 82 + 24))))
-            scroll.drawsBackground = false
-            scroll.hasVerticalScroller = true
-            scroll.documentView = gridStack
-            contentView = scroll
+            contentView = makeStackScrollView(documentContent: gridStack,
+                                              viewportSize: stackScrollViewportSize(entryCount: entries.count, viewMode: .grid))
         }
         let openInFinderBtn = NSButton(title: "Finder 에서 열기", target: self, action: #selector(openStackFolderInFinderFromButton(_:)))
         openInFinderBtn.tag = idx
@@ -4438,6 +4459,7 @@ final class DrawerSearchIconView: NSView {
         var started = false
         var ghost: NSPanel?
         var currentAction: DrawerDropAction = .reorder(toGlobalIndex: globalIndex)
+        var currentPreviewDest = globalIndex
         var edgeHoverStart: TimeInterval?
         var pendingEdgeTarget: Int?
 
@@ -4482,6 +4504,7 @@ final class DrawerSearchIconView: NSView {
 
                 let pageStart = self.currentPage * self.gridMetrics.pageCapacity
                 let pageItemCount = max(0, min(self.gridMetrics.pageCapacity, self.items.count - pageStart))
+                let visualOrder = drawerPreviewOrder(totalCount: self.items.count, from: globalIndex, to: currentPreviewDest)
                 let action = classifyDrawerDrop(
                     flippedPoint: flippedPt,
                     pageIndex: self.currentPage,
@@ -4489,6 +4512,7 @@ final class DrawerSearchIconView: NSView {
                     totalItemCount: self.items.count,
                     metrics: self.gridMetrics,
                     draggedGlobalIndex: globalIndex,
+                    visualOrder: visualOrder,
                     iconLength: 64,
                     canAcceptFolderDrop: { _ in !isFolder }
                 )
@@ -4498,6 +4522,7 @@ final class DrawerSearchIconView: NSView {
                     case .intoFolder(let targetIdx):
                         self.setHighlightedTile(globalIndex: targetIdx)
                     case .reorder(let destIdx):
+                        currentPreviewDest = destIdx
                         self.setHighlightedTile(globalIndex: nil)
                         self.applyLiveReorderPreview(from: globalIndex, to: destIdx)
                     }
@@ -4541,9 +4566,7 @@ final class DrawerSearchIconView: NSView {
         let pageEnd = min(items.count, pageStart + gridMetrics.pageCapacity)
         guard pageStart < pageEnd else { return }
 
-        var mapping = Array(0..<items.count)
-        let moved = mapping.remove(at: sourceIndex)
-        mapping.insert(moved, at: min(max(0, destIndex), items.count - 1))
+        let mapping = drawerPreviewOrder(totalCount: items.count, from: sourceIndex, to: destIndex)
 
         let buttons = pageTileButtons[currentPage]
         let duration = delegate.currentMotion.drawerDragShiftDuration

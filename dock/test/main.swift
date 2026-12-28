@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 var failures = 0
@@ -885,6 +886,63 @@ do {
     try FileManager.default.removeItem(at: stackDir)
     check("폴더 스택: 숨김 파일 제외 및 이름 정렬",
           byName.map(\.lastPathComponent) == ["a.md", "b.txt"])
+
+    // 재리뷰 must 1: 폴더 스택 스크롤 뷰 제약(격자·목록 모두 높이 > 0, 위에서부터 시작하는 뒤집힌 문서 뷰)
+    let gridViewport = stackScrollViewportSize(entryCount: 30, viewMode: .grid)
+    let listViewport = stackScrollViewportSize(entryCount: 30, viewMode: .list)
+    let gridScroll = NSScrollView(frame: NSRect(origin: .zero, size: gridViewport))
+    gridScroll.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+        gridScroll.widthAnchor.constraint(equalToConstant: gridViewport.width),
+        gridScroll.heightAnchor.constraint(equalToConstant: gridViewport.height),
+    ])
+    let gridRoot = NSStackView(views: [gridScroll, NSButton(title: "Finder 에서 열기", target: nil, action: nil)])
+    gridRoot.orientation = .vertical
+    gridRoot.layoutSubtreeIfNeeded()
+    let listScroll = NSScrollView(frame: NSRect(origin: .zero, size: listViewport))
+    listScroll.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+        listScroll.widthAnchor.constraint(equalToConstant: listViewport.width),
+        listScroll.heightAnchor.constraint(equalToConstant: listViewport.height),
+    ])
+    let listRoot = NSStackView(views: [listScroll, NSButton(title: "Finder 에서 열기", target: nil, action: nil)])
+    listRoot.orientation = .vertical
+    listRoot.layoutSubtreeIfNeeded()
+    check("재리뷰 must 1: 폴더 스택 격자·목록 스크롤 뷰 높이 > 0 유지",
+          gridViewport.height > 0 && listViewport.height > 0
+          && gridScroll.fittingSize.height >= gridViewport.height
+          && listScroll.fittingSize.height >= listViewport.height
+          && gridRoot.fittingSize.height > gridViewport.height
+          && listRoot.fittingSize.height > listViewport.height)
+
+    // 재리뷰 must 2: 앱 서랍 끌어 묶기(앞→뒤 A→D/A→C, 뒤→앞 G→D/F→B 모두 화면에 보이는 대상 앱과 묶임)
+    let orderAto3 = drawerPreviewOrder(totalCount: 7, from: 0, to: 3) // [1(B), 2(C), 3(D), 0(A), 4(E), 5(F), 6(G)]
+    let cellSlot2 = drawerCellFrame(slotIndex: 2, metrics: desktopMetrics) // D 가 보이는 자리
+    let cellSlot1 = drawerCellFrame(slotIndex: 1, metrics: desktopMetrics) // C 가 보이는 자리
+    let dropAonD = classifyDrawerDrop(flippedPoint: CGPoint(x: cellSlot2.midX, y: cellSlot2.minY + 44),
+                                      pageIndex: 0, pageItemCount: 7, totalItemCount: 7,
+                                      metrics: desktopMetrics, draggedGlobalIndex: 0,
+                                      visualOrder: orderAto3, canAcceptFolderDrop: { _ in true })
+    let dropAonC = classifyDrawerDrop(flippedPoint: CGPoint(x: cellSlot1.midX, y: cellSlot1.minY + 44),
+                                      pageIndex: 0, pageItemCount: 7, totalItemCount: 7,
+                                      metrics: desktopMetrics, draggedGlobalIndex: 0,
+                                      visualOrder: orderAto3, canAcceptFolderDrop: { _ in true })
+    let orderGto3 = drawerPreviewOrder(totalCount: 7, from: 6, to: 3) // [0(A), 1(B), 2(C), 6(G), 3(D), 4(E), 5(F)]
+    let cellSlot4 = drawerCellFrame(slotIndex: 4, metrics: desktopMetrics) // D 가 보이는 자리
+    let dropGonD = classifyDrawerDrop(flippedPoint: CGPoint(x: cellSlot4.midX, y: cellSlot4.minY + 44),
+                                      pageIndex: 0, pageItemCount: 7, totalItemCount: 7,
+                                      metrics: desktopMetrics, draggedGlobalIndex: 6,
+                                      visualOrder: orderGto3, canAcceptFolderDrop: { _ in true })
+    let orderFto1 = drawerPreviewOrder(totalCount: 7, from: 5, to: 1) // [0(A), 5(F), 1(B), 2(C), 3(D), 4(E), 6(G)]
+    let dropFonB = classifyDrawerDrop(flippedPoint: CGPoint(x: cellSlot2.midX, y: cellSlot2.minY + 44),
+                                      pageIndex: 0, pageItemCount: 7, totalItemCount: 7,
+                                      metrics: desktopMetrics, draggedGlobalIndex: 5,
+                                      visualOrder: orderFto1, canAcceptFolderDrop: { _ in true })
+    check("재리뷰 must 2: 앱 서랍 끌어 묶기 앞→뒤(A→D, A→C)·뒤→앞(G→D, F→B) 모두 보이는 앱과 일치",
+          dropAonD == .intoFolder(targetGlobalIndex: 3)
+          && dropAonC == .intoFolder(targetGlobalIndex: 2)
+          && dropGonD == .intoFolder(targetGlobalIndex: 3)
+          && dropFonB == .intoFolder(targetGlobalIndex: 1))
 }
 
 check("셸을 거치지 않음", try runCommand(["/bin/echo", "$HOME;", "a b"]) == Data("$HOME; a b\n".utf8))
