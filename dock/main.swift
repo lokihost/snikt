@@ -23,7 +23,32 @@ final class BarButton: NSButton {
         return nil
     }
     weak var tileView: NSView?
+    var hoverTitle: String?
+    var onHoverChange: ((BarButton, Bool) -> Void)?
     var onLeftMouseDown: ((BarButton, NSEvent) -> Void)?
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
+        guard onHoverChange != nil else {
+            hoverTrackingArea = nil
+            return
+        }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        onHoverChange?(self, true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onHoverChange?(self, false)
+    }
 
     func setDropHighlighted(_ highlighted: Bool) {
         wantsLayer = true
@@ -75,6 +100,15 @@ final class FolderIconMenu: NSMenu {
     required init(coder: NSCoder) { fatalError() }
 }
 
+/// 휴지통 타일 컨텍스트 메뉴.
+final class TrashIconMenu: NSMenu {
+    init() {
+        super.init(title: "")
+        autoenablesItems = false
+    }
+    required init(coder: NSCoder) { fatalError() }
+}
+
 /// 이름 편집과 Esc 닫기를 받을 수 있는 펼친 폴더 패널.
 final class FolderPanel: NSPanel {
     var onEscape: (() -> Void)?
@@ -99,10 +133,9 @@ final class DockDropView: NSGlassEffectContainerView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    private func appURLs(from sender: NSDraggingInfo) -> [URL] {
-        let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
-                                                         options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        return urls.filter { $0.pathExtension.lowercased() == "app" }
+    private func fileURLs(from sender: NSDraggingInfo) -> [URL] {
+        sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
+                                              options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
     }
 
     private func screenPoint(for sender: NSDraggingInfo) -> NSPoint {
@@ -110,13 +143,13 @@ final class DockDropView: NSGlassEffectContainerView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let urls = appURLs(from: sender)
+        let urls = fileURLs(from: sender)
         guard !urls.isEmpty else { return [] }
         return onExternalDrag?(urls, screenPoint(for: sender)) ?? []
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let urls = appURLs(from: sender)
+        let urls = fileURLs(from: sender)
         guard !urls.isEmpty else { return [] }
         return onExternalDrag?(urls, screenPoint(for: sender)) ?? []
     }
@@ -125,7 +158,7 @@ final class DockDropView: NSGlassEffectContainerView {
     override func draggingEnded(_ sender: NSDraggingInfo) { onExternalExit?() }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        let urls = appURLs(from: sender)
+        let urls = fileURLs(from: sender)
         guard !urls.isEmpty else { return false }
         return onExternalDrop?(urls, screenPoint(for: sender)) ?? false
     }
@@ -391,6 +424,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var renderedPosition: DockPosition = .bottom
     var drawerPlate: BlockPlateView?
     weak var drawerBarButton: BarButton?
+    weak var trashButton: BarButton?
+    var trashWatchSource: DispatchSourceFileSystemObject?
+    var nameBalloonPanel: NSPanel?
+    var nameBalloonLabel: NSTextField?
+    weak var hoveredBalloonButton: BarButton?
     lazy var appDrawer = AppDrawerController(delegate: self)
     var appsBlockRows: [Int: (glass: BlockPlateView, row: NSStackView, hasTitle: Bool)] = [:]
     var isDragging = false
@@ -451,6 +489,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         let timer = Timer.scheduledTimer(timeInterval: 300, target: self, selector: #selector(refreshUsage), userInfo: nil, repeats: true)
         timer.tolerance = 15
+        startWatchingTrash()
         panel.orderFrontRegardless()
     }
 
@@ -711,7 +750,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         button.image = makeAppDrawerIcon()
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleProportionallyUpOrDown
-        button.toolTip = "앱 서랍"
+        button.hoverTitle = "앱 서랍"
+        button.onHoverChange = { [weak self] btn, entered in self?.handleButtonHover(btn, entered: entered) }
         button.menu = menu
         button.setAccessibilityLabel("앱 서랍")
         let width = button.widthAnchor.constraint(equalToConstant: config.appearance.iconSize)
@@ -826,25 +866,60 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         return container
     }
 
+    var trashURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appending(path: ".Trash")
+    }
+
+    func trashIconImage(isFull: Bool) -> NSImage? {
+        let file = isFull
+            ? "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/FullTrashIcon.icns"
+            : "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/TrashIcon.icns"
+        return NSImage(contentsOfFile: file)
+            ?? NSImage(systemSymbolName: isFull ? "trash.fill" : "trash", accessibilityDescription: "휴지통")
+    }
+
+    func updateTrashIcon() {
+        trashButton?.image = trashIconImage(isFull: trashIsNonEmpty(at: trashURL))
+    }
+
+    func startWatchingTrash() {
+        trashWatchSource?.cancel()
+        trashWatchSource = nil
+        let fd = open(trashURL.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .delete, .rename], queue: .main)
+        source.setEventHandler { [weak self] in
+            self?.updateTrashIcon()
+        }
+        source.setCancelHandler {
+            close(fd)
+        }
+        source.resume()
+        trashWatchSource = source
+    }
+
     func trashTile(position: DockPosition) -> NSView {
         let button = BarButton(title: "", target: self, action: #selector(openTrash))
         button.isBordered = false
-        button.image = NSImage(contentsOfFile: "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/TrashIcon.icns")
-            ?? NSImage(systemSymbolName: "trash", accessibilityDescription: "휴지통")
+        button.image = trashIconImage(isFull: trashIsNonEmpty(at: trashURL))
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleProportionallyUpOrDown
-        button.toolTip = "휴지통"
-        button.menu = menu
+        button.hoverTitle = "휴지통"
+        button.onHoverChange = { [weak self] btn, entered in self?.handleButtonHover(btn, entered: entered) }
+        let trashMenu = TrashIconMenu()
+        trashMenu.delegate = self
+        button.menu = trashMenu
         button.setAccessibilityLabel("휴지통")
         let width = button.widthAnchor.constraint(equalToConstant: config.appearance.iconSize)
         iconWidths.add(width)
         width.isActive = true
         button.heightAnchor.constraint(equalTo: button.widthAnchor).isActive = true
+        trashButton = button
         return makeTileContainer(button: button, running: false, position: position)
     }
 
     @objc func openTrash() {
-        let trashURL = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".Trash")
+        hideNameBalloon()
         if let finderURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.finder") {
             NSWorkspace.shared.open([trashURL], withApplicationAt: finderURL, configuration: NSWorkspace.OpenConfiguration()) { _, error in
                 if let error { NSLog("휴지통을 열지 못함: %@", error.localizedDescription) }
@@ -852,6 +927,75 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         } else {
             NSWorkspace.shared.open(trashURL)
         }
+    }
+
+    @objc func emptyTrash() {
+        hideNameBalloon()
+        guard trashIsNonEmpty(at: trashURL) else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "휴지통을 비우시겠습니까?"
+        alert.informativeText = "휴지통에 있는 항목이 영구적으로 삭제되며 되돌릴 수 없습니다."
+        alert.addButton(withTitle: "휴지통 비우기")
+        alert.addButton(withTitle: "취소")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        do {
+            try emptyDirectoryContents(at: trashURL)
+            updateTrashIcon()
+        } catch {
+            reportError("휴지통 비우기 실패", error)
+        }
+    }
+
+    // MARK: 이름 풍선
+
+    func handleButtonHover(_ button: BarButton, entered: Bool) {
+        if entered {
+            showNameBalloon(for: button)
+        } else if hoveredBalloonButton === button {
+            hideNameBalloon()
+        }
+    }
+
+    func showNameBalloon(for button: BarButton) {
+        guard !isDragging, !isExternalDragging, !appDrawer.isOpen,
+              let title = button.hoverTitle, !title.isEmpty,
+              let screen = NSScreen.screens.first,
+              button.window === panel else { return }
+        hoveredBalloonButton = button
+        let balloon: NSPanel
+        let textField: NSTextField
+        if let existing = nameBalloonPanel, let lbl = nameBalloonLabel {
+            balloon = existing
+            textField = lbl
+        } else {
+            let lbl = label("", size: 12, weight: .medium)
+            let plate = glassPlate(lbl, radius: 8, x: 10, y: 4)
+            let p = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
+            p.ignoresMouseEvents = true
+            p.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
+            p.contentView = plate
+            nameBalloonPanel = p
+            nameBalloonLabel = lbl
+            balloon = p
+            textField = lbl
+        }
+        textField.stringValue = title
+        balloon.contentView?.layoutSubtreeIfNeeded()
+        let size = balloon.contentView?.fittingSize ?? CGSize(width: 80, height: 24)
+        let anchorRect = panel.convertToScreen(button.convert(button.bounds, to: nil))
+        let origin = nameBalloonOrigin(anchorRect: anchorRect, balloonSize: size, position: config.appearance.position, screen: screen.frame)
+        balloon.setFrame(NSRect(origin: origin, size: size), display: true)
+        balloon.orderFrontRegardless()
+    }
+
+    func hideNameBalloon() {
+        hoveredBalloonButton = nil
+        nameBalloonPanel?.orderOut(nil)
     }
 
     func makeFolderPreviewImage(previewAppIDs: [String], running: [String: NSRunningApplication]) -> NSImage {
@@ -892,7 +1036,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         button.image = makeFolderPreviewImage(previewAppIDs: folder.previewApps, running: running)
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleProportionallyUpOrDown
-        button.toolTip = folder.name
+        button.hoverTitle = folder.name
+        button.onHoverChange = { [weak self] btn, entered in self?.handleButtonHover(btn, entered: entered) }
         let folderMenu = FolderIconMenu(location: loc)
         folderMenu.delegate = self
         button.menu = folderMenu
@@ -919,7 +1064,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         button.image = url.map { NSWorkspace.shared.icon(forFile: $0.path) } ?? app?.icon
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleProportionallyUpOrDown
-        button.toolTip = name
+        button.hoverTitle = name
+        button.onHoverChange = { [weak self] btn, entered in self?.handleButtonHover(btn, entered: entered) }
         let itemMenu = AppIconMenu(appID: entry.id, isPinned: pinnedBlockIndex != nil)
         itemMenu.delegate = self
         button.menu = itemMenu
@@ -1347,8 +1493,49 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         return classified.result
     }
 
+    func barButton(at screenPoint: NSPoint) -> BarButton? {
+        for plate in blockPlates() {
+            for view in plate.contentStack.arrangedSubviews {
+                if let btn = tileButton(for: view), !btn.appID.isEmpty, btn.window === panel {
+                    let rect = panel.convertToScreen(btn.convert(btn.bounds, to: nil)).insetBy(dx: -6, dy: -6)
+                    if rect.contains(screenPoint) { return btn }
+                }
+            }
+        }
+        return nil
+    }
+
+    func isPointOverTrash(_ screenPoint: NSPoint) -> Bool {
+        guard let tb = trashButton, tb.window === panel else { return false }
+        let rect = panel.convertToScreen(tb.convert(tb.bounds, to: nil)).insetBy(dx: -8, dy: -8)
+        return rect.contains(screenPoint)
+    }
+
+    func setHighlightedButton(_ nextButton: BarButton?) {
+        if highlightedDropButton === nextButton { return }
+        highlightedDropButton?.setDropHighlighted(false)
+        nextButton?.setDropHighlighted(true)
+        highlightedDropButton = nextButton
+    }
+
     func handleExternalDrag(urls: [URL], at point: NSPoint) -> NSDragOperation {
-        guard configError == nil, urls.contains(where: { Bundle(url: $0)?.bundleIdentifier != nil }) else { return [] }
+        hideNameBalloon()
+        if isPointOverTrash(point) {
+            clearDropPlaceholder(animate: true)
+            setHighlightedButton(trashButton)
+            return .move
+        }
+        let allApps = !urls.isEmpty && urls.allSatisfy { $0.pathExtension.lowercased() == "app" && Bundle(url: $0)?.bundleIdentifier != nil }
+        if !allApps {
+            clearDropPlaceholder(animate: true)
+            if let targetBtn = barButton(at: point), appURL(for: targetBtn.appID, fallback: targetBtn.url) != nil {
+                setHighlightedButton(targetBtn)
+                return .copy
+            }
+            clearHighlightedDropTarget()
+            return []
+        }
+        guard configError == nil else { return [] }
         if !isExternalDragging {
             isExternalDragging = true
             closeExpandedFolder()
@@ -1385,6 +1572,35 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func handleExternalDrop(urls: [URL], at point: NSPoint) -> Bool {
+        hideNameBalloon()
+        if isPointOverTrash(point) {
+            clearDropPlaceholder(animate: false)
+            purgeRetiringPlaceholders()
+            clearHighlightedDropTarget()
+            isExternalDragging = false
+            NSWorkspace.shared.recycle(urls) { _, error in
+                DispatchQueue.main.async {
+                    if let error { NSLog("휴지통 이동 실패: %@", error.localizedDescription) }
+                    self.updateTrashIcon()
+                }
+            }
+            return true
+        }
+        let allApps = !urls.isEmpty && urls.allSatisfy { $0.pathExtension.lowercased() == "app" && Bundle(url: $0)?.bundleIdentifier != nil }
+        if !allApps {
+            clearDropPlaceholder(animate: false)
+            purgeRetiringPlaceholders()
+            clearHighlightedDropTarget()
+            isExternalDragging = false
+            if let targetBtn = barButton(at: point), let appFileURL = appURL(for: targetBtn.appID, fallback: targetBtn.url) {
+                NSWorkspace.shared.open(urls, withApplicationAt: appFileURL, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                    if let error { NSLog("앱으로 파일 열기 실패: %@", error.localizedDescription) }
+                }
+                playLaunchBounce(on: targetBtn, alreadyRunning: isAppCurrentlyRunning(targetBtn.appID))
+                return true
+            }
+            return false
+        }
         let drop = externalClassify(urls: urls, at: point)
         let savedSlot = currentDropSlot
         clearDropPlaceholder(animate: false)
@@ -2688,7 +2904,18 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     func menuNeedsUpdate(_ targetMenu: NSMenu) {
         suppressNextFolderToggle = nil
+        hideNameBalloon()
         targetMenu.removeAllItems()
+        if targetMenu is TrashIconMenu {
+            let openItem = NSMenuItem(title: "열기", action: #selector(openTrash), keyEquivalent: "")
+            openItem.target = self
+            targetMenu.addItem(openItem)
+            let emptyItem = NSMenuItem(title: "휴지통 비우기…", action: #selector(emptyTrash), keyEquivalent: "")
+            emptyItem.target = self
+            emptyItem.isEnabled = trashIsNonEmpty(at: trashURL)
+            targetMenu.addItem(emptyItem)
+            targetMenu.addItem(.separator())
+        }
         if let folderMenu = targetMenu as? FolderIconMenu {
             let openItem = NSMenuItem(title: "폴더 열기", action: #selector(openContextFolder), keyEquivalent: "")
             openItem.target = self
@@ -2738,7 +2965,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             }
             targetMenu.addItem(.separator())
         }
-        if !(targetMenu is AppIconMenu) && !(targetMenu is FolderIconMenu) {
+        if !(targetMenu is AppIconMenu) && !(targetMenu is FolderIconMenu) && !(targetMenu is TrashIconMenu) {
             let snapshot = config
             let sizeItem = makeSliderMenuItem(
                 title: "크기",

@@ -833,6 +833,27 @@ do {
           && stoppedSpec.actions.map(\.action) == [.open]
           && !finderSpec.actions.map(\.action).contains(.quit)
           && finderSpec.options.first(where: { $0.action == .toggleKeepInDock })?.isEnabled == false)
+
+    // 휴지통 비어 있음/참 판정 및 비우기 + 이름 풍선 4방향 좌표 검증
+    let fakeTrash = FileManager.default.temporaryDirectory.appendingPathComponent("dock-trash-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: fakeTrash, withIntermediateDirectories: true)
+    try Data().write(to: fakeTrash.appendingPathComponent(".DS_Store"))
+    let emptyAtStart = !trashIsNonEmpty(at: fakeTrash)
+    try Data("hi".utf8).write(to: fakeTrash.appendingPathComponent("sample.txt"))
+    let fullAfterAdd = trashIsNonEmpty(at: fakeTrash)
+    try emptyDirectoryContents(at: fakeTrash)
+    let emptyAfterClear = !trashIsNonEmpty(at: fakeTrash)
+    try FileManager.default.removeItem(at: fakeTrash)
+
+    let screenRect = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    let bSize = CGSize(width: 80, height: 26)
+    let bBottom = nameBalloonOrigin(anchorRect: CGRect(x: 500, y: 10, width: 44, height: 44), balloonSize: bSize, position: .bottom, screen: screenRect)
+    let bTop = nameBalloonOrigin(anchorRect: CGRect(x: 500, y: 820, width: 44, height: 44), balloonSize: bSize, position: .top, screen: screenRect)
+    let bLeft = nameBalloonOrigin(anchorRect: CGRect(x: 10, y: 400, width: 44, height: 44), balloonSize: bSize, position: .left, screen: screenRect)
+    let bRight = nameBalloonOrigin(anchorRect: CGRect(x: 1380, y: 400, width: 44, height: 44), balloonSize: bSize, position: .right, screen: screenRect)
+    check("휴지통 상태·비우기 및 이름 풍선 4방향 배치",
+          emptyAtStart && fullAfterAdd && emptyAfterClear
+          && bBottom.y == 64 && bTop.y == 784 && bLeft.x == 64 && bRight.x == 1290)
 }
 
 check("셸을 거치지 않음", try runCommand(["/bin/echo", "$HOME;", "a b"]) == Data("$HOME; a b\n".utf8))

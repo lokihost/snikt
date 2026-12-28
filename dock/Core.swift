@@ -1649,6 +1649,42 @@ func fittedIconSize(base: CGFloat, count: Int, measuredLength: CGFloat,
     return iconSize(base: Appearance.clampIconSize(base), count: count, overflow: measuredLength - maxLen)
 }
 
+/// 휴지통 디렉터리에 실제 항목(.DS_Store·.localized 제외)이 있는지 확인한다.
+func trashIsNonEmpty(at url: URL) -> Bool {
+    guard let items = try? FileManager.default.contentsOfDirectory(atPath: url.path) else { return false }
+    return items.contains { $0 != ".DS_Store" && $0 != ".localized" }
+}
+
+/// 지정한 디렉터리(예: 휴지통)의 내용을 모두 비운다.
+func emptyDirectoryContents(at url: URL) throws {
+    let fm = FileManager.default
+    let items = try fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+    for item in items {
+        try fm.removeItem(at: item)
+    }
+}
+
+/// 아이콘 호버 이름 풍선의 화면 원점을 네 방향 배치에 맞춰 계산한다.
+func nameBalloonOrigin(anchorRect: CGRect, balloonSize: CGSize, position: DockPosition, screen: CGRect, gap: CGFloat = 10) -> CGPoint {
+    let margin: CGFloat = 8
+    func clampX(_ x: CGFloat) -> CGFloat {
+        min(max(screen.minX + margin, x), max(screen.minX + margin, screen.maxX - balloonSize.width - margin))
+    }
+    func clampY(_ y: CGFloat) -> CGFloat {
+        min(max(screen.minY + margin, y), max(screen.minY + margin, screen.maxY - balloonSize.height - margin))
+    }
+    switch position {
+    case .bottom:
+        return CGPoint(x: clampX(anchorRect.midX - balloonSize.width / 2), y: anchorRect.maxY + gap)
+    case .top:
+        return CGPoint(x: clampX(anchorRect.midX - balloonSize.width / 2), y: anchorRect.minY - balloonSize.height - gap)
+    case .left:
+        return CGPoint(x: anchorRect.maxX + gap, y: clampY(anchorRect.midY - balloonSize.height / 2))
+    case .right:
+        return CGPoint(x: anchorRect.minX - balloonSize.width - gap, y: clampY(anchorRect.midY - balloonSize.height / 2))
+    }
+}
+
 // MARK: 사용량
 
 struct Provider: Decodable, Equatable {
