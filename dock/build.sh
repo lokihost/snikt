@@ -1,12 +1,13 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
+version=$(cat VERSION)
 app=DockLab.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
 swiftc -swift-version 6 -O -warnings-as-errors -target arm64-apple-macos26.0 \
     Core.swift main.swift -o "$app/Contents/MacOS/DockLab"
-cat > "$app/Contents/Info.plist" <<'PLIST'
+cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -14,10 +15,17 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleName</key><string>DockLab</string>
     <key>CFBundleExecutable</key><string>DockLab</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1</string>
+    <key>CFBundleShortVersionString</key><string>$version</string>
+    <key>CFBundleVersion</key><string>$version</string>
     <key>LSMinimumSystemVersion</key><string>26.0</string>
     <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
-codesign --force --sign - "$app"
+# 서명이 같아야 다시 설치해도 손쉬운 사용 같은 허가가 유지된다.
+sign_id="${SIGN_ID:-Baton Local Signing}"
+if [ "$sign_id" != - ] && ! security find-identity -v -p codesigning | grep -qF "$sign_id"; then
+    echo "경고: 서명 인증서 '$sign_id' 가 없어 ad-hoc 으로 서명합니다(install.sh 는 설치를 거절합니다)." >&2
+    sign_id=-
+fi
+codesign --force --sign "$sign_id" "$app"
 echo "만듦: $PWD/$app"
