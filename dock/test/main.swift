@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 var failures = 0
@@ -136,6 +137,76 @@ check("대체 모드는 원래 Dock 자리에 배치", barOrigin(size: bar, scre
 check("아이콘 크기 한계", iconSize(count: 0, overflow: -5) == 44 && iconSize(count: 20, overflow: 101) == 38
     && iconSize(count: 10, overflow: 5000) == 24)
 
+// 크기·투명도·위치 (네 방향 배치, 상단 메뉴막대 여백, 양 끝 8pt 제외 자동 축소, 세로 놓기·네 방향 끌어 삭제, 안쪽 팝오버 모서리)
+let visibleWithMenuAndBottomDock = CGRect(x: 0, y: 70, width: 1000, height: 700)  // 아래 Dock 70, 위 메뉴 막대 30 (maxY=770)
+let vBar = CGSize(width: 64, height: 300)
+check("위치 네 방향 원점 (기본 모드: 하·상·좌·우, 메뉴 막대 아래 8pt 여백)",
+      barOrigin(size: bar, screen: screen, visible: visibleWithMenuAndBottomDock, dock: SystemDock(), position: .bottom) == CGPoint(x: 300, y: 78)
+      && barOrigin(size: bar, screen: screen, visible: visibleWithMenuAndBottomDock, dock: SystemDock(), position: .top) == CGPoint(x: 300, y: 702)
+      && barOrigin(size: vBar, screen: screen, visible: visibleWithMenuAndBottomDock, dock: SystemDock(), position: .left) == CGPoint(x: 8, y: 270)
+      && barOrigin(size: vBar, screen: screen, visible: visibleWithMenuAndBottomDock, dock: SystemDock(), position: .right) == CGPoint(x: 928, y: 270))
+check("위치 네 방향 원점 (대체 모드: 하·상·좌·우 + 원래 Dock 좌·우 자동숨김 회피)",
+      barOrigin(size: bar, screen: screen, visible: visibleWithMenuAndBottomDock, dock: SystemDock(), replaceSystemDock: true, position: .bottom) == CGPoint(x: 300, y: 8)
+      && barOrigin(size: bar, screen: screen, visible: visibleWithMenuAndBottomDock, dock: SystemDock(), replaceSystemDock: true, position: .top) == CGPoint(x: 300, y: 702)
+      && barOrigin(size: vBar, screen: screen, visible: visibleWithMenuAndBottomDock, dock: SystemDock(), replaceSystemDock: true, position: .left) == CGPoint(x: 8, y: 235)
+      && barOrigin(size: vBar, screen: screen, visible: visibleWithMenuAndBottomDock, dock: SystemDock(), replaceSystemDock: true, position: .right) == CGPoint(x: 928, y: 235)
+      && barOrigin(size: vBar, screen: screen, visible: CGRect(x: 0, y: 0, width: 1000, height: 770),
+                   dock: SystemDock(orientation: .left, autohide: true, tileSize: 50), replaceSystemDock: false, position: .left) == CGPoint(x: 82, y: 235)
+      && barOrigin(size: vBar, screen: screen, visible: CGRect(x: 0, y: 0, width: 1000, height: 770),
+                   dock: SystemDock(orientation: .right, autohide: true, tileSize: 50), replaceSystemDock: false, position: .right) == CGPoint(x: 854, y: 235))
+
+check("네 방향 허용 길이(양 끝 8pt 제외) 및 자동 축소(하한 24pt, 설정값 불변)",
+      maxBarLength(screen: screen, visible: visibleWithMenuAndBottomDock, position: .bottom, replaceSystemDock: false) == 984
+      && maxBarLength(screen: screen, visible: visibleWithMenuAndBottomDock, position: .top, replaceSystemDock: true) == 984
+      && maxBarLength(screen: screen, visible: visibleWithMenuAndBottomDock, position: .left, replaceSystemDock: false) == 684
+      && maxBarLength(screen: screen, visible: visibleWithMenuAndBottomDock, position: .right, replaceSystemDock: true) == 754
+      && fittedIconSize(base: 80, count: 10, measuredLength: 1084, screen: screen, visible: visibleWithMenuAndBottomDock, position: .bottom, replaceSystemDock: false) == 70
+      && fittedIconSize(base: 80, count: 10, measuredLength: 1084, screen: screen, visible: visibleWithMenuAndBottomDock, position: .top, replaceSystemDock: true) == 70
+      && fittedIconSize(base: 64, count: 10, measuredLength: 784, screen: screen, visible: visibleWithMenuAndBottomDock, position: .left, replaceSystemDock: false) == 54
+      && fittedIconSize(base: 64, count: 10, measuredLength: 5000, screen: screen, visible: visibleWithMenuAndBottomDock, position: .right, replaceSystemDock: true) == 24)
+
+check("네 방향 팝오버 안쪽 모서리 (unflipped·flipped)",
+      inwardRectEdge(for: .bottom, isFlipped: false) == .maxYEdge
+      && inwardRectEdge(for: .top, isFlipped: false) == .minYEdge
+      && inwardRectEdge(for: .left, isFlipped: false) == .maxXEdge
+      && inwardRectEdge(for: .right, isFlipped: false) == .minXEdge
+      && inwardRectEdge(for: .bottom, isFlipped: true) == .minYEdge
+      && inwardRectEdge(for: .top, isFlipped: true) == .maxYEdge)
+
+// 네 방향 놓기·삭제 판정 (가로축 vs 세로축 위→아래 + 반대쪽 60pt 삭제)
+let topBarRect = CGRect(x: 100, y: 700, width: 500, height: 64)
+let topAreas = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 100, y: 700, width: 150, height: 64), icons: [
+    .init(appID: "A", midX: 130, midY: 732),
+    .init(appID: "B", midX: 180, midY: 732),
+])]
+check("상단 막대 놓기·아래쪽(반대쪽) 끌어 삭제",
+      classifyDrop(point: CGPoint(x: 155, y: 732), barFrame: topBarRect, appsBlocks: topAreas, removable: true, position: .top) == .move(blockIndex: 0, beforeAppID: "B")
+      && classifyDrop(point: CGPoint(x: 200, y: 639), barFrame: topBarRect, appsBlocks: topAreas, removable: true, position: .top) == .remove
+      && classifyDrop(point: CGPoint(x: 200, y: 650), barFrame: topBarRect, appsBlocks: topAreas, removable: true, position: .top) == .cancel)
+
+let leftBarRect = CGRect(x: 8, y: 200, width: 64, height: 300)
+let leftAreas = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 8, y: 300, width: 64, height: 180), icons: [
+    .init(appID: "Top", midX: 40, midY: 450),
+    .init(appID: "Mid", midX: 40, midY: 400),
+    .init(appID: "Bot", midX: 40, midY: 350),
+])]
+check("왼쪽 세로 막대: 세로축(위→아래) 놓을 자리 + 오른쪽(반대쪽) 60pt 끌어 삭제",
+      classifyDrop(point: CGPoint(x: 40, y: 470), barFrame: leftBarRect, appsBlocks: leftAreas, removable: true, position: .left) == .move(blockIndex: 0, beforeAppID: "Top")
+      && classifyDrop(point: CGPoint(x: 40, y: 425), barFrame: leftBarRect, appsBlocks: leftAreas, removable: true, position: .left) == .move(blockIndex: 0, beforeAppID: "Mid")
+      && classifyDrop(point: CGPoint(x: 40, y: 320), barFrame: leftBarRect, appsBlocks: leftAreas, removable: true, position: .left) == .move(blockIndex: 0, beforeAppID: nil)
+      && classifyDrop(point: CGPoint(x: 133, y: 380), barFrame: leftBarRect, appsBlocks: leftAreas, removable: true, position: .left) == .remove
+      && classifyDrop(point: CGPoint(x: 120, y: 380), barFrame: leftBarRect, appsBlocks: leftAreas, removable: true, position: .left) == .cancel)
+
+let rightBarRect = CGRect(x: 928, y: 200, width: 64, height: 300)
+let rightAreas = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 928, y: 300, width: 64, height: 180), icons: [
+    .init(appID: "Top", midX: 960, midY: 450),
+    .init(appID: "Bot", midX: 960, midY: 350),
+])]
+check("오른쪽 세로 막대: 세로축 놓을 자리 + 왼쪽(반대쪽) 60pt 끌어 삭제",
+      classifyDrop(point: CGPoint(x: 960, y: 400), barFrame: rightBarRect, appsBlocks: rightAreas, removable: true, position: .right) == .move(blockIndex: 0, beforeAppID: "Bot")
+      && classifyDrop(point: CGPoint(x: 867, y: 380), barFrame: rightBarRect, appsBlocks: rightAreas, removable: true, position: .right) == .remove
+      && classifyDrop(point: CGPoint(x: 880, y: 380), barFrame: rightBarRect, appsBlocks: rightAreas, removable: true, position: .right) == .cancel)
+
 // 원래 Dock 숨기기·복구
 let expectedHideCommands = [
     ["/usr/bin/defaults", "write", "com.apple.dock", "autohide", "-bool", "true"],
@@ -155,6 +226,15 @@ let keepPlan = dockHidePlan(current: DockDefaults(autohide: true, autohideDelay:
 check("복구 파일이 있고 이미 숨김 상태면 덮어쓰지 않고 유지", keepPlan.snapshotToSave == nil && keepPlan.commands.isEmpty)
 let reapplyPlan = dockHidePlan(current: DockDefaults(autohide: false, autohideDelay: nil), hasRestoreFile: true)
 check("복구 파일이 있으면 덮어쓰지 않고 숨김만 다시 적용", reapplyPlan.snapshotToSave == nil && reapplyPlan.commands == expectedHideCommands)
+let hiddenWithoutRestore = dockHidePlan(current: DockDefaults(autohide: true, autohideDelay: 1000), hasRestoreFile: false)
+check("should 3: 이미 숨겨진 상태(true, 1000)인데 복구 파일이 없으면 autohide-delay 를 없음으로 저장",
+      hiddenWithoutRestore.snapshotToSave == DockDefaults(autohide: true, autohideDelay: nil)
+      && hiddenWithoutRestore.commands == expectedHideCommands
+      && dockRestoreCommands(for: hiddenWithoutRestore.snapshotToSave!) == [
+          ["/usr/bin/defaults", "write", "com.apple.dock", "autohide", "-bool", "true"],
+          ["/usr/bin/defaults", "delete", "com.apple.dock", "autohide-delay"],
+          ["/usr/bin/killall", "Dock"],
+      ])
 
 check("복구 명령: false + 없음", dockRestoreCommands(for: DockDefaults(autohide: false, autohideDelay: nil)) == [
     ["/usr/bin/defaults", "write", "com.apple.dock", "autohide", "-bool", "false"],
@@ -177,13 +257,35 @@ check("복구 명령: autohide 없음 + delay 0", dockRestoreCommands(for: DockD
     ["/usr/bin/killall", "Dock"],
 ])
 
-check("시작 시 정리 판정 (설정 오류여도 복구 파일 있으면 복구)",
+check("시작 시 정리 판정 (설정 오류 자동 복구는 시작 때만)",
       dockSyncAction(replaceSystemDock: false, hasRestoreFile: false) == .none
       && dockSyncAction(replaceSystemDock: false, hasRestoreFile: true) == .restore
       && dockSyncAction(replaceSystemDock: true, hasRestoreFile: false) == .hide
       && dockSyncAction(replaceSystemDock: true, hasRestoreFile: true) == .hide
-      && dockSyncAction(replaceSystemDock: true, hasRestoreFile: true, configBroken: true) == .restore
-      && dockSyncAction(replaceSystemDock: true, hasRestoreFile: false, configBroken: true) == .none)
+      && dockSyncAction(replaceSystemDock: true, hasRestoreFile: true, configBroken: true, isStartup: true) == .restore
+      && dockSyncAction(replaceSystemDock: true, hasRestoreFile: false, configBroken: true, isStartup: true) == .none
+      && dockSyncAction(replaceSystemDock: true, hasRestoreFile: true, configBroken: true, isStartup: false) == .none)
+
+let dummyConfigURL = URL(fileURLWithPath: "/tmp/dock-eval-config.json")
+var activeConfig = Config()
+activeConfig.replaceSystemDock = true
+activeConfig.usageCommand = ["/bin/usage"]
+let startupBroken = evaluateConfigLoad(.failure(Failure("문법 오류")), configURL: dummyConfigURL,
+                                       previous: Config(), previousError: nil, hasRestoreFile: true, isStartup: true)
+let reloadBrokenAfterValid = evaluateConfigLoad(.failure(Failure("문법 오류")), configURL: dummyConfigURL,
+                                                previous: activeConfig, previousError: nil, hasRestoreFile: true, isStartup: false)
+let reloadBrokenAfterStartupError = evaluateConfigLoad(.failure(Failure("새 오류")), configURL: dummyConfigURL,
+                                                       previous: Config(), previousError: startupBroken.configError, hasRestoreFile: true, isStartup: false)
+check("should 1: 자동 복구는 시작 때만 하고, 다시 읽기 실패 시 직전 설정과 대체 상태를 유지하며 오류만 알림",
+      startupBroken.syncAction == .restore && startupBroken.configError != nil && startupBroken.alertMessage == nil
+      && reloadBrokenAfterValid.config == activeConfig
+      && reloadBrokenAfterValid.config.replaceSystemDock == true
+      && reloadBrokenAfterValid.configError == nil
+      && reloadBrokenAfterValid.syncAction == .none
+      && reloadBrokenAfterValid.alertMessage == "문법 오류"
+      && reloadBrokenAfterStartupError.syncAction == .none
+      && reloadBrokenAfterStartupError.configError?.contains("새 오류") == true
+      && reloadBrokenAfterStartupError.alertMessage == "새 오류")
 
 // 사용량 해석
 let sample = try parse("""
@@ -222,9 +324,11 @@ check("전부 끄면 빈 목록 + 작은 안내",
       visibleProviders(allProviders, hidden: ["claude", "codex", "gemini"]).isEmpty
       && usageNotice(configBroken: false, commandEmpty: false, totalProviders: 3, visibleProviders: 0, updated: true, failed: false) == "표시할 에이전트 없음"
       && usageNotice(configBroken: false, commandEmpty: false, totalProviders: 3, visibleProviders: 1, updated: true, failed: false) == nil)
-check("토글 시 목록에 없는 기존 id 유지",
+check("토글·명시 지정 시 목록에 없는 기존 id 유지",
       togglingHiddenProvider("codex", in: ["stale"]) == ["stale", "codex"]
-      && togglingHiddenProvider("codex", in: ["stale", "codex"]) == ["stale"])
+      && togglingHiddenProvider("codex", in: ["stale", "codex"]) == ["stale"]
+      && settingHiddenProvider("codex", hidden: true, in: ["stale", "codex"]) == ["stale", "codex"]
+      && settingHiddenProvider("codex", hidden: false, in: ["stale", "codex"]) == ["stale"])
 
 // 공급자 아이콘
 func icon(_ id: String, _ label: String = "x", icons: [String: String] = [:], installed: Bool = true) -> IconSource {
@@ -285,13 +389,28 @@ check("must 1 회귀(블록 편집 + 블록 내 모르는 키 보존): 디스크
       && (rawBlocksAfterEdit?[1]["color"] as? Int) == 1
       && (rawAfterBlocks?["usageCommand"] as? [String]) == ["/new"])
 
+// should 2: 앱이 떠 있는 동안 config.json 이 사라져도 다음 편집은 메모리의 설정(fallback)을 바탕으로 저장
+try FileManager.default.removeItem(at: file)
+let memoryConfig = afterBlocksEdit
+let afterMissingEdit = try Config.update(at: file, fallback: memoryConfig, .hiddenProviders {
+    settingHiddenProvider("claude", hidden: true, in: $0)
+})
+let reloadedAfterMissing = try Config.load(from: file)
+check("should 2: config.json 이 없어진 뒤 편집해도 기본값이 아니라 메모리 설정을 바탕으로 저장",
+      FileManager.default.fileExists(atPath: file.path)
+      && afterMissingEdit.usageCommand == ["/new"]
+      && afterMissingEdit.icons == ["claude": "/c.png"]
+      && afterMissingEdit.replaceSystemDock == true
+      && afterMissingEdit.blocks == memoryConfig.blocks
+      && afterMissingEdit.hiddenProviders == ["codex", "old", "gemini", "claude"]
+      && reloadedAfterMissing == afterMissingEdit)
+
 // must 1 회귀 (3): 문법 오류뿐 아니라 잘못된 type·자료형 파일에도 저장 중단 및 비덮어쓰기
 for badJSON in [#"{"blocks":"#, #"{"blocks":[{"type":"clock"}]}"#, #"{"usageCommand":"/not-array"}"#] {
     let rawBad = Data(badJSON.utf8)
     try rawBad.write(to: file)
     check("must 1 회귀(잘못된 설정 비덮어쓰기): \(badJSON)",
-          try message { _ = try Config.update(at: file, .replaceSystemDock(false)) } != nil
-          && message { try loadedRich.save(to: file) } != nil
+          try message { _ = try Config.update(at: file, fallback: loadedRich, .replaceSystemDock(false)) } != nil
           && Data(contentsOf: file) == rawBad)
 }
 
@@ -317,11 +436,561 @@ try corruptRestore.write(to: restoreFile)
 check("must 3 회귀: 깨진 JSON 복구 파일이면 숨김 중단하고 원본 보존",
       try message { _ = try prepareDockHide(current: firstSaved, restoreURL: restoreFile) } != nil
       && Data(contentsOf: restoreFile) == corruptRestore)
+
+// nit 4: 복구 결과에서 파일 없음(.noFile)과 실패(.failed)를 구분
+var ranRestoreCommands: [[String]] = []
+let failedCorruptOutcome = performDockRestore(restoreURL: restoreFile, hasPreferenceKey: { _ in true }, execute: { ranRestoreCommands.append($0) })
+let isFailedCorrupt: Bool = if case .failed = failedCorruptOutcome { true } else { false }
+check("nit 4: 깨진 복구 파일은 .failed 를 돌려주고 파일을 남김",
+      isFailedCorrupt && ranRestoreCommands.isEmpty && FileManager.default.fileExists(atPath: restoreFile.path))
+try FileManager.default.removeItem(at: restoreFile)
+let noFileOutcome = performDockRestore(restoreURL: restoreFile, hasPreferenceKey: { _ in true }, execute: { ranRestoreCommands.append($0) })
+let isNoFile: Bool = if case .noFile = noFileOutcome { true } else { false }
+check("nit 4: 복구 파일이 없으면 .noFile", isNoFile && ranRestoreCommands.isEmpty)
+_ = try saveDockRestore(DockDefaults(autohide: false, autohideDelay: nil), to: restoreFile)
+let restoredOutcome = performDockRestore(restoreURL: restoreFile, hasPreferenceKey: { _ in false }, execute: { ranRestoreCommands.append($0) })
+let isRestored: Bool = if case .restored = restoredOutcome { true } else { false }
+check("nit 4: 정상 복구 시 없는 키 delete 는 건너뛰고 파일을 지운 뒤 .restored",
+      isRestored
+      && !FileManager.default.fileExists(atPath: restoreFile.path)
+      && ranRestoreCommands == [
+          ["/usr/bin/defaults", "write", "com.apple.dock", "autohide", "-bool", "false"],
+          ["/usr/bin/killall", "Dock"],
+      ])
 try Data(#"{"blocks":[{"type":"clock"}]}"#.utf8).write(to: file)
 check("모르는 블록 종류는 오류", message { _ = try Config.load(from: file) } != nil)
+
+// appearance 파싱·클램프·오류·부분 저장 검증
+try Data(#"{"usageCommand":["/bin/x"]}"#.utf8).write(to: file)
+check("appearance 생략 시 기본값(44, 1.0, bottom)", try Config.load(from: file).appearance == Appearance(iconSize: 44, opacity: 1.0, position: .bottom))
+try Data(#"{"appearance":{"iconSize":12,"opacity":5.0,"position":"left","extraKey":"keep"},"topExtra":7}"#.utf8).write(to: file)
+let clampedLoaded = try Config.load(from: file)
+check("appearance 범위 밖 수는 끝값(32~96, 0.2~1.0)으로 맞춤",
+      clampedLoaded.appearance == Appearance(iconSize: 32, opacity: 1.0, position: .left))
+try Data(#"{"appearance":{"iconSize":200,"opacity":-1,"position":"top"}}"#.utf8).write(to: file)
+check("appearance 상한·하한 반대쪽 클램프",
+      try Config.load(from: file).appearance == Appearance(iconSize: 96, opacity: 0.2, position: .top))
+try Data(#"{"appearance":{"position":"center"}}"#.utf8).write(to: file)
+check("모르는 position 은 설정 오류", message { _ = try Config.load(from: file) } != nil)
+try Data(#"{"appearance":{"iconSize":48,"opacity":0.8,"position":"right","extraKey":"keep"},"topExtra":7}"#.utf8).write(to: file)
+let updatedAppearance = try Config.update(at: file, .appearance { var a = $0; a.opacity = 0.5; return a })
+let rawAfterAppearance = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]
+let rawAppearanceObj = rawAfterAppearance?["appearance"] as? [String: Any]
+check("Config.update(.appearance) 저장 및 최상위·appearance 내부 모르는 키 보존",
+      updatedAppearance.appearance == Appearance(iconSize: 48, opacity: 0.5, position: .right)
+      && (rawAfterAppearance?["topExtra"] as? Int) == 7
+      && (rawAppearanceObj?["extraKey"] as? String) == "keep")
+check("위치를 바꿔도 대체 모드 숨김 판정은 그대로 유지",
+      DockPosition.allCases.allSatisfy { _ in dockSyncAction(replaceSystemDock: true, hasRestoreFile: true) == .hide })
+
+// 앱 폴더: 혼합 JSON·폴더 안 폴더 오류·모르는 키 보존·중심 50% 위/사이 판정·2×2 미리보기·1개 해제/0개 삭제(미설치 포함)·유일성·Finder 금지·running 제외·펼친 판 5열/60% 스크롤/동작 줄이기
+try Data(#"{"blocks":[{"type":"apps","apps":["com.apple.finder",{"folder":"도구","apps":["com.a","com.b","missing"],"customColor":"mint","rank":3}]},{"type":"running"}]}"#.utf8).write(to: file)
+let folderLoaded = try Config.load(from: file)
+check("앱 폴더 JSON 해석 및 기본값 이름",
+      folderLoaded.blocks[0].apps == [
+          .app("com.apple.finder"),
+          .folder(AppFolder(name: "도구", apps: ["com.a", "com.b", "missing"],
+                            extraFields: ["customColor": .string("mint"), "rank": .int(3)])),
+      ])
+
+// 폴더 안 폴더는 설정 오류
+try Data(#"{"blocks":[{"type":"apps","apps":[{"folder":"바깥","apps":[{"folder":"안쪽","apps":["com.a"]}]}]}]}"#.utf8).write(to: file)
+check("폴더 안 폴더는 설정 오류", message { _ = try Config.load(from: file) } != nil)
+
+// 폴더 객체 안 모르는 키 보존 (이름 변경·앱 추가 뒤에도 유지)
+try Data(#"{"blocks":[{"type":"apps","apps":["com.apple.finder",{"folder":"도구","apps":["com.a","com.b"],"customColor":"mint","nested":{"ok":true}}]}]}"#.utf8).write(to: file)
+_ = try Config.update(at: file, .blocks {
+    let renamed = renameFolder(to: "개발 도구", in: $0, blockIndex: 0, target: .folder(index: 1, firstAppID: "com.a"))
+    return putAppInFolder("com.c", into: renamed, blockIndex: 0, target: .folder(index: 1, firstAppID: "com.a"))
+})
+let rawAfterFolderUpdate = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]
+let rawFolderBlocks = rawAfterFolderUpdate?["blocks"] as? [[String: Any]]
+let rawFolderItems = rawFolderBlocks?[0]["apps"] as? [Any]
+let rawFolderDict = rawFolderItems?[1] as? [String: Any]
+check("폴더 편집·이름 변경 후 폴더 객체 내 모르는 키(customColor·nested) 보존",
+      (rawFolderDict?["folder"] as? String) == "개발 도구"
+      && (rawFolderDict?["apps"] as? [String]) == ["com.a", "com.b", "com.c"]
+      && (rawFolderDict?["customColor"] as? String) == "mint"
+      && ((rawFolderDict?["nested"] as? [String: Any])?["ok"] as? Bool) == true)
+
+// 같은 이름 폴더 두 개 허용 + 개별 이름 변경
+let twinFolders: [Block] = [Block(type: .apps, apps: [
+    .folder(AppFolder(name: "폴더", apps: ["a1", "a2"])),
+    .folder(AppFolder(name: "폴더", apps: ["b1", "b2"])),
+])]
+let renamedSecondTwin = renameFolder(to: "둘째", in: twinFolders, blockIndex: 0, target: .folder(index: 1, firstAppID: "b1"))
+check("같은 이름('폴더') 허용 및 특정 폴더만 이름 변경, 빈 이름은 기본값 '폴더'",
+      renamedSecondTwin[0].apps == [
+          .folder(AppFolder(name: "폴더", apps: ["a1", "a2"])),
+          .folder(AppFolder(name: "둘째", apps: ["b1", "b2"])),
+      ]
+      && renameFolder(to: "   ", in: renamedSecondTwin, blockIndex: 0, target: .folder(index: 1, firstAppID: "b1"))[0].apps?[1]
+         == .folder(AppFolder(name: "폴더", apps: ["b1", "b2"])))
+
+// 놓기 판정: 대상 아이콘 가운데 50% 안이면 .onto("위"), 그 밖(가장자리 25%)은 .move("사이"), Finder 는 "위" 불가
+let folderDropAreas = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 100, y: 8, width: 220, height: 64), icons: [
+    .init(appID: "com.apple.finder", midX: 130, midY: 40, length: 40),
+    .init(appID: "com.apple.Safari", midX: 190, midY: 40, length: 40),
+    .init(target: .folder(index: 2, firstAppID: "com.a"), midX: 250, midY: 40, length: 40, acceptsFolderDrop: true),
+])]
+check("놓기 판정: 가운데 50%(±10pt)는 위(.onto), 바깥 25%는 사이(.move), Finder 위/Finder 끌기는 폴더 불가",
+      classifyDrop(point: CGPoint(x: 190, y: 40), barFrame: barRect, appsBlocks: folderDropAreas, removable: true) == .onto(blockIndex: 0, target: .app("com.apple.Safari"))
+      && classifyDrop(point: CGPoint(x: 180, y: 40), barFrame: barRect, appsBlocks: folderDropAreas, removable: true) == .onto(blockIndex: 0, target: .app("com.apple.Safari"))
+      && classifyDrop(point: CGPoint(x: 200, y: 40), barFrame: barRect, appsBlocks: folderDropAreas, removable: true) == .onto(blockIndex: 0, target: .app("com.apple.Safari"))
+      && classifyDrop(point: CGPoint(x: 179, y: 40), barFrame: barRect, appsBlocks: folderDropAreas, removable: true) == .move(blockIndex: 0, beforeAppID: "com.apple.Safari")
+      && classifyDrop(point: CGPoint(x: 201, y: 40), barFrame: barRect, appsBlocks: folderDropAreas, removable: true) == .moveBeforeTarget(blockIndex: 0, before: .folder(index: 2, firstAppID: "com.a"))
+      && classifyDrop(point: CGPoint(x: 250, y: 40), barFrame: barRect, appsBlocks: folderDropAreas, removable: true) == .onto(blockIndex: 0, target: .folder(index: 2, firstAppID: "com.a"))
+      && classifyDrop(point: CGPoint(x: 130, y: 40), barFrame: barRect, appsBlocks: folderDropAreas, removable: true) == .move(blockIndex: 0, beforeAppID: "com.apple.finder")
+      && classifyDrop(point: CGPoint(x: 190, y: 40), barFrame: barRect, appsBlocks: folderDropAreas, removable: false, canFolderDrop: false) == .move(blockIndex: 0, beforeAppID: "com.apple.Safari"))
+
+// 유일성(폴더에 넣으면 바깥/다른 폴더에서 빠짐) + Finder 금지 + 1개 남으면 해제(미설치 앱도 개수에 포함) + 0개면 폴더 삭제
+let folderEditStart: [Block] = [
+    Block(type: .apps, apps: ["com.apple.finder", "com.apple.Safari", "com.apple.Terminal"]),
+    Block(type: .apps, apps: ["com.dev.a", .folder(AppFolder(name: "기존", apps: ["com.dev.b", "missing"]))]),
+    Block(type: .running),
+]
+let madeFolder = putAppInFolder("com.dev.a", into: folderEditStart, blockIndex: 0, target: .app("com.apple.Safari"))
+check("다른 블록 앱을 Safari 위에 놓으면 기본 이름 '폴더' 생성 + 원래 블록에서 빠져 한 곳에만 존재",
+      madeFolder[0].apps == [
+          .app("com.apple.finder"),
+          .folder(AppFolder(name: "폴더", apps: ["com.apple.Safari", "com.dev.a"])),
+          .app("com.apple.Terminal"),
+      ]
+      && madeFolder[1].apps == [.folder(AppFolder(name: "기존", apps: ["com.dev.b", "missing"]))]
+      && putAppInFolder("com.apple.finder", into: folderEditStart, blockIndex: 0, target: .app("com.apple.Safari")) == folderEditStart
+      && putAppInFolder("com.apple.Safari", into: folderEditStart, blockIndex: 0, target: .app("com.apple.finder")) == folderEditStart
+      && createNewFolder(with: "com.apple.finder", in: folderEditStart) == folderEditStart)
+
+// 미설치 앱 포함 폴더("com.dev.b", "missing")는 설정에 2개이므로 유지되고, com.dev.b 를 다른 폴더로 옮기면 1개("missing")만 남아 폴더가 풀림
+let movedFromWithMissing = putAppInFolder("com.dev.b", into: madeFolder, blockIndex: 0, target: .folder(index: 1, firstAppID: "com.apple.Safari"))
+check("미설치 앱도 설정 개수로 세며, 앱이 빠져 1개만 남으면 폴더를 풀어 제자리에 둠",
+      movedFromWithMissing[0].apps == [
+          .app("com.apple.finder"),
+          .folder(AppFolder(name: "폴더", apps: ["com.apple.Safari", "com.dev.a", "com.dev.b"])),
+          .app("com.apple.Terminal"),
+      ]
+      && movedFromWithMissing[1].apps == [.app("missing")])
+
+// 폴더에서 빼기 및 1개 남을 때 해제, 0개 남을 때 폴더 삭제
+let afterExtractOne = extractAppFromFolder("com.dev.b", in: movedFromWithMissing)
+let afterExtractTwo = extractAppFromFolder("com.dev.a", in: afterExtractOne)
+check("폴더에서 빼기: 2개 남으면 폴더 유지+뒤에 배치, 1개 남으면 폴더 해제+제자리 배치",
+      afterExtractOne[0].apps == [
+          .app("com.apple.finder"),
+          .folder(AppFolder(name: "폴더", apps: ["com.apple.Safari", "com.dev.a"])),
+          .app("com.dev.b"),
+          .app("com.apple.Terminal"),
+      ]
+      && afterExtractTwo[0].apps == [
+          .app("com.apple.finder"),
+          .app("com.apple.Safari"),
+          .app("com.dev.a"),
+          .app("com.dev.b"),
+          .app("com.apple.Terminal"),
+      ])
+let singleFolder = createNewFolder(with: "com.apple.Safari", in: [Block(type: .apps, apps: ["com.apple.finder", "com.apple.Safari"])])
+check("새 폴더에 넣기 뒤 유일한 앱을 삭제하면 0개 폴더는 사라짐",
+      singleFolder[0].apps == [.app("com.apple.finder"), .folder(AppFolder(name: "폴더", apps: ["com.apple.Safari"]))]
+      && removePinnedApp("com.apple.Safari", from: singleFolder)[0].apps == [.app("com.apple.finder")])
+
+// 2×2 미리보기(앞에서부터 설치된 앱 4개) 및 running 블록에서 폴더 안 앱 제외
+let previewFolder = AppFolder(name: "많음", apps: ["missing1", "p1", "p2", "missing2", "p3", "p4", "p5"])
+check("폴더 겉모양은 앞에서부터 설치된 앱 4개만 순서대로 선택",
+      previewFolderApps(in: previewFolder, installed: { !$0.hasPrefix("missing") }) == ["p1", "p2", "p3", "p4"])
+let shownWithFolder = blocksToShow(
+    [Block(type: .apps, apps: ["top", .folder(previewFolder)]), Block(type: .running)],
+    running: ["p2", "unpinnedRun"],
+    installed: { !$0.hasPrefix("missing") }
+)
+check("실행 중 앱 목록(running)은 폴더 안 앱(p2)도 고정된 앱으로 쳐서 제외",
+      shownWithFolder.first(where: { $0.type == .running })?.apps == [AppEntry(id: "unpinnedRun", running: true)])
+
+// 펼친 판 5열, 화면 높이 60% 초과 스크롤, 동작 줄이기 효과 시간
+let compactLayout = folderPanelLayout(itemCount: 7, screen: screen, visible: visibleWithMenuAndBottomDock,
+                                      anchorRect: CGRect(x: 200, y: 80, width: 44, height: 44),
+                                      barFrame: CGRect(x: 100, y: 78, width: 400, height: 64), position: .bottom)
+let hugeLayout = folderPanelLayout(itemCount: 45, screen: screen, visible: visibleWithMenuAndBottomDock,
+                                   anchorRect: CGRect(x: 200, y: 80, width: 44, height: 44),
+                                   barFrame: CGRect(x: 100, y: 78, width: 400, height: 64), position: .bottom)
+check("펼친 판 5열 배치, 화면 높이 60%(480pt) 초과 시 스크롤 전환, 동작 줄이기 애니메이션 시간",
+      compactLayout.columns == 5 && compactLayout.rows == 2 && !compactLayout.isScrollable && compactLayout.frame.height < 480
+      && hugeLayout.columns == 5 && hugeLayout.rows == 9 && hugeLayout.isScrollable && hugeLayout.frame.height == 480
+      && visibleWithMenuAndBottomDock.contains(hugeLayout.frame)
+      && DockMotion(reduceMotion: false).popupOpenDuration == 0.18
+      && DockMotion(reduceMotion: true).popupOpenDuration == 0)
+
+let motionOn = DockMotion(reduceMotion: false)
+let motionOff = DockMotion(reduceMotion: true)
+check("Dock 모션: 동작 줄이기 시 모든 전환·튕김·개폐·서랍 애니메이션 생략 및 4방향 안쪽 튕김 벡터",
+      motionOn.isEnabled && !motionOff.isEnabled
+      && motionOff.dragShiftDuration == 0 && motionOff.popupOpenDuration == 0 && motionOff.popupCloseDuration == 0
+      && motionOff.coldLaunchBounceDuration == 0 && motionOff.runningBounceDuration == 0
+      && motionOff.positionExitDuration == 0 && motionOff.positionEnterDuration == 0 && motionOff.sizeTransitionDuration == 0
+      && motionOff.drawerOpenCloseDuration == 0 && motionOff.drawerPageSlideDuration == 0 && motionOff.drawerDragShiftDuration == 0
+      && motionOn.drawerOpenCloseDuration == 0.20 && motionOn.drawerPageSlideDuration > 0 && motionOn.drawerDragShiftDuration > 0
+      && motionOn.dragShiftDuration > 0 && motionOn.popupOpenDuration > motionOn.popupCloseDuration
+      && motionOn.coldLaunchBounceDuration > motionOn.runningBounceDuration
+      && inwardBounceVector(for: .bottom, amplitude: 12, isFlipped: false) == CGVector(dx: 0, dy: 12)
+      && inwardBounceVector(for: .top, amplitude: 12, isFlipped: false) == CGVector(dx: 0, dy: -12)
+      && inwardBounceVector(for: .left, amplitude: 12, isFlipped: false) == CGVector(dx: 12, dy: 0)
+      && inwardBounceVector(for: .right, amplitude: 12, isFlipped: false) == CGVector(dx: -12, dy: 0)
+      && edgeOffsetRect(CGRect(x: 100, y: 100, width: 50, height: 50), toward: .bottom, distance: 10).origin == CGPoint(x: 100, y: 90)
+      && edgeOffsetRect(CGRect(x: 100, y: 100, width: 50, height: 50), toward: .right, distance: 10).origin == CGPoint(x: 110, y: 100))
+
+let verticalFolderAreas = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 8, y: 300, width: 64, height: 180), icons: [
+    .init(appID: "com.apple.finder", midX: 40, midY: 450, length: 40),
+    .init(appID: "com.apple.Safari", midX: 40, midY: 390, length: 40),
+])]
+let topFolderLayout = folderPanelLayout(itemCount: 3, screen: screen, visible: visibleWithMenuAndBottomDock,
+                                        anchorRect: CGRect(x: 300, y: 710, width: 44, height: 44),
+                                        barFrame: CGRect(x: 100, y: 702, width: 400, height: 64), position: .top)
+let leftFolderLayout = folderPanelLayout(itemCount: 3, screen: screen, visible: visibleWithMenuAndBottomDock,
+                                         anchorRect: CGRect(x: 18, y: 390, width: 44, height: 44),
+                                         barFrame: CGRect(x: 8, y: 270, width: 64, height: 300), position: .left)
+let rightFolderLayout = folderPanelLayout(itemCount: 3, screen: screen, visible: visibleWithMenuAndBottomDock,
+                                          anchorRect: CGRect(x: 938, y: 390, width: 44, height: 44),
+                                          barFrame: CGRect(x: 928, y: 270, width: 64, height: 300), position: .right)
+check("세로 배치 중심 50% 폴더 놓기(.onto) 및 상·좌·우 펼친 판 화면 안쪽 배치",
+      classifyDrop(point: CGPoint(x: 40, y: 390), barFrame: leftBarRect, appsBlocks: verticalFolderAreas, removable: true, position: .left)
+          == .onto(blockIndex: 0, target: .app("com.apple.Safari"))
+      && classifyDrop(point: CGPoint(x: 40, y: 405), barFrame: leftBarRect, appsBlocks: verticalFolderAreas, removable: true, position: .left)
+          == .move(blockIndex: 0, beforeAppID: "com.apple.Safari")
+      && topFolderLayout.frame.maxY <= 702 - 10 && visibleWithMenuAndBottomDock.contains(topFolderLayout.frame)
+      && leftFolderLayout.frame.minX >= 72 + 10 && visibleWithMenuAndBottomDock.contains(leftFolderLayout.frame)
+      && rightFolderLayout.frame.maxX <= 928 - 10 && visibleWithMenuAndBottomDock.contains(rightFolderLayout.frame))
+
+// 앱 서랍: 루트+1단계 하위 폴더 수집·중복 번들ID 제거, 7×5 및 작은 화면 축소, 검색 부분 일치, 순서/폴더/1개 해제/쪽 끝 이동, drawer.json 저장·새 앱 끝 추가·깨진 파일 비덮어쓰기
+let drawerScanTemp = FileManager.default.temporaryDirectory.appendingPathComponent("drawer-scan-\(UUID().uuidString)")
+let rootA = drawerScanTemp.appendingPathComponent("AppsA")
+let rootB = drawerScanTemp.appendingPathComponent("AppsB")
+try FileManager.default.createDirectory(at: rootA.appendingPathComponent("Safari.app"), withIntermediateDirectories: true)
+try FileManager.default.createDirectory(at: rootA.appendingPathComponent("Utilities/Terminal.app"), withIntermediateDirectories: true)
+try FileManager.default.createDirectory(at: rootA.appendingPathComponent("Utilities/Deep/TooDeep.app"), withIntermediateDirectories: true)
+try FileManager.default.createDirectory(at: rootB.appendingPathComponent("DuplicateSafari.app"), withIntermediateDirectories: true)
+try FileManager.default.createDirectory(at: rootB.appendingPathComponent("Calculator.app"), withIntermediateDirectories: true)
+let fakeBundles: [String: (bundleID: String, name: String, rawName: String)] = [
+    "Safari.app": ("com.apple.Safari", "사파리", "Safari"),
+    "Terminal.app": ("com.apple.Terminal", "터미널", "Terminal"),
+    "TooDeep.app": ("com.deep.App", "깊은앱", "TooDeep"),
+    "DuplicateSafari.app": ("com.apple.Safari", "중복사파리", "DuplicateSafari"),
+    "Calculator.app": ("com.apple.calculator", "계산기", "Calculator"),
+]
+let scannedApps = discoverDrawerApps(roots: [rootA, rootB]) { fakeBundles[$0.lastPathComponent] }
+try FileManager.default.removeItem(at: drawerScanTemp)
+check("앱 서랍 수집: 루트와 바로 아래 하위 폴더만 포함(2단계 하위 제외) + 같은 번들 ID 는 한 번만",
+      scannedApps.map(\.bundleID) == ["com.apple.calculator", "com.apple.Safari", "com.apple.Terminal"]
+      && scannedApps.first(where: { $0.bundleID == "com.apple.Safari" })?.name == "사파리")
+
+let desktopMetrics = drawerGridMetrics(screenSize: CGSize(width: 1512, height: 982))
+let smallMetrics = drawerGridMetrics(screenSize: CGSize(width: 800, height: 520))
+check("앱 서랍 격자: 표준 화면 7열×5행(35칸), 작은 화면은 열·행 수 자동 축소",
+      desktopMetrics.columns == 7 && desktopMetrics.rows == 5 && desktopMetrics.pageCapacity == 35
+      && smallMetrics.columns < 7 && smallMetrics.rows < 5
+      && smallMetrics.columns >= 3 && smallMetrics.rows >= 2)
+
+let paged40 = paginateDrawerItems(Array(0..<40), pageCapacity: desktopMetrics.pageCapacity)
+check("앱 서랍 쪽 분할: 35개 + 5개 및 빈 목록 안전 처리",
+      paged40.count == 2 && paged40[0].count == 35 && paged40[1].count == 5
+      && paginateDrawerItems([Int](), pageCapacity: 35) == [[]])
+
+let drawerCatalog = Dictionary(uniqueKeysWithValues: scannedApps.map { ($0.bundleID, $0) })
+let sampleDrawerItems: [PinnedItem] = [
+    .folder(AppFolder(name: "도구", apps: ["com.apple.Terminal", "com.apple.calculator"])),
+    .app("com.apple.Safari"),
+]
+check("앱 서랍 검색: 이름·영문 번들명 부분 일치 및 첫 결과 순서 유지",
+      filterDrawerApps(items: sampleDrawerItems, catalog: drawerCatalog, query: "터미").map(\.bundleID) == ["com.apple.Terminal"]
+      && filterDrawerApps(items: sampleDrawerItems, catalog: drawerCatalog, query: "calc").map(\.bundleID) == ["com.apple.calculator"]
+      && filterDrawerApps(items: sampleDrawerItems, catalog: drawerCatalog, query: "a").first?.bundleID == "com.apple.Terminal"
+      && filterDrawerApps(items: sampleDrawerItems, catalog: drawerCatalog, query: "   ").isEmpty)
+
+let reconciled = reconciledDrawerItems(
+    saved: [
+        .app("com.apple.Safari"),
+        .folder(AppFolder(name: "유틸", apps: ["com.apple.Terminal", "com.removed.App"])),
+    ],
+    discoveredIDs: ["com.apple.calculator", "com.apple.Safari", "com.apple.Terminal", "com.brand.New"]
+)
+check("앱 서랍 배치 정합성: 삭제된 앱 제거로 1개 남은 폴더 자동 해제 + 새로 설치된 앱은 끝에 추가",
+      reconciled == [.app("com.apple.Safari"), .app("com.apple.Terminal"), .app("com.apple.calculator"), .app("com.brand.New")])
+
+let afterDrawerFolder = applyDrawerFolderDrop(items: reconciled, draggedIndex: 3, onto: 0)
+let afterDrawerExtract = extractAppFromDrawerFolder(appID: "com.brand.New", folderIndex: 0, in: afterDrawerFolder)
+let afterDrawerReorder = applyDrawerReorder(items: afterDrawerExtract, from: 3, to: 1)
+let cell0 = drawerCellFrame(slotIndex: 0, metrics: desktopMetrics)
+let cell1 = drawerCellFrame(slotIndex: 1, metrics: desktopMetrics)
+check("앱 서랍 끌기 판정(위=폴더·사이=순서 이동)·폴더 1개 남을 때 해제·쪽 끝 넘김",
+      afterDrawerFolder.first == .folder(AppFolder(name: "폴더", apps: ["com.apple.Safari", "com.brand.New"]))
+      && afterDrawerExtract == [.app("com.apple.Safari"), .app("com.brand.New"), .app("com.apple.Terminal"), .app("com.apple.calculator")]
+      && afterDrawerReorder == [.app("com.apple.Safari"), .app("com.apple.calculator"), .app("com.brand.New"), .app("com.apple.Terminal")]
+      && classifyDrawerDrop(flippedPoint: CGPoint(x: cell1.midX, y: cell1.minY + 44), pageIndex: 0, pageItemCount: 4, totalItemCount: 4,
+                            metrics: desktopMetrics, draggedGlobalIndex: 0, canAcceptFolderDrop: { _ in true }) == .intoFolder(targetGlobalIndex: 1)
+      && classifyDrawerDrop(flippedPoint: CGPoint(x: cell0.minX + 4, y: cell0.minY + 44), pageIndex: 0, pageItemCount: 4, totalItemCount: 4,
+                            metrics: desktopMetrics, draggedGlobalIndex: 2, canAcceptFolderDrop: { _ in true }) == .reorder(toGlobalIndex: 0)
+      && drawerEdgePageTurn(x: 20, screenWidth: 1440, currentPage: 1, pageCount: 3) == 0
+      && drawerEdgePageTurn(x: 1420, screenWidth: 1440, currentPage: 1, pageCount: 3) == 2
+      && drawerEdgePageTurn(x: 700, screenWidth: 1440, currentPage: 1, pageCount: 3) == nil)
+
+let drawerTempDir = FileManager.default.temporaryDirectory.appendingPathComponent("drawer-json-\(UUID().uuidString)")
+let drawerFile = drawerTempDir.appendingPathComponent("DockLab/drawer.json")
+check("drawer.json 이 없으면 nil 반환", try DrawerConfig.load(from: drawerFile) == nil)
+try DrawerConfig.save(items: sampleDrawerItems, to: drawerFile)
+check("drawer.json 저장 및 재읽기", try DrawerConfig.load(from: drawerFile)?.items == sampleDrawerItems)
+let brokenDrawerRaw = Data(#"{"items":[{"folder":"중첩","apps":[{"folder":"안쪽","apps":["x"]}]}]}"#.utf8)
+try brokenDrawerRaw.write(to: drawerFile)
+check("깨진 drawer.json(중첩 폴더 포함)은 읽기 오류이며 저장 시 덮어쓰지 않음",
+      try message { _ = try DrawerConfig.load(from: drawerFile) } != nil
+      && message { try DrawerConfig.save(items: sampleDrawerItems, to: drawerFile) } != nil
+      && Data(contentsOf: drawerFile) == brokenDrawerRaw)
+try FileManager.default.removeItem(at: drawerTempDir)
 try FileManager.default.removeItem(at: folder)
 
 // 명령 실행
+// 리뷰 #4198 회귀 시험 (must 2, should 3, should 4)
+do {
+    let f1 = AppFolder(name: "F1", apps: ["com.a", "com.b"])
+    let f2 = AppFolder(name: "F2", apps: ["com.c", "com.d"])
+    let twoBlockFolders = [
+        Block(type: .apps, apps: [.app("com.x"), .folder(f1)]),
+        Block(type: .apps, apps: [.app("com.y"), .folder(f2), .app("com.z")]),
+    ]
+    let movedF2 = movePinnedItem(.folder(index: 1, firstAppID: "com.c"), in: twoBlockFolders, toBlock: 1, before: .app("com.y"))
+    check("리뷰 must 2: 앱 블록 둘 이상에서 두 번째 블록 폴더 이동 시 첫 블록 폴더가 아닌 해당 폴더만 이동",
+          movedF2[0].apps == [.app("com.x"), .folder(f1)]
+          && movedF2[1].apps == [.folder(f2), .app("com.y"), .app("com.z")])
+
+    let dissolvingBlocks = [
+        Block(type: .apps, apps: [.app("com.x"), .folder(f1), .app("com.y"), .app("com.z")]),
+    ]
+    let extractedABefore = movePinnedItem(.app("com.a"), in: dissolvingBlocks, toBlock: 0, before: .folder(index: 1, firstAppID: "com.a"))
+    let extractedBBefore = movePinnedItem(.app("com.b"), in: dissolvingBlocks, toBlock: 0, before: .folder(index: 1, firstAppID: "com.a"))
+    check("리뷰 should 3: 2개짜리 폴더에서 앱을 꺼내 그 폴더 바로 앞에 놓으면 끝이 아닌 원래 자리에 놓임",
+          extractedABefore[0].apps == [.app("com.x"), .app("com.a"), .app("com.b"), .app("com.y"), .app("com.z")]
+          && extractedBBefore[0].apps == [.app("com.x"), .app("com.b"), .app("com.a"), .app("com.y"), .app("com.z")])
+
+    check("리뷰 should 4: 32pt 아래로 줄어든 표시 크기에서 추가 축소 시 32pt 로 되커지지 않고 계속 축소(하한 24pt)",
+          iconSize(base: 26, count: 10, overflow: 10) == 25
+          && iconSize(base: 26, count: 10, overflow: 50) == 24)
+
+    // 리뷰 must 1: 빈칸이 열려 대상이 25pt 밀려도(원래 중심 멈춤 / 밀린 보이는 중심 추적) 네 방향 모두 "위(.onto)" 로 안정 판정
+    let baseH = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 100, y: 10, width: 220, height: 60), icons: [
+        .init(appID: "com.apple.Notes", midX: 190, midY: 40, length: 44),
+        .init(appID: "com.apple.Photos", midX: 240, midY: 40, length: 44),
+    ])]
+    let shiftedH = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 75, y: 10, width: 270, height: 60), icons: [
+        .init(appID: "com.apple.Notes", midX: 215, midY: 40, length: 44),
+        .init(appID: "com.apple.Photos", midX: 265, midY: 40, length: 44),
+    ])]
+    let hBar = CGRect(x: 75, y: 10, width: 270, height: 60)
+    // 경로 A: 가장자리에서 빈칸 생성 → 원래 중심(190) 이동 → 놓기
+    let stepA1 = classifyDropWithBaseline(point: CGPoint(x: 170, y: 40), barFrame: hBar, baselineBlocks: baseH, liveBlocks: shiftedH, stickyOnto: nil, removable: true, position: .bottom)
+    let stepA2 = classifyDropWithBaseline(point: CGPoint(x: 190, y: 40), barFrame: hBar, baselineBlocks: baseH, liveBlocks: shiftedH, stickyOnto: stepA1.stickyOnto, removable: true, position: .bottom)
+    let stepA3 = classifyDropWithBaseline(point: CGPoint(x: 190, y: 40), barFrame: hBar, baselineBlocks: baseH, liveBlocks: nil, stickyOnto: stepA2.stickyOnto, removable: true, position: .bottom)
+    // 경로 B: 빈칸 생성 → 밀려난 보이는 중심(215) 추적 → 빈칸 닫힌 뒤 같은 자리 놓기
+    let stepB1 = classifyDropWithBaseline(point: CGPoint(x: 215, y: 40), barFrame: hBar, baselineBlocks: baseH, liveBlocks: shiftedH, stickyOnto: stepA1.stickyOnto, removable: true, position: .bottom)
+    let stepB2 = classifyDropWithBaseline(point: CGPoint(x: 215, y: 40), barFrame: hBar, baselineBlocks: baseH, liveBlocks: nil, stickyOnto: stepB1.stickyOnto, removable: true, position: .bottom)
+
+    // 세로 배치(left)에서도 동일 확인
+    let baseV = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 10, y: 200, width: 60, height: 220), icons: [
+        .init(appID: "com.apple.Notes", midX: 40, midY: 320, length: 44),
+        .init(appID: "com.apple.Photos", midX: 40, midY: 270, length: 44),
+    ])]
+    let shiftedV = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 10, y: 175, width: 60, height: 270), icons: [
+        .init(appID: "com.apple.Notes", midX: 40, midY: 295, length: 44),
+        .init(appID: "com.apple.Photos", midX: 40, midY: 245, length: 44),
+    ])]
+    let vBar = CGRect(x: 10, y: 175, width: 60, height: 270)
+    let vStep1 = classifyDropWithBaseline(point: CGPoint(x: 40, y: 320), barFrame: vBar, baselineBlocks: baseV, liveBlocks: shiftedV, stickyOnto: nil, removable: true, position: .left)
+    let vStep2 = classifyDropWithBaseline(point: CGPoint(x: 40, y: 295), barFrame: vBar, baselineBlocks: baseV, liveBlocks: shiftedV, stickyOnto: nil, removable: true, position: .left)
+    let vStep3 = classifyDropWithBaseline(point: CGPoint(x: 40, y: 295), barFrame: vBar, baselineBlocks: baseV, liveBlocks: nil, stickyOnto: vStep2.stickyOnto, removable: true, position: .left)
+
+    check("리뷰 must 1: 빈칸이 열린 상태에서 대상 원래 중심·밀린 보이는 중심 모두 폴더 놓기(.onto)로 안정 판정",
+          stepA1.result == .move(blockIndex: 0, beforeAppID: "com.apple.Notes")
+          && stepA2.result == .onto(blockIndex: 0, target: .app("com.apple.Notes"))
+          && stepA3.result == .onto(blockIndex: 0, target: .app("com.apple.Notes"))
+          && stepB1.result == .onto(blockIndex: 0, target: .app("com.apple.Notes"))
+          && stepB2.result == .onto(blockIndex: 0, target: .app("com.apple.Notes"))
+          && vStep1.result == .onto(blockIndex: 0, target: .app("com.apple.Notes"))
+          && vStep2.result == .onto(blockIndex: 0, target: .app("com.apple.Notes"))
+          && vStep3.result == .onto(blockIndex: 0, target: .app("com.apple.Notes")))
+
+    // 리뷰 must 2 (fromBlock 지정)
+    let movedF2Explicit = movePinnedItem(.folder(index: 1, firstAppID: "com.c"), in: twoBlockFolders, fromBlock: 1, toBlock: 1, before: .app("com.y"))
+    check("리뷰 must 2: fromBlock 명시 시 해당 블록 폴더만 이동",
+          movedF2Explicit == movedF2)
+
+    // 기본 Dock 우클릭 메뉴(종료·강제 종료·가리기/보이기·옵션) 검증
+    let runningSpec = appContextMenuSpec(appID: "com.apple.Safari", isPinned: true, inFolder: false, isRunning: true, isHidden: false, hasURL: true, configEditable: true)
+    let hiddenSpec = appContextMenuSpec(appID: "com.apple.Safari", isPinned: false, inFolder: false, isRunning: true, isHidden: true, hasURL: true, configEditable: true)
+    let stoppedSpec = appContextMenuSpec(appID: "com.apple.Safari", isPinned: true, inFolder: false, isRunning: false, isHidden: false, hasURL: true, configEditable: true)
+    let finderSpec = appContextMenuSpec(appID: finderBundleID, isPinned: true, inFolder: false, isRunning: true, isHidden: false, hasURL: true, configEditable: true)
+    check("실행 중 앱 우클릭: 종료·⌥강제 종료·가리기·⌥기타 가리기·모든 윈도우·옵션(Dock 에서 제거·로그인 시 열기·Finder 에서 보기)",
+          runningSpec.actions.map(\.action) == [.showAllWindows, .hide, .hideOthers, .quit, .forceQuit]
+          && runningSpec.actions.first(where: { $0.action == .forceQuit })?.isAlternate == true
+          && runningSpec.actions.first(where: { $0.action == .hideOthers })?.isAlternate == true
+          && runningSpec.options.map(\.action).contains(.toggleKeepInDock)
+          && runningSpec.options.map(\.action).contains(.toggleLoginItem)
+          && runningSpec.options.map(\.action).contains(.showInFinder)
+          && hiddenSpec.actions.map(\.action).contains(.unhide)
+          && stoppedSpec.actions.map(\.action) == [.open]
+          && !finderSpec.actions.map(\.action).contains(.quit)
+          && finderSpec.options.first(where: { $0.action == .toggleKeepInDock })?.isEnabled == false)
+
+    // 휴지통 비어 있음/참 판정 및 비우기 + 이름 풍선 4방향 좌표 검증
+    let fakeTrash = FileManager.default.temporaryDirectory.appendingPathComponent("dock-trash-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: fakeTrash, withIntermediateDirectories: true)
+    try Data().write(to: fakeTrash.appendingPathComponent(".DS_Store"))
+    let emptyAtStart = !trashIsNonEmpty(at: fakeTrash)
+    try Data("hi".utf8).write(to: fakeTrash.appendingPathComponent("sample.txt"))
+    let fullAfterAdd = trashIsNonEmpty(at: fakeTrash)
+    let emptyAfterClearErrors = emptyDirectoryContents(at: fakeTrash)
+    let emptyAfterClear = emptyAfterClearErrors.isEmpty && !trashIsNonEmpty(at: fakeTrash)
+    try FileManager.default.removeItem(at: fakeTrash)
+
+    let screenRect = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    let bSize = CGSize(width: 80, height: 26)
+    let bBottom = nameBalloonOrigin(anchorRect: CGRect(x: 500, y: 10, width: 44, height: 44), balloonSize: bSize, position: .bottom, screen: screenRect)
+    let bTop = nameBalloonOrigin(anchorRect: CGRect(x: 500, y: 820, width: 44, height: 44), balloonSize: bSize, position: .top, screen: screenRect)
+    let bLeft = nameBalloonOrigin(anchorRect: CGRect(x: 10, y: 400, width: 44, height: 44), balloonSize: bSize, position: .left, screen: screenRect)
+    let bRight = nameBalloonOrigin(anchorRect: CGRect(x: 1380, y: 400, width: 44, height: 44), balloonSize: bSize, position: .right, screen: screenRect)
+    check("휴지통 상태·비우기 및 이름 풍선 4방향 배치",
+          emptyAtStart && fullAfterAdd && emptyAfterClear
+          && bBottom.y == 64 && bTop.y == 784 && bLeft.x == 64 && bRight.x == 1290)
+
+    // 확대·자동 가리기·최근 앱·폴더 스택 정렬 검증
+    check("확대 배율·자동 가리기 가장자리 판정 및 숨김 원점",
+          abs(magnifiedScale(distance: 0, radius: 100, maxScale: 1.45) - 1.45) < 0.001
+          && magnifiedScale(distance: 100, radius: 100, maxScale: 1.45) == 1.0
+          && magnifiedScale(distance: 50, radius: 100, maxScale: 1.45) > 1.2
+          && isInAutoHideTriggerZone(point: CGPoint(x: 500, y: 2), screen: screenRect, position: .bottom)
+          && !isInAutoHideTriggerZone(point: CGPoint(x: 500, y: 40), screen: screenRect, position: .bottom)
+          && isInAutoHideTriggerZone(point: CGPoint(x: 1438, y: 400), screen: screenRect, position: .right)
+          && hiddenBarOrigin(visibleOrigin: CGPoint(x: 500, y: 8), size: CGSize(width: 400, height: 60), screen: screenRect, position: .bottom).y < 0)
+
+    var recent: [String] = []
+    recent = updateRecentApps(recent, terminatedID: "com.a", pinnedIDs: ["com.pinned"])
+    recent = updateRecentApps(recent, terminatedID: "com.pinned", pinnedIDs: ["com.pinned"])
+    recent = updateRecentApps(recent, terminatedID: "com.b", pinnedIDs: ["com.pinned"])
+    recent = updateRecentApps(recent, terminatedID: "com.c", pinnedIDs: ["com.pinned"])
+    recent = updateRecentApps(recent, terminatedID: "com.d", pinnedIDs: ["com.pinned"])
+    let visRecent = visibleRecentApps(recent, running: ["com.d"], pinnedIDs: ["com.pinned"], installed: { $0 != "com.b" })
+    check("최근 사용 앱: 고정 앱 제외·최대 3개 유지·실행/미설치 제외",
+          recent == ["com.d", "com.c", "com.b"] && visRecent == ["com.c"])
+
+    let stackDir = FileManager.default.temporaryDirectory.appendingPathComponent("dock-stack-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: stackDir, withIntermediateDirectories: true)
+    try Data("a".utf8).write(to: stackDir.appendingPathComponent("b.txt"))
+    try Data("b".utf8).write(to: stackDir.appendingPathComponent("a.md"))
+    try Data("h".utf8).write(to: stackDir.appendingPathComponent(".hidden"))
+    let byName = listStackEntries(at: stackDir, sortBy: .name)
+    try FileManager.default.removeItem(at: stackDir)
+    check("폴더 스택: 숨김 파일 제외 및 이름 정렬",
+          byName.map(\.lastPathComponent) == ["a.md", "b.txt"])
+
+    // 재리뷰 must 1 + 마지막 재리뷰 should 3: 앱이 실제로 부르는 makeStackScrollView 를 직접 검증(격자·목록 높이 > 0 + 뒤집힌 문서 뷰)
+    let gridViewport = stackScrollViewportSize(entryCount: 30, viewMode: .grid)
+    let listViewport = stackScrollViewportSize(entryCount: 30, viewMode: .list)
+    let gridDocContent = NSStackView(views: (0..<8).map { NSTextField(labelWithString: "row \($0)") })
+    gridDocContent.orientation = .vertical
+    let gridScroll = makeStackScrollView(documentContent: gridDocContent, viewportSize: gridViewport)
+    let gridRoot = NSStackView(views: [gridScroll, NSButton(title: "Finder 에서 열기", target: nil, action: nil)])
+    gridRoot.orientation = .vertical
+    gridRoot.layoutSubtreeIfNeeded()
+    let listDocContent = NSStackView(views: (0..<30).map { NSTextField(labelWithString: "item \($0)") })
+    listDocContent.orientation = .vertical
+    let listScroll = makeStackScrollView(documentContent: listDocContent, viewportSize: listViewport)
+    let listRoot = NSStackView(views: [listScroll, NSButton(title: "Finder 에서 열기", target: nil, action: nil)])
+    listRoot.orientation = .vertical
+    listRoot.layoutSubtreeIfNeeded()
+    check("재리뷰 must 1·should 3: 공용 makeStackScrollView 격자·목록 높이 > 0 및 뒤집힌 문서 뷰",
+          gridViewport.height > 0 && listViewport.height > 0
+          && gridScroll.documentView?.isFlipped == true
+          && listScroll.documentView?.isFlipped == true
+          && gridScroll.fittingSize.height >= gridViewport.height
+          && listScroll.fittingSize.height >= listViewport.height
+          && gridRoot.fittingSize.height > gridViewport.height
+          && listRoot.fittingSize.height > listViewport.height)
+
+    // 재리뷰 must 2: 앱 서랍 끌어 묶기(앞→뒤 A→D/A→C, 뒤→앞 G→D/F→B 모두 화면에 보이는 대상 앱과 묶임)
+    let orderAto3 = drawerPreviewOrder(totalCount: 7, from: 0, to: 3) // [1(B), 2(C), 3(D), 0(A), 4(E), 5(F), 6(G)]
+    let cellSlot2 = drawerCellFrame(slotIndex: 2, metrics: desktopMetrics) // D 가 보이는 자리
+    let cellSlot1 = drawerCellFrame(slotIndex: 1, metrics: desktopMetrics) // C 가 보이는 자리
+    let dropAonD = classifyDrawerDrop(flippedPoint: CGPoint(x: cellSlot2.midX, y: cellSlot2.minY + 44),
+                                      pageIndex: 0, pageItemCount: 7, totalItemCount: 7,
+                                      metrics: desktopMetrics, draggedGlobalIndex: 0,
+                                      visualOrder: orderAto3, canAcceptFolderDrop: { _ in true })
+    let dropAonC = classifyDrawerDrop(flippedPoint: CGPoint(x: cellSlot1.midX, y: cellSlot1.minY + 44),
+                                      pageIndex: 0, pageItemCount: 7, totalItemCount: 7,
+                                      metrics: desktopMetrics, draggedGlobalIndex: 0,
+                                      visualOrder: orderAto3, canAcceptFolderDrop: { _ in true })
+    let orderGto3 = drawerPreviewOrder(totalCount: 7, from: 6, to: 3) // [0(A), 1(B), 2(C), 6(G), 3(D), 4(E), 5(F)]
+    let cellSlot4 = drawerCellFrame(slotIndex: 4, metrics: desktopMetrics) // D 가 보이는 자리
+    let dropGonD = classifyDrawerDrop(flippedPoint: CGPoint(x: cellSlot4.midX, y: cellSlot4.minY + 44),
+                                      pageIndex: 0, pageItemCount: 7, totalItemCount: 7,
+                                      metrics: desktopMetrics, draggedGlobalIndex: 6,
+                                      visualOrder: orderGto3, canAcceptFolderDrop: { _ in true })
+    let orderFto1 = drawerPreviewOrder(totalCount: 7, from: 5, to: 1) // [0(A), 5(F), 1(B), 2(C), 3(D), 4(E), 6(G)]
+    let dropFonB = classifyDrawerDrop(flippedPoint: CGPoint(x: cellSlot2.midX, y: cellSlot2.minY + 44),
+                                      pageIndex: 0, pageItemCount: 7, totalItemCount: 7,
+                                      metrics: desktopMetrics, draggedGlobalIndex: 5,
+                                      visualOrder: orderFto1, canAcceptFolderDrop: { _ in true })
+    check("재리뷰 must 2: 앱 서랍 끌어 묶기 앞→뒤(A→D, A→C)·뒤→앞(G→D, F→B) 모두 보이는 앱과 일치",
+          dropAonD == .intoFolder(targetGlobalIndex: 3)
+          && dropAonC == .intoFolder(targetGlobalIndex: 2)
+          && dropGonD == .intoFolder(targetGlobalIndex: 3)
+          && dropFonB == .intoFolder(targetGlobalIndex: 1))
+
+    // 재리뷰 should 3: PID 일치·번들 ID 불일치·종료된 PID 검증
+    let runningSnapshot = [
+        RunningAppTarget(pid: 101, bundleID: "com.example.App", isTerminated: false),
+        RunningAppTarget(pid: 202, bundleID: "com.example.App", isTerminated: false),
+        RunningAppTarget(pid: 303, bundleID: "com.other.App", isTerminated: false),
+        RunningAppTarget(pid: 404, bundleID: "com.example.App", isTerminated: true),
+    ]
+    check("재리뷰 should 3: PID+번들 ID 일치 시에만 종료 허용, 불일치·종료됨·Finder 거부",
+          validatedTerminationPID(targetPID: 202, expectedBundleID: "com.example.App", runningApps: runningSnapshot) == 202
+          && validatedTerminationPID(targetPID: 303, expectedBundleID: "com.example.App", runningApps: runningSnapshot) == nil
+          && validatedTerminationPID(targetPID: 404, expectedBundleID: "com.example.App", runningApps: runningSnapshot) == nil
+          && validatedTerminationPID(targetPID: 999, expectedBundleID: "com.example.App", runningApps: runningSnapshot) == nil
+          && validatedTerminationPID(targetPID: 101, expectedBundleID: finderBundleID, runningApps: [
+              RunningAppTarget(pid: 101, bundleID: finderBundleID, isTerminated: false)
+          ]) == nil)
+
+    // 마지막 재리뷰 should 1: 로그인 시 열기 상태 미확인 시 이미 켜진 항목은 삭제하지 않고 유지
+    check("마지막 재리뷰 should 1: 로그인 시 열기 판정(미확인+켜짐=유지, 미확인+꺼짐=추가, 확인+켜짐=삭제, 확인+꺼짐=추가)",
+          planLoginItemAction(wasStateKnown: false, isCurrentlyEnabled: true) == .keepExisting
+          && planLoginItemAction(wasStateKnown: false, isCurrentlyEnabled: false) == .add
+          && planLoginItemAction(wasStateKnown: true, isCurrentlyEnabled: true) == .remove
+          && planLoginItemAction(wasStateKnown: true, isCurrentlyEnabled: false) == .add)
+
+    // 마지막 재리뷰 should 2: AX 창 선택 시 순번+제목 일치 우선, 어긋나면 유일 제목만 허용(중복·부재 시 nil)
+    check("마지막 재리뷰 should 2: AX 창 순번·제목 안전 일치(순번 어긋남·중복 제목·부재 처리)",
+          resolveAXWindowIndex(savedIndex: 1, savedTitle: "문서 B", currentTitles: ["문서 A", "문서 B", "문서 C"]) == 1
+          && resolveAXWindowIndex(savedIndex: 1, savedTitle: "문서 B", currentTitles: ["문서 B", "문서 A"]) == 0
+          && resolveAXWindowIndex(savedIndex: 5, savedTitle: "문서 C", currentTitles: ["문서 A", "문서 C"]) == 1
+          && resolveAXWindowIndex(savedIndex: 1, savedTitle: "제목 없음", currentTitles: ["제목 없음", "다른 창", "제목 없음"]) == nil
+          && resolveAXWindowIndex(savedIndex: 1, savedTitle: "사라진 창", currentTitles: ["문서 A", "문서 B"]) == nil)
+
+    // 재리뷰 should 4: 휴지통 읽기 실패를 빈 상태와 구분
+    let unreadableTrash = FileManager.default.temporaryDirectory.appendingPathComponent("dock-no-such-trash-\(UUID().uuidString)")
+    check("재리뷰 should 4: 휴지통 읽기 실패(.unreadable)와 빈 상태(.empty) 구분",
+          trashState(at: unreadableTrash) == .unreadable)
+
+    // 재리뷰 should 7: 맞붙은 모니터(아래쪽·왼쪽·오른쪽·위쪽 바깥 좌표)는 불러내기 영역에서 배제
+    check("재리뷰 should 7: 맞붙은 인접 모니터 좌표는 자동 가리기 불러내기 판정 제외",
+          !isInAutoHideTriggerZone(point: CGPoint(x: 500, y: -50), screen: screenRect, position: .bottom)
+          && !isInAutoHideTriggerZone(point: CGPoint(x: -100, y: 400), screen: screenRect, position: .left)
+          && !isInAutoHideTriggerZone(point: CGPoint(x: 1500, y: 400), screen: screenRect, position: .right)
+          && !isInAutoHideTriggerZone(point: CGPoint(x: 500, y: 950), screen: screenRect, position: .top)
+          && isInAutoHideTriggerZone(point: CGPoint(x: 500, y: 2), screen: screenRect, position: .bottom)
+          && isInAutoHideTriggerZone(point: CGPoint(x: 2, y: 400), screen: screenRect, position: .left))
+
+    // 재리뷰 nit 18: 고정 앱 옵션 메뉴 제목은 "Dock 에 유지" + 체크
+    check("재리뷰 nit 18: 고정 앱 옵션 항목은 'Dock 에 유지' 체크 상태",
+          runningSpec.options.first(where: { $0.action == .toggleKeepInDock })?.title == "Dock 에 유지"
+          && runningSpec.options.first(where: { $0.action == .toggleKeepInDock })?.isChecked == true)
+}
+
 check("셸을 거치지 않음", try runCommand(["/bin/echo", "$HOME;", "a b"]) == Data("$HOME; a b\n".utf8))
 check("큰 출력", try runCommand(["/usr/bin/seq", "200000"]).count > 1_000_000)
 check("상대 경로 거부", message { _ = try runCommand(["echo"]) }?.contains("절대경로") == true)

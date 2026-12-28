@@ -1,15 +1,250 @@
 // 화면과 무관한 로직. test.sh 가 검사한다.
 import CoreGraphics
+import AppKit
 import Foundation
 
 // MARK: 설정
+
+enum JSONValue: Codable, Equatable, Sendable {
+    case string(String)
+    case int(Int64)
+    case double(Double)
+    case bool(Bool)
+    case array([JSONValue])
+    case object([String: JSONValue])
+    case null
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { self = .null; return }
+        if let v = try? c.decode(Bool.self) { self = .bool(v); return }
+        if let v = try? c.decode(Int64.self) { self = .int(v); return }
+        if let v = try? c.decode(Double.self) { self = .double(v); return }
+        if let v = try? c.decode(String.self) { self = .string(v); return }
+        if let v = try? c.decode([JSONValue].self) { self = .array(v); return }
+        self = .object(try c.decode([String: JSONValue].self))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .string(let v): try c.encode(v)
+        case .int(let v): try c.encode(v)
+        case .double(let v): try c.encode(v)
+        case .bool(let v): try c.encode(v)
+        case .array(let v): try c.encode(v)
+        case .object(let v): try c.encode(v)
+        case .null: try c.encodeNil()
+        }
+    }
+}
+
+struct DynamicCodingKey: CodingKey {
+    var stringValue: String
+    var intValue: Int? { nil }
+    init?(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { return nil }
+}
+
+/// apps 블록 안의 앱 폴더. 폴더 안 폴더는 허용하지 않으며([String] 디코딩 실패), 모르는 키는 보존한다.
+struct AppFolder: Codable, Equatable, Sendable {
+    static let defaultName = "폴더"
+
+    var name: String
+    var apps: [String]
+    var extraFields: [String: JSONValue]
+
+    init(name: String = Self.defaultName, apps: [String], extraFields: [String: JSONValue] = [:]) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.name = trimmed.isEmpty ? Self.defaultName : trimmed
+        self.apps = apps
+        self.extraFields = extraFields
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: DynamicCodingKey.self)
+        guard let folderKey = DynamicCodingKey(stringValue: "folder"),
+              let appsKey = DynamicCodingKey(stringValue: "apps") else {
+            throw Failure("폴더 키 초기화 실패")
+        }
+        let rawName = try c.decode(String.self, forKey: folderKey)
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        name = trimmed.isEmpty ? Self.defaultName : trimmed
+        apps = try c.decode([String].self, forKey: appsKey)
+        var extras: [String: JSONValue] = [:]
+        for key in c.allKeys where key.stringValue != "folder" && key.stringValue != "apps" {
+            extras[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+        }
+        extraFields = extras
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: DynamicCodingKey.self)
+        for (k, v) in extraFields {
+            if let key = DynamicCodingKey(stringValue: k) {
+                try c.encode(v, forKey: key)
+            }
+        }
+        if let folderKey = DynamicCodingKey(stringValue: "folder"),
+           let appsKey = DynamicCodingKey(stringValue: "apps") {
+            try c.encode(name, forKey: folderKey)
+            try c.encode(apps, forKey: appsKey)
+        }
+    }
+}
+
+/// blocks[].apps 원소: 앱 번들 ID 문자열 또는 {"folder": 이름, "apps": [...]}.
+enum PinnedItem: Codable, Equatable, ExpressibleByStringLiteral, Sendable {
+    case app(String)
+    case folder(AppFolder)
+
+    init(stringLiteral value: String) {
+        self = .app(value)
+    }
+
+    init(from decoder: Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        if let appID = try? single.decode(String.self) {
+            self = .app(appID)
+            return
+        }
+        self = .folder(try AppFolder(from: decoder))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        switch self {
+        case .app(let id):
+            var single = encoder.singleValueContainer()
+            try single.encode(id)
+        case .folder(let folder):
+            try folder.encode(to: encoder)
+        }
+    }
+}
 
 /// 막대의 한 조각. title 과 apps 는 apps 블록에서만 쓴다.
 struct Block: Codable, Equatable {
     enum Kind: String, Codable { case apps, running, usage, trash }
     var type: Kind
     var title: String?
-    var apps: [String]?
+    var apps: [PinnedItem]?
+}
+
+enum DockPosition: String, Codable, CaseIterable, Equatable, Sendable {
+    case bottom, top, left, right
+
+    var isVertical: Bool { self == .left || self == .right }
+}
+
+struct Appearance: Codable, Equatable, Sendable {
+    static let defaultIconSize: CGFloat = 44
+    static let minIconSize: CGFloat = 32
+    static let maxIconSize: CGFloat = 96
+    static let minDisplayIconSize: CGFloat = 24
+    static let defaultOpacity: Double = 1.0
+    static let minOpacity: Double = 0.2
+    static let maxOpacity: Double = 1.0
+
+    var iconSize: CGFloat
+    var opacity: Double
+    var position: DockPosition
+    var autoHide: Bool
+    var magnification: Bool
+
+    static func clampIconSize(_ value: CGFloat) -> CGFloat {
+        min(maxIconSize, max(minIconSize, value))
+    }
+
+    static func clampOpacity(_ value: Double) -> Double {
+        min(maxOpacity, max(minOpacity, value))
+    }
+
+    init(iconSize: CGFloat = Self.defaultIconSize,
+         opacity: Double = Self.defaultOpacity,
+         position: DockPosition = .bottom,
+         autoHide: Bool = false,
+         magnification: Bool = false) {
+        self.iconSize = Self.clampIconSize(iconSize)
+        self.opacity = Self.clampOpacity(opacity)
+        self.position = position
+        self.autoHide = autoHide
+        self.magnification = magnification
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let rawSize = try c.decodeIfPresent(Double.self, forKey: .iconSize) {
+            guard rawSize.isFinite else {
+                throw DecodingError.dataCorruptedError(forKey: .iconSize, in: c, debugDescription: "유한한 수가 아닙니다.")
+            }
+            iconSize = Self.clampIconSize(CGFloat(rawSize))
+        } else {
+            iconSize = Self.defaultIconSize
+        }
+        if let rawOpacity = try c.decodeIfPresent(Double.self, forKey: .opacity) {
+            guard rawOpacity.isFinite else {
+                throw DecodingError.dataCorruptedError(forKey: .opacity, in: c, debugDescription: "유한한 수가 아닙니다.")
+            }
+            opacity = Self.clampOpacity(rawOpacity)
+        } else {
+            opacity = Self.defaultOpacity
+        }
+        position = try c.decodeIfPresent(DockPosition.self, forKey: .position) ?? .bottom
+        autoHide = try c.decodeIfPresent(Bool.self, forKey: .autoHide) ?? false
+        magnification = try c.decodeIfPresent(Bool.self, forKey: .magnification) ?? false
+    }
+}
+
+enum StackSortBy: String, Codable, CaseIterable, Equatable, Sendable {
+    case name, dateModified, dateAdded, kind
+
+    var label: String {
+        switch self {
+        case .name: "이름"
+        case .dateModified: "수정일"
+        case .dateAdded: "추가일"
+        case .kind: "종류"
+        }
+    }
+}
+
+enum StackViewMode: String, Codable, CaseIterable, Equatable, Sendable {
+    case grid, list
+
+    var label: String {
+        switch self {
+        case .grid: "격자"
+        case .list: "목록"
+        }
+    }
+}
+
+struct FolderStack: Codable, Equatable, Sendable {
+    var path: String
+    var sortBy: StackSortBy
+    var viewMode: StackViewMode
+
+    init(path: String, sortBy: StackSortBy = .name, viewMode: StackViewMode = .grid) {
+        self.path = path
+        self.sortBy = sortBy
+        self.viewMode = viewMode
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.decode(String.self, forKey: .path)
+        sortBy = try c.decodeIfPresent(StackSortBy.self, forKey: .sortBy) ?? .name
+        viewMode = try c.decodeIfPresent(StackViewMode.self, forKey: .viewMode) ?? .grid
+    }
+
+    var expandedURL: URL {
+        URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+    }
+
+    var displayName: String {
+        let url = expandedURL
+        return FileManager.default.displayName(atPath: url.path)
+    }
 }
 
 struct Config: Codable, Equatable {
@@ -23,6 +258,8 @@ struct Config: Codable, Equatable {
     var icons: [String: String] = [:]  // provider → 아이콘 파일 경로
     var replaceSystemDock = false
     var hiddenProviders: [String] = []
+    var appearance = Appearance()
+    var stacks: [FolderStack] = []
 
     init() {}
 
@@ -33,12 +270,16 @@ struct Config: Codable, Equatable {
         icons = try c.decodeIfPresent([String: String].self, forKey: .icons) ?? icons
         replaceSystemDock = try c.decodeIfPresent(Bool.self, forKey: .replaceSystemDock) ?? replaceSystemDock
         hiddenProviders = try c.decodeIfPresent([String].self, forKey: .hiddenProviders) ?? hiddenProviders
+        appearance = try c.decodeIfPresent(Appearance.self, forKey: .appearance) ?? appearance
+        stacks = try c.decodeIfPresent([FolderStack].self, forKey: .stacks) ?? stacks
     }
 
     enum Patch {
         case replaceSystemDock(Bool)
         case hiddenProviders(([String]) -> [String])
         case blocks(([Block]) -> [Block])
+        case appearance((Appearance) -> Appearance)
+        case stacks(([FolderStack]) -> [FolderStack])
     }
 
     private static func writeJSON(_ object: [String: Any], to url: URL) throws {
@@ -63,27 +304,22 @@ struct Config: Codable, Equatable {
         }
     }
 
-    func save(to url: URL) throws {
-        let encoded = try JSONEncoder().encode(self)
-        var merged = (try JSONSerialization.jsonObject(with: encoded) as? [String: Any]) ?? [:]
+    /// 파일이 없으면 기본값으로 만든다. 읽을 수 없는 파일은 덮어쓰지 않고 오류를 낸다.
+    static func load(from url: URL) throws -> Config {
         if FileManager.default.fileExists(atPath: url.path) {
-            let data = try Data(contentsOf: url)
-            let existingConfig = try JSONDecoder().decode(Config.self, from: data)
-            guard var existing = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                throw Failure("설정 파일 최상위가 JSON 객체가 아닙니다.")
-            }
-            if let existingRawBlocks = existing["blocks"] as? [[String: Any]] {
-                merged["blocks"] = try Self.mergeBlocks(blocks, with: existingRawBlocks, previousCount: existingConfig.blocks.count)
-            }
-            for (key, value) in merged { existing[key] = value }
-            merged = existing
+            return try JSONDecoder().decode(Config.self, from: Data(contentsOf: url))
         }
-        try Self.writeJSON(merged, to: url)
+        let defaults = Config()
+        let encoded = try JSONEncoder().encode(defaults)
+        let raw = (try JSONSerialization.jsonObject(with: encoded) as? [String: Any]) ?? [:]
+        try writeJSON(raw, to: url)
+        return defaults
     }
 
-    /// 저장 직전에 디스크의 설정을 다시 읽어 해석하고, 실패하면 중단한다. 이번에 바꾼 키만 고쳐 쓴다.
+    /// 저장 직전에 디스크의 설정을 다시 읽어 해석하고, 실패하면 중단한다.
+    /// 파일이 중간에 사라졌으면 메모리의 설정(fallback)을 바탕으로 이번에 바꾼 키만 고쳐 쓴다.
     @discardableResult
-    static func update(at url: URL, _ patch: Patch) throws -> Config {
+    static func update(at url: URL, fallback: Config = Config(), _ patch: Patch) throws -> Config {
         var disk: Config
         var raw: [String: Any]
         let existed = FileManager.default.fileExists(atPath: url.path)
@@ -95,7 +331,7 @@ struct Config: Codable, Equatable {
             }
             raw = object
         } else {
-            disk = Config()
+            disk = fallback
             let encoded = try JSONEncoder().encode(disk)
             raw = (try JSONSerialization.jsonObject(with: encoded) as? [String: Any]) ?? [:]
         }
@@ -114,19 +350,27 @@ struct Config: Codable, Equatable {
             let existingRawBlocks = raw["blocks"] as? [[String: Any]] ?? []
             raw["blocks"] = try mergeBlocks(next, with: existingRawBlocks, previousCount: previousCount)
             disk.blocks = next
+        case .appearance(let transform):
+            let rawNext = transform(disk.appearance)
+            let next = Appearance(iconSize: rawNext.iconSize, opacity: rawNext.opacity, position: rawNext.position,
+                                  autoHide: rawNext.autoHide, magnification: rawNext.magnification)
+            disk.appearance = next
+            var rawAppearance = (raw["appearance"] as? [String: Any]) ?? [:]
+            rawAppearance["iconSize"] = Double(next.iconSize)
+            rawAppearance["opacity"] = (next.opacity * 1000).rounded() / 1000
+            rawAppearance["position"] = next.position.rawValue
+            rawAppearance["autoHide"] = next.autoHide
+            rawAppearance["magnification"] = next.magnification
+            raw["appearance"] = rawAppearance
+        case .stacks(let transform):
+            let next = transform(disk.stacks)
+            if existed && next == disk.stacks { return disk }
+            disk.stacks = next
+            let encoded = try JSONEncoder().encode(next)
+            raw["stacks"] = (try JSONSerialization.jsonObject(with: encoded) as? [[String: Any]]) ?? []
         }
         try writeJSON(raw, to: url)
         return disk
-    }
-
-    /// 파일이 없으면 기본값으로 만든다. 읽을 수 없는 파일은 덮어쓰지 않고 오류를 낸다.
-    static func load(from url: URL) throws -> Config {
-        if FileManager.default.fileExists(atPath: url.path) {
-            return try JSONDecoder().decode(Config.self, from: Data(contentsOf: url))
-        }
-        let defaults = Config()
-        try defaults.save(to: url)
-        return defaults
     }
 }
 
@@ -137,20 +381,76 @@ struct AppEntry: Equatable {
     let running: Bool
 }
 
+struct ShownFolder: Equatable {
+    let name: String
+    let previewApps: [String]
+    let apps: [AppEntry]
+    let running: Bool
+    let itemIndex: Int
+    let firstConfigAppID: String?
+}
+
+enum ShownItem: Equatable {
+    case app(AppEntry)
+    case folder(ShownFolder)
+}
+
 struct ShownBlock: Equatable {
     let type: Block.Kind
     var title: String?
-    var apps: [AppEntry] = []
+    var items: [ShownItem]
     var blockIndex: Int?
+
+    var apps: [AppEntry] {
+        items.compactMap {
+            if case .app(let entry) = $0 { return entry }
+            return nil
+        }
+    }
+
+    init(type: Block.Kind, title: String? = nil, items: [ShownItem], blockIndex: Int? = nil) {
+        self.type = type
+        self.title = title
+        self.items = items
+        self.blockIndex = blockIndex
+    }
+
+    init(type: Block.Kind, title: String? = nil, apps: [AppEntry] = [], blockIndex: Int? = nil) {
+        self.type = type
+        self.title = title
+        self.items = apps.map(ShownItem.app)
+        self.blockIndex = blockIndex
+    }
+}
+
+/// 고정 목록 전체(블록 바깥 앱 + 모든 폴더 안 앱)에 들어 있는 번들 ID 집합.
+func allPinnedAppIDs(in blocks: [Block]) -> Set<String> {
+    var result = Set<String>()
+    for block in blocks where block.type == .apps {
+        for item in block.apps ?? [] {
+            switch item {
+            case .app(let id):
+                result.insert(id)
+            case .folder(let folder):
+                result.formUnion(folder.apps)
+            }
+        }
+    }
+    return result
+}
+
+/// 폴더 타일 2×2 미리보기에 쓸 설치된 앱 최대 4개(앞에서부터 순서대로).
+func previewFolderApps(in folder: AppFolder, installed: (String) -> Bool) -> [String] {
+    Array(folder.apps.filter(installed).prefix(4))
 }
 
 /// 설정 순서대로 그릴 블록. 빈 블록은 뺀다(끌기 중에는 빈 apps 블록을 유지할 수 있다).
-/// running 은 어느 apps 블록에도 없는 앱만 담고, running·usage·trash 는 처음 것만 쓴다.
-/// 그릴 것이 없거나 needsUsage 면 안내를 보일 usage 를 붙이고, trash 는 설정에 없어도 항상 맨 오른쪽에 붙인다.
+/// running 은 폴더 안 앱을 포함해 어느 apps 블록에도 없는 앱만 담고, running·usage·trash 는 처음 것만 쓴다.
+/// 그릴 것이 없거나 needsUsage 면 안내를 보일 usage 를 붙이고, trash 는 설정에 없어도 항상 맨 끝에 붙인다.
 func blocksToShow(_ blocks: [Block], running: [String], installed: (String) -> Bool,
                   needsUsage: Bool = false, includeEmptyApps: Bool = false) -> [ShownBlock] {
     let live = Set(running)
-    let pinned = Set(blocks.filter { $0.type == .apps }.flatMap { $0.apps ?? [] })
+    let pinned = allPinnedAppIDs(in: blocks)
     func entries(_ ids: [String]) -> [AppEntry] {
         var seen = Set<String>()
         return ids.filter { seen.insert($0).inserted }.map { AppEntry(id: $0, running: live.contains($0)) }
@@ -159,10 +459,31 @@ func blocksToShow(_ blocks: [Block], running: [String], installed: (String) -> B
     for (index, block) in blocks.enumerated() {
         switch block.type {
         case .apps:
-            let apps = entries((block.apps ?? []).filter { live.contains($0) || installed($0) })
+            var seenInBlock = Set<String>()
+            var items: [ShownItem] = []
+            for (itemIndex, item) in (block.apps ?? []).enumerated() {
+                switch item {
+                case .app(let id):
+                    guard (live.contains(id) || installed(id)), seenInBlock.insert(id).inserted else { continue }
+                    items.append(.app(AppEntry(id: id, running: live.contains(id))))
+                case .folder(let folder):
+                    let visibleIDs = folder.apps.filter { (live.contains($0) || installed($0)) && seenInBlock.insert($0).inserted }
+                    let folderEntries = visibleIDs.map { AppEntry(id: $0, running: live.contains($0)) }
+                    let previews = previewFolderApps(in: folder, installed: installed)
+                    guard !folderEntries.isEmpty || !previews.isEmpty else { continue }
+                    items.append(.folder(ShownFolder(
+                        name: folder.name,
+                        previewApps: previews,
+                        apps: folderEntries,
+                        running: folderEntries.contains(where: \.running),
+                        itemIndex: itemIndex,
+                        firstConfigAppID: folder.apps.first
+                    )))
+                }
+            }
             let title = block.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !apps.isEmpty || includeEmptyApps {
-                shown.append(ShownBlock(type: .apps, title: title.isEmpty ? nil : title, apps: apps, blockIndex: index))
+            if !items.isEmpty || includeEmptyApps {
+                shown.append(ShownBlock(type: .apps, title: title.isEmpty ? nil : title, items: items, blockIndex: index))
             }
         case .running:
             let apps = entries(running.filter { !pinned.contains($0) })
@@ -184,65 +505,440 @@ func blocksToShow(_ blocks: [Block], running: [String], installed: (String) -> B
     return shown
 }
 
-// MARK: 아이콘 편집·끌기 판정
+// MARK: 아이콘·폴더 편집·끌기 판정
 
-let unremovableApps: Set<String> = ["com.apple.finder"]
+let finderBundleID = "com.apple.finder"
+let unremovableApps: Set<String> = [finderBundleID]
+
+struct RunningAppTarget: Equatable, Sendable {
+    let pid: Int32
+    let bundleID: String
+    let isTerminated: Bool
+}
+
+enum LoginItemAction: Equatable, Sendable {
+    case add
+    case remove
+    case keepExisting
+}
+
+/// 로그인 시 열기 클릭 시 현재 상태 파악 여부와 실제 등록 여부에 따라 수행할 동작을 정한다.
+/// 상태를 모르던 상태에서 이미 켜져 있는 항목을 누르면 삭제하지 않고 상태만 맞춘다.
+func planLoginItemAction(wasStateKnown: Bool, isCurrentlyEnabled: Bool) -> LoginItemAction {
+    if !wasStateKnown && isCurrentlyEnabled { return .keepExisting }
+    return isCurrentlyEnabled ? .remove : .add
+}
+
+/// 보관한 창 순번의 제목이 현재와 같으면 그 순번을 쓰고, 다르면 제목으로 유일하게 일치하는 창만 고른다.
+/// 같은 제목이 여럿이거나 없으면 nil 을 돌려주어 엉뚱한 창을 올리지 않는다.
+func resolveAXWindowIndex(savedIndex: Int, savedTitle: String, currentTitles: [String]) -> Int? {
+    if currentTitles.indices.contains(savedIndex), currentTitles[savedIndex] == savedTitle {
+        return savedIndex
+    }
+    let matches = currentTitles.indices.filter { currentTitles[$0] == savedTitle }
+    return matches.count == 1 ? matches[0] : nil
+}
+
+/// 종료·강제 종료 직전에 대상 PID 가 여전히 같은 번들 ID 로 살아 있는지 확인한다(불일치 시 아무 앱에도 보내지 않음).
+func validatedTerminationPID(targetPID: Int32, expectedBundleID: String, runningApps: [RunningAppTarget]) -> Int32? {
+    guard expectedBundleID != finderBundleID else { return nil }
+    guard let match = runningApps.first(where: { $0.pid == targetPID }),
+          !match.isTerminated,
+          match.bundleID == expectedBundleID else {
+        return nil
+    }
+    return match.pid
+}
+
+enum AppContextMenuAction: Equatable {
+    case open
+    case showInFinder
+    case toggleKeepInDock
+    case toggleLoginItem
+    case createFolder
+    case extractFromFolder
+    case showAllWindows
+    case hide
+    case unhide
+    case hideOthers
+    case quit
+    case forceQuit
+}
+
+struct AppContextMenuEntry: Equatable {
+    let title: String
+    let action: AppContextMenuAction
+    let isAlternate: Bool
+    let isChecked: Bool
+    let isEnabled: Bool
+
+    init(_ title: String, action: AppContextMenuAction, isAlternate: Bool = false, isChecked: Bool = false, isEnabled: Bool = true) {
+        self.title = title
+        self.action = action
+        self.isAlternate = isAlternate
+        self.isChecked = isChecked
+        self.isEnabled = isEnabled
+    }
+}
+
+/// 앱 아이콘 우클릭 메뉴의 옵션 하위 메뉴와 실행 제어 항목을 구성한다.
+func appContextMenuSpec(
+    appID: String,
+    isPinned: Bool,
+    inFolder: Bool,
+    isRunning: Bool,
+    isHidden: Bool,
+    hasURL: Bool,
+    configEditable: Bool
+) -> (options: [AppContextMenuEntry], actions: [AppContextMenuEntry]) {
+    var options: [AppContextMenuEntry] = []
+    if inFolder {
+        options.append(AppContextMenuEntry("폴더에서 빼기", action: .extractFromFolder, isEnabled: configEditable))
+    }
+    if canPinApp(appID) {
+        let canToggle = isPinned ? canRemovePinnedApp(appID) : true
+        options.append(AppContextMenuEntry(
+            "Dock 에 유지",
+            action: .toggleKeepInDock,
+            isChecked: isPinned,
+            isEnabled: configEditable && canToggle
+        ))
+    }
+    if hasURL {
+        options.append(AppContextMenuEntry("로그인 시 열기", action: .toggleLoginItem))
+        options.append(AppContextMenuEntry("Finder 에서 보기", action: .showInFinder))
+    }
+    if !inFolder && canPutAppInFolder(appID) {
+        options.append(AppContextMenuEntry("새 폴더에 넣기", action: .createFolder, isEnabled: configEditable))
+    }
+
+    var actions: [AppContextMenuEntry] = []
+    if isRunning {
+        actions.append(AppContextMenuEntry("모든 윈도우 보기", action: .showAllWindows))
+        actions.append(AppContextMenuEntry(isHidden ? "보이기" : "가리기", action: isHidden ? .unhide : .hide))
+        actions.append(AppContextMenuEntry("기타 가리기", action: .hideOthers, isAlternate: true))
+        if appID != finderBundleID {
+            actions.append(AppContextMenuEntry("종료", action: .quit))
+            actions.append(AppContextMenuEntry("강제 종료", action: .forceQuit, isAlternate: true))
+        }
+    } else {
+        actions.append(AppContextMenuEntry("열기", action: .open, isEnabled: hasURL))
+    }
+    return (options, actions)
+}
 
 func canPinApp(_ id: String) -> Bool { !id.isEmpty && !id.hasPrefix("pid:") }
 func canRemovePinnedApp(_ id: String) -> Bool { !unremovableApps.contains(id) }
+/// Finder·휴지통·사용량은 폴더에 넣지 못한다.
+func canPutAppInFolder(_ id: String) -> Bool { canPinApp(id) && !unremovableApps.contains(id) }
 
-/// 고정 앱을 지정한 apps 블록의 특정 앱 앞(nil 이면 끝)으로 옮기거나 새로 고정한다. 중복은 만들지 않는다.
-func movePinnedApp(_ id: String, in blocks: [Block], toBlock targetBlock: Int, before beforeAppID: String? = nil) -> [Block] {
-    guard canPinApp(id), blocks.indices.contains(targetBlock), blocks[targetBlock].type == .apps else { return blocks }
-    if beforeAppID == id, (blocks[targetBlock].apps ?? []).contains(id) { return blocks }
+enum PinnedTarget: Equatable, Sendable {
+    case app(String)
+    case folder(index: Int, firstAppID: String?)
+}
+
+/// 폴더에서 앱이 빠져 남은 개수를 검사한다(미설치 앱도 설정에 적힌 대로 센다).
+/// 0개면 없애고(nil), 1개면 폴더를 풀어 그 앱(.app)을 돌려준다.
+func dissolvedFolderItem(_ folder: AppFolder) -> PinnedItem? {
+    switch folder.apps.count {
+    case 0: nil
+    case 1: .app(folder.apps[0])
+    default: .folder(folder)
+    }
+}
+
+/// 고정 목록 전체(블록 바깥·폴더 안)에서 지정한 앱을 빼고, 줄어든 폴더가 1개면 풀고 0개면 없앤다.
+private func removeAppEverywhere(_ id: String, from blocks: [Block]) -> [Block] {
     var next = blocks
     for i in next.indices where next[i].type == .apps {
-        next[i].apps?.removeAll { $0 == id }
+        guard let items = next[i].apps else { continue }
+        var updated: [PinnedItem] = []
+        for item in items {
+            switch item {
+            case .app(let appID):
+                if appID != id { updated.append(item) }
+            case .folder(var folder):
+                if folder.apps.contains(id) {
+                    folder.apps.removeAll { $0 == id }
+                    if let replacement = dissolvedFolderItem(folder) {
+                        updated.append(replacement)
+                    }
+                } else {
+                    updated.append(item)
+                }
+            }
+        }
+        next[i].apps = updated
     }
-    var apps = next[targetBlock].apps ?? []
-    let insertAt = beforeAppID.flatMap { apps.firstIndex(of: $0) } ?? apps.count
-    apps.insert(id, at: insertAt)
-    next[targetBlock].apps = apps
     return next
 }
 
-/// 앱을 고정한다. 이미 어느 apps 블록에 있으면 중복 추가하지 않고, 위치가 지정된 경우에만 옮긴다.
-func pinApp(_ id: String, into blocks: [Block], blockIndex: Int? = nil, before beforeAppID: String? = nil) -> [Block] {
-    guard canPinApp(id) else { return blocks }
-    let alreadyPinned = blocks.contains { $0.type == .apps && ($0.apps ?? []).contains(id) }
-    if alreadyPinned {
-        guard let target = blockIndex else { return blocks }
-        return movePinnedApp(id, in: blocks, toBlock: target, before: beforeAppID)
+func resolvePinnedTargetIndex(_ target: PinnedTarget, in items: [PinnedItem]) -> Int? {
+    switch target {
+    case .app(let id):
+        return items.firstIndex {
+            if case .app(let a) = $0 { return a == id }
+            return false
+        }
+    case .folder(let index, let firstAppID):
+        if items.indices.contains(index), case .folder(let f) = items[index] {
+            if firstAppID == nil || f.apps.first == firstAppID || (firstAppID.map(f.apps.contains) ?? false) {
+                return index
+            }
+        }
+        if let firstAppID {
+            if let found = items.firstIndex(where: {
+                if case .folder(let f) = $0 { return f.apps.contains(firstAppID) }
+                return false
+            }) {
+                return found
+            }
+            return nil
+        }
+        if items.indices.contains(index), case .folder = items[index] {
+            return index
+        }
+        return nil
     }
-    if let target = blockIndex, blocks.indices.contains(target), blocks[target].type == .apps {
-        return movePinnedApp(id, in: blocks, toBlock: target, before: beforeAppID)
-    }
-    if let firstApps = blocks.firstIndex(where: { $0.type == .apps }) {
-        return movePinnedApp(id, in: blocks, toBlock: firstApps, before: beforeAppID)
-    }
-    return [Block(type: .apps, apps: [id])] + blocks
 }
 
-/// 고정 앱을 해제한다. Finder 는 삭제하지 않는다.
+/// 고정 항목(앱 또는 폴더)을 지정한 apps 블록의 특정 항목 앞(nil 이면 끝)으로 옮긴다.
+func movePinnedItem(_ source: PinnedTarget, in blocks: [Block], fromBlock sourceBlock: Int? = nil, toBlock targetBlock: Int, before beforeTarget: PinnedTarget? = nil) -> [Block] {
+    guard blocks.indices.contains(targetBlock), blocks[targetBlock].type == .apps else { return blocks }
+    switch source {
+    case .app(let id):
+        guard canPinApp(id) else { return blocks }
+        if beforeTarget == .app(id), (blocks[targetBlock].apps ?? []).contains(.app(id)) { return blocks }
+        var effectiveBefore = beforeTarget
+        if let beforeTarget, case .folder = beforeTarget,
+           let targetItems = blocks[targetBlock].apps,
+           let beforeIdx = resolvePinnedTargetIndex(beforeTarget, in: targetItems),
+           case .folder(let targetFolder) = targetItems[beforeIdx],
+           targetFolder.apps.contains(id) {
+            let remaining = targetFolder.apps.filter { $0 != id }
+            if remaining.count >= 2 {
+                effectiveBefore = .folder(index: beforeIdx, firstAppID: remaining.first)
+            } else if let sole = remaining.first {
+                effectiveBefore = .app(sole)
+            } else if beforeIdx + 1 < targetItems.count {
+                switch targetItems[beforeIdx + 1] {
+                case .app(let nextID): effectiveBefore = .app(nextID)
+                case .folder(let nextF): effectiveBefore = .folder(index: beforeIdx + 1, firstAppID: nextF.apps.first)
+                }
+            } else {
+                effectiveBefore = nil
+            }
+        }
+        var next = removeAppEverywhere(id, from: blocks)
+        var items = next[targetBlock].apps ?? []
+        let insertAt = effectiveBefore.flatMap { resolvePinnedTargetIndex($0, in: items) } ?? items.count
+        items.insert(.app(id), at: insertAt)
+        next[targetBlock].apps = items
+        return next
+    case .folder(let srcIdx, let firstAppID):
+        let resolvedSrcBlock: Int? = if let sourceBlock {
+            (blocks.indices.contains(sourceBlock)
+             && blocks[sourceBlock].type == .apps
+             && resolvePinnedTargetIndex(.folder(index: srcIdx, firstAppID: firstAppID), in: blocks[sourceBlock].apps ?? []) != nil)
+                ? sourceBlock : nil
+        } else {
+            blocks.indices.first(where: { b in
+                blocks[b].type == .apps && resolvePinnedTargetIndex(.folder(index: srcIdx, firstAppID: firstAppID), in: blocks[b].apps ?? []) != nil
+            })
+        }
+        guard let srcBlock = resolvedSrcBlock,
+        let resolvedSrc = resolvePinnedTargetIndex(.folder(index: srcIdx, firstAppID: firstAppID), in: blocks[srcBlock].apps ?? []),
+        case .folder(let folder) = blocks[srcBlock].apps?[resolvedSrc] else {
+            return blocks
+        }
+        if srcBlock == targetBlock,
+           let beforeTarget,
+           resolvePinnedTargetIndex(beforeTarget, in: blocks[targetBlock].apps ?? []) == resolvedSrc {
+            return blocks
+        }
+        var next = blocks
+        next[srcBlock].apps?.remove(at: resolvedSrc)
+        var items = next[targetBlock].apps ?? []
+        let insertAt = beforeTarget.flatMap { resolvePinnedTargetIndex($0, in: items) } ?? items.count
+        items.insert(.folder(folder), at: insertAt)
+        next[targetBlock].apps = items
+        return next
+    }
+}
+
+/// 고정 앱을 지정한 apps 블록의 특정 앱 앞(nil 이면 끝)으로 옮기거나 새로 고정한다. 중복은 만들지 않는다.
+func movePinnedApp(_ id: String, in blocks: [Block], toBlock targetBlock: Int, before beforeAppID: String? = nil) -> [Block] {
+    movePinnedItem(.app(id), in: blocks, toBlock: targetBlock, before: beforeAppID.map(PinnedTarget.app))
+}
+
+/// 앱을 고정한다. 이미 어느 apps 블록(또는 폴더 안)에 있으면 중복 추가하지 않고, 위치가 지정된 경우에만 옮긴다.
+func pinApp(_ id: String, into blocks: [Block], blockIndex: Int? = nil, before beforeAppID: String? = nil) -> [Block] {
+    pinAppToTarget(id, into: blocks, blockIndex: blockIndex, before: beforeAppID.map(PinnedTarget.app))
+}
+
+func pinAppToTarget(_ id: String, into blocks: [Block], blockIndex: Int? = nil, before beforeTarget: PinnedTarget? = nil) -> [Block] {
+    guard canPinApp(id) else { return blocks }
+    let alreadyPinned = allPinnedAppIDs(in: blocks).contains(id)
+    if alreadyPinned {
+        guard let target = blockIndex else { return blocks }
+        return movePinnedItem(.app(id), in: blocks, toBlock: target, before: beforeTarget)
+    }
+    if let target = blockIndex, blocks.indices.contains(target), blocks[target].type == .apps {
+        return movePinnedItem(.app(id), in: blocks, toBlock: target, before: beforeTarget)
+    }
+    if let firstApps = blocks.firstIndex(where: { $0.type == .apps }) {
+        return movePinnedItem(.app(id), in: blocks, toBlock: firstApps, before: beforeTarget)
+    }
+    return [Block(type: .apps, apps: [.app(id)])] + blocks
+}
+
+/// 고정 앱을 해제한다(폴더 안에 있으면 폴더에서 빼고 1개 남으면 폴더를 풀며 0개면 폴더를 없앤다). Finder 는 삭제하지 않는다.
 func removePinnedApp(_ id: String, from blocks: [Block]) -> [Block] {
     guard canRemovePinnedApp(id) else { return blocks }
-    var next = blocks
-    for i in next.indices where next[i].type == .apps {
-        next[i].apps?.removeAll { $0 == id }
+    return removeAppEverywhere(id, from: blocks)
+}
+
+/// 앱을 다른 아이콘이나 폴더 "위"에 놓아 새 폴더를 만들거나 기존 폴더에 넣는다.
+/// 바깥이나 다른 폴더에 있던 같은 앱은 빠져서 고정 목록 전체에 한 번만 남는다.
+func putAppInFolder(_ id: String, into blocks: [Block], blockIndex: Int, target: PinnedTarget) -> [Block] {
+    guard canPutAppInFolder(id), blocks.indices.contains(blockIndex), blocks[blockIndex].type == .apps else { return blocks }
+    switch target {
+    case .app(let targetAppID):
+        guard targetAppID != id, canPutAppInFolder(targetAppID) else { return blocks }
+        guard (blocks[blockIndex].apps ?? []).contains(.app(targetAppID)) else { return blocks }
+        var next = removeAppEverywhere(id, from: blocks)
+        guard var items = next[blockIndex].apps,
+              let idx = items.firstIndex(of: .app(targetAppID)) else { return blocks }
+        items[idx] = .folder(AppFolder(name: AppFolder.defaultName, apps: [targetAppID, id]))
+        next[blockIndex].apps = items
+        return next
+    case .folder(let folderIdx, let firstAppID):
+        guard let initialItems = blocks[blockIndex].apps,
+              let origIdx = resolvePinnedTargetIndex(.folder(index: folderIdx, firstAppID: firstAppID), in: initialItems),
+              case .folder(let origFolder) = initialItems[origIdx] else { return blocks }
+        if origFolder.apps.contains(id) { return blocks }
+        let anchorAppID = origFolder.apps.first
+        var next = removeAppEverywhere(id, from: blocks)
+        guard var items = next[blockIndex].apps,
+              let newIdx = resolvePinnedTargetIndex(.folder(index: min(origIdx, max(0, items.count - 1)), firstAppID: anchorAppID), in: items),
+              case .folder(var targetFolder) = items[newIdx] else { return blocks }
+        targetFolder.apps.append(id)
+        items[newIdx] = .folder(targetFolder)
+        next[blockIndex].apps = items
+        return next
     }
+}
+
+/// 오른쪽 클릭 "새 폴더에 넣기": 선택한 앱 자리(없으면 첫 apps 블록 끝)에 새 폴더를 만든다.
+func createNewFolder(with appID: String, in blocks: [Block]) -> [Block] {
+    guard canPutAppInFolder(appID) else { return blocks }
+    for b in blocks.indices where blocks[b].type == .apps {
+        if let idx = (blocks[b].apps ?? []).firstIndex(of: .app(appID)) {
+            var next = blocks
+            next[b].apps?[idx] = .folder(AppFolder(name: AppFolder.defaultName, apps: [appID]))
+            return next
+        }
+    }
+    var next = removeAppEverywhere(appID, from: blocks)
+    let folderItem = PinnedItem.folder(AppFolder(name: AppFolder.defaultName, apps: [appID]))
+    if let firstApps = next.firstIndex(where: { $0.type == .apps }) {
+        var items = next[firstApps].apps ?? []
+        items.append(folderItem)
+        next[firstApps].apps = items
+        return next
+    }
+    return [Block(type: .apps, apps: [folderItem])] + next
+}
+
+/// 폴더 안 앱을 바깥(폴더 바로 뒤)으로 빼고, 남은 앱이 1개면 폴더를 풀고 0개면 폴더를 없앤다.
+func extractAppFromFolder(_ appID: String, in blocks: [Block]) -> [Block] {
+    guard canPinApp(appID) else { return blocks }
+    var next = blocks
+    for b in next.indices where next[b].type == .apps {
+        guard var items = next[b].apps else { continue }
+        for idx in items.indices {
+            guard case .folder(var folder) = items[idx], folder.apps.contains(appID) else { continue }
+            folder.apps.removeAll { $0 == appID }
+            if let kept = dissolvedFolderItem(folder) {
+                items[idx] = kept
+                items.insert(.app(appID), at: idx + 1)
+            } else {
+                items[idx] = .app(appID)
+            }
+            next[b].apps = items
+            return next
+        }
+    }
+    return blocks
+}
+
+/// 폴더 안 앱들의 순서를 바꾼다.
+func reorderAppInFolder(_ appID: String, before beforeAppID: String?, in blocks: [Block], blockIndex: Int, target: PinnedTarget) -> [Block] {
+    guard blocks.indices.contains(blockIndex), blocks[blockIndex].type == .apps,
+          var items = blocks[blockIndex].apps,
+          let idx = resolvePinnedTargetIndex(target, in: items),
+          case .folder(var folder) = items[idx],
+          folder.apps.contains(appID) else { return blocks }
+    if beforeAppID == appID { return blocks }
+    folder.apps.removeAll { $0 == appID }
+    let insertAt = beforeAppID.flatMap { folder.apps.firstIndex(of: $0) } ?? folder.apps.count
+    folder.apps.insert(appID, at: insertAt)
+    items[idx] = .folder(folder)
+    var next = blocks
+    next[blockIndex].apps = items
+    return next
+}
+
+/// 폴더 이름을 바꾼다(빈 문자열이면 기본값 "폴더"). 모르는 키(extraFields)와 앱 목록은 그대로 지킨다.
+func renameFolder(to newName: String, in blocks: [Block], blockIndex: Int, target: PinnedTarget) -> [Block] {
+    guard blocks.indices.contains(blockIndex), blocks[blockIndex].type == .apps,
+          var items = blocks[blockIndex].apps,
+          let idx = resolvePinnedTargetIndex(target, in: items),
+          case .folder(var folder) = items[idx] else { return blocks }
+    let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+    folder.name = trimmed.isEmpty ? AppFolder.defaultName : trimmed
+    items[idx] = .folder(folder)
+    var next = blocks
+    next[blockIndex].apps = items
     return next
 }
 
 enum DockDropResult: Equatable {
     case move(blockIndex: Int, beforeAppID: String?)
+    case moveBeforeTarget(blockIndex: Int, before: PinnedTarget)
+    case onto(blockIndex: Int, target: PinnedTarget)
     case remove
     case cancel
 }
 
 struct AppsBlockDropArea: Equatable {
     struct IconSlot: Equatable {
-        let appID: String
+        let target: PinnedTarget
         let midX: CGFloat
+        var midY: CGFloat
+        var length: CGFloat
+        var acceptsFolderDrop: Bool
+
+        var appID: String? {
+            if case .app(let id) = target { return id }
+            return nil
+        }
+
+        init(appID: String, midX: CGFloat, midY: CGFloat = 0, length: CGFloat = 0, acceptsFolderDrop: Bool? = nil) {
+            self.target = .app(appID)
+            self.midX = midX
+            self.midY = midY
+            self.length = length
+            self.acceptsFolderDrop = acceptsFolderDrop ?? canPutAppInFolder(appID)
+        }
+
+        init(target: PinnedTarget, midX: CGFloat, midY: CGFloat, length: CGFloat, acceptsFolderDrop: Bool = true) {
+            self.target = target
+            self.midX = midX
+            self.midY = midY
+            self.length = length
+            self.acceptsFolderDrop = acceptsFolderDrop
+        }
     }
     let blockIndex: Int
     let frame: CGRect
@@ -254,36 +950,645 @@ func isDragStart(from start: CGPoint, to current: CGPoint, threshold: CGFloat = 
     hypot(current.x - start.x, current.y - start.y) >= threshold
 }
 
-/// 끌기 끝 지점(화면 좌표)으로 이동·삭제·취소를 판정한다.
-func classifyDrop(point: CGPoint, barFrame: CGRect, appsBlocks: [AppsBlockDropArea],
-                  removable: Bool, removeThreshold: CGFloat = 60) -> DockDropResult {
-    for block in appsBlocks where block.frame.insetBy(dx: -10, dy: -18).contains(point) {
-        let beforeAppID = block.icons.first(where: { $0.midX >= point.x })?.appID
-        return .move(blockIndex: block.blockIndex, beforeAppID: beforeAppID)
+/// 포인터가 대상 아이콘의 가운데 50% 안인지 판정한다.
+func isInsideIconCenterHalf(coord: CGFloat, mid: CGFloat, length: CGFloat) -> Bool {
+    guard length > 0 else { return false }
+    return abs(coord - mid) <= length * 0.25
+}
+
+/// 막대가 붙은 가장자리의 반대쪽(화면 안쪽)으로 문턱 이상 끌어냈는지 판정한다.
+func isPastRemoveThreshold(point: CGPoint, barFrame: CGRect, position: DockPosition, threshold: CGFloat = 60) -> Bool {
+    switch position {
+    case .bottom: point.y > barFrame.maxY + threshold
+    case .top: point.y < barFrame.minY - threshold
+    case .left: point.x > barFrame.maxX + threshold
+    case .right: point.x < barFrame.minX - threshold
     }
-    if removable && point.y > barFrame.maxY + removeThreshold {
+}
+
+/// 끌기 끝 지점(화면 좌표)으로 폴더 넣기("위": 가운데 50%)·순서 이동("사이")·삭제·취소를 판정한다.
+/// 가로 배치는 왼쪽→오른쪽(midX 증가), 세로 배치는 위→아래(화면 좌표 midY 감소) 순서로 슬롯을 고른다.
+func classifyDrop(point: CGPoint, barFrame: CGRect, appsBlocks: [AppsBlockDropArea],
+                  removable: Bool, position: DockPosition = .bottom,
+                  canFolderDrop: Bool = true,
+                  removeThreshold: CGFloat = 60) -> DockDropResult {
+    let dx: CGFloat = position.isVertical ? -18 : -10
+    let dy: CGFloat = position.isVertical ? -10 : -18
+    for block in appsBlocks where block.frame.insetBy(dx: dx, dy: dy).contains(point) {
+        if canFolderDrop {
+            for slot in block.icons where slot.acceptsFolderDrop {
+                let inCenter = position.isVertical
+                    ? isInsideIconCenterHalf(coord: point.y, mid: slot.midY, length: slot.length)
+                    : isInsideIconCenterHalf(coord: point.x, mid: slot.midX, length: slot.length)
+                if inCenter {
+                    return .onto(blockIndex: block.blockIndex, target: slot.target)
+                }
+            }
+        }
+        let nextSlot: AppsBlockDropArea.IconSlot? = if position.isVertical {
+            block.icons.first(where: { $0.midY <= point.y })
+        } else {
+            block.icons.first(where: { $0.midX >= point.x })
+        }
+        guard let nextSlot else {
+            return .move(blockIndex: block.blockIndex, beforeAppID: nil)
+        }
+        if case .app(let appID) = nextSlot.target {
+            return .move(blockIndex: block.blockIndex, beforeAppID: appID)
+        }
+        return .moveBeforeTarget(blockIndex: block.blockIndex, before: nextSlot.target)
+    }
+    if removable && isPastRemoveThreshold(point: point, barFrame: barFrame, position: position, threshold: removeThreshold) {
         return .remove
     }
     return .cancel
 }
 
-// MARK: 배치
-
-struct SystemDock {
-    var atBottom = true
-    var autohide = false
-    var tileSize: CGFloat = 64
+struct StickyOntoTarget: Equatable {
+    let blockIndex: Int
+    let target: PinnedTarget
+    let coord: CGFloat
+    let length: CGFloat
 }
 
-/// 원래 Dock 위, 가로 가운데. 대체 모드에서는 화면 맨 아래(원래 Dock 자리)에 놓는다.
-/// 자동으로 숨는 Dock 은 visibleFrame 에 안 잡히므로 나타날 자리를 비워 둔다.
-func barOrigin(size: CGSize, screen: CGRect, visible: CGRect, dock: SystemDock, replaceSystemDock: Bool = false) -> CGPoint {
-    if replaceSystemDock {
-        return CGPoint(x: screen.midX - size.width / 2, y: screen.minY + 8)
+/// 빈칸(placeholder)이 열리며 아이콘이 밀려도 폴더 놓기("위") 판정이 튕기지 않도록
+/// 기준 배치(빈칸 없는 자리)와 현재 보이는 배치를 함께 써서 판정한다.
+func classifyDropWithBaseline(
+    point: CGPoint,
+    barFrame: CGRect,
+    baselineBlocks: [AppsBlockDropArea],
+    liveBlocks: [AppsBlockDropArea]? = nil,
+    stickyOnto: StickyOntoTarget? = nil,
+    removable: Bool,
+    position: DockPosition = .bottom,
+    canFolderDrop: Bool = true,
+    removeThreshold: CGFloat = 60
+) -> (result: DockDropResult, stickyOnto: StickyOntoTarget?) {
+    let dx: CGFloat = position.isVertical ? -18 : -10
+    let dy: CGFloat = position.isVertical ? -10 : -18
+    let pointCoord = position.isVertical ? point.y : point.x
+
+    if canFolderDrop, let sticky = stickyOnto,
+       let block = baselineBlocks.first(where: { $0.blockIndex == sticky.blockIndex }),
+       block.frame.insetBy(dx: dx, dy: dy).contains(point) {
+        let inSticky = isInsideIconCenterHalf(coord: pointCoord, mid: sticky.coord, length: sticky.length)
+        let inBaselineSlot = block.icons.first(where: { $0.target == sticky.target && $0.acceptsFolderDrop }).map { slot in
+            isInsideIconCenterHalf(coord: pointCoord, mid: position.isVertical ? slot.midY : slot.midX, length: slot.length)
+        } ?? false
+        if inSticky || inBaselineSlot {
+            return (.onto(blockIndex: sticky.blockIndex, target: sticky.target), sticky)
+        }
     }
-    var reserved = visible.minY - screen.minY
-    if dock.atBottom && dock.autohide { reserved = max(reserved, dock.tileSize + 24) }
-    return CGPoint(x: visible.midX - size.width / 2, y: screen.minY + reserved + 8)
+
+    let baselineResult = classifyDrop(point: point, barFrame: barFrame, appsBlocks: baselineBlocks,
+                                      removable: removable, position: position,
+                                      canFolderDrop: canFolderDrop, removeThreshold: removeThreshold)
+    if case .onto(let blockIndex, let target) = baselineResult,
+       let block = baselineBlocks.first(where: { $0.blockIndex == blockIndex }),
+       let slot = block.icons.first(where: { $0.target == target }) {
+        let mid = position.isVertical ? slot.midY : slot.midX
+        return (baselineResult, StickyOntoTarget(blockIndex: blockIndex, target: target, coord: mid, length: slot.length))
+    }
+
+    if canFolderDrop, let liveBlocks {
+        for block in liveBlocks where block.frame.insetBy(dx: dx, dy: dy).contains(point) {
+            for slot in block.icons where slot.acceptsFolderDrop {
+                let mid = position.isVertical ? slot.midY : slot.midX
+                if isInsideIconCenterHalf(coord: pointCoord, mid: mid, length: slot.length) {
+                    return (.onto(blockIndex: block.blockIndex, target: slot.target),
+                            StickyOntoTarget(blockIndex: block.blockIndex, target: slot.target, coord: mid, length: slot.length))
+                }
+            }
+        }
+    }
+
+    return (baselineResult, nil)
+}
+
+// MARK: 폴더 펼친 판 배치·모션
+
+let folderGridColumns = 5
+
+struct DockMotion: Equatable, Sendable {
+    let reduceMotion: Bool
+
+    var isEnabled: Bool { !reduceMotion }
+    var dragShiftDuration: TimeInterval { reduceMotion ? 0 : 0.16 }
+    var popupOpenDuration: TimeInterval { reduceMotion ? 0 : 0.18 }
+    var popupCloseDuration: TimeInterval { reduceMotion ? 0 : 0.13 }
+    var coldLaunchBounceDuration: TimeInterval { reduceMotion ? 0 : 0.52 }
+    var runningBounceDuration: TimeInterval { reduceMotion ? 0 : 0.24 }
+    var positionExitDuration: TimeInterval { reduceMotion ? 0 : 0.09 }
+    var positionEnterDuration: TimeInterval { reduceMotion ? 0 : 0.18 }
+    var sizeTransitionDuration: TimeInterval { reduceMotion ? 0 : 0.16 }
+    var drawerOpenCloseDuration: TimeInterval { reduceMotion ? 0 : 0.20 }
+    var drawerPageSlideDuration: TimeInterval { reduceMotion ? 0 : 0.24 }
+    var drawerDragShiftDuration: TimeInterval { reduceMotion ? 0 : 0.16 }
+}
+
+struct FolderPanelLayout: Equatable {
+    let columns: Int
+    let rows: Int
+    let contentHeight: CGFloat
+    let viewportHeight: CGFloat
+    let isScrollable: Bool
+    let frame: CGRect
+}
+
+func inwardBounceVector(for position: DockPosition, amplitude: CGFloat, isFlipped: Bool = false) -> CGVector {
+    switch position {
+    case .bottom: CGVector(dx: 0, dy: isFlipped ? -amplitude : amplitude)
+    case .top: CGVector(dx: 0, dy: isFlipped ? amplitude : -amplitude)
+    case .left: CGVector(dx: amplitude, dy: 0)
+    case .right: CGVector(dx: -amplitude, dy: 0)
+    }
+}
+
+func edgeOffsetRect(_ frame: CGRect, toward position: DockPosition, distance: CGFloat) -> CGRect {
+    switch position {
+    case .bottom: frame.offsetBy(dx: 0, dy: -distance)
+    case .top: frame.offsetBy(dx: 0, dy: distance)
+    case .left: frame.offsetBy(dx: -distance, dy: 0)
+    case .right: frame.offsetBy(dx: distance, dy: 0)
+    }
+}
+
+// MARK: 앱 서랍 (전체 화면 격자 · 검색 · 정리 · drawer.json)
+
+struct DrawerAppInfo: Equatable, Sendable {
+    let bundleID: String
+    let name: String
+    let searchTerms: [String]
+    let url: URL
+
+    init(bundleID: String, name: String, searchTerms: [String]? = nil, url: URL) {
+        self.bundleID = bundleID
+        self.name = name
+        if let searchTerms {
+            self.searchTerms = searchTerms
+        } else {
+            let stem = url.deletingPathExtension().lastPathComponent
+            self.searchTerms = stem.caseInsensitiveCompare(name) == .orderedSame ? [name] : [name, stem]
+        }
+        self.url = url
+    }
+}
+
+func defaultDrawerSearchRoots(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> [URL] {
+    [
+        URL(fileURLWithPath: "/Applications"),
+        URL(fileURLWithPath: "/System/Applications"),
+        homeDirectory.appendingPathComponent("Applications"),
+    ]
+}
+
+/// 지정한 루트 폴더와 그 바로 아래(1단계) 하위 폴더에서 .app 을 수집한다. 같은 번들 ID 는 첫 항목만 남긴다.
+func discoverDrawerApps(roots: [URL],
+                        inspectBundle: (URL) -> (bundleID: String, name: String, rawName: String)?) -> [DrawerAppInfo] {
+    let fm = FileManager.default
+    var seen = Set<String>()
+    var found: [DrawerAppInfo] = []
+
+    func collectApp(at url: URL) {
+        guard let info = inspectBundle(url), !info.bundleID.isEmpty, seen.insert(info.bundleID).inserted else { return }
+        var terms = [info.name]
+        if info.rawName.caseInsensitiveCompare(info.name) != .orderedSame {
+            terms.append(info.rawName)
+        }
+        found.append(DrawerAppInfo(bundleID: info.bundleID, name: info.name, searchTerms: terms, url: url))
+    }
+
+    for root in roots {
+        guard let entries = try? fm.contentsOfDirectory(at: root,
+                                                        includingPropertiesForKeys: [.isDirectoryKey],
+                                                        options: [.skipsHiddenFiles]) else { continue }
+        let sortedEntries = entries.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        var subdirs: [URL] = []
+        for entry in sortedEntries {
+            if entry.pathExtension.lowercased() == "app" {
+                collectApp(at: entry)
+            } else if (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                subdirs.append(entry)
+            }
+        }
+        for sub in subdirs {
+            guard let children = try? fm.contentsOfDirectory(at: sub,
+                                                             includingPropertiesForKeys: nil,
+                                                             options: [.skipsHiddenFiles]) else { continue }
+            let sortedChildren = children.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            for child in sortedChildren where child.pathExtension.lowercased() == "app" {
+                collectApp(at: child)
+            }
+        }
+    }
+
+    return found.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+}
+
+func discoverDrawerApps(roots: [URL] = defaultDrawerSearchRoots()) -> [DrawerAppInfo] {
+    discoverDrawerApps(roots: roots) { url in
+        guard let bundle = Bundle(url: url),
+              let bid = bundle.bundleIdentifier, !bid.isEmpty else { return nil }
+        let rawStem = url.deletingPathExtension().lastPathComponent
+        var display = FileManager.default.displayName(atPath: url.path)
+        if display.lowercased().hasSuffix(".app") {
+            display = String(display.dropLast(4))
+        }
+        if display.isEmpty { display = rawStem }
+        return (bid, display, rawStem)
+    }
+}
+
+struct DrawerConfig: Codable, Equatable, Sendable {
+    var items: [PinnedItem] = []
+
+    /// 파일이 없으면 nil 을 돌려주고, 깨진 파일은 덮어쓰지 않고 오류를 던진다.
+    static func load(from url: URL) throws -> DrawerConfig? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let data = try Data(contentsOf: url)
+        return try JSONDecoder().decode(DrawerConfig.self, from: data)
+    }
+
+    /// 기존 파일이 있을 때 먼저 해석해 깨진 파일이면 덮어쓰지 않고 중단한다. 최상위 모르는 키는 보존한다.
+    static func save(items: [PinnedItem], to url: URL) throws {
+        var raw: [String: Any] = [:]
+        if FileManager.default.fileExists(atPath: url.path) {
+            let existingData = try Data(contentsOf: url)
+            _ = try JSONDecoder().decode(DrawerConfig.self, from: existingData)
+            guard let existingObj = try JSONSerialization.jsonObject(with: existingData) as? [String: Any] else {
+                throw Failure("서랍 설정 최상위가 JSON 객체가 아닙니다.")
+            }
+            raw = existingObj
+        }
+        let encodedItems = try JSONEncoder().encode(items)
+        raw["items"] = try JSONSerialization.jsonObject(with: encodedItems)
+        let out = try JSONSerialization.data(withJSONObject: raw, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try out.write(to: url, options: .atomic)
+    }
+}
+
+/// 저장된 서랍 순서와 현재 설치된 앱 목록을 맞춘다.
+/// 빠진 앱은 걸러내고(폴더에 1개 남으면 폴더 해제, 0개면 제거), 새로 설치된 앱은 끝에 붙인다.
+func reconciledDrawerItems(saved: [PinnedItem], discoveredIDs: [String]) -> [PinnedItem] {
+    let available = Set(discoveredIDs)
+    var placed = Set<String>()
+    var result: [PinnedItem] = []
+
+    for item in saved {
+        switch item {
+        case .app(let id):
+            if available.contains(id), placed.insert(id).inserted {
+                result.append(.app(id))
+            }
+        case .folder(var folder):
+            folder.apps = folder.apps.filter { available.contains($0) && placed.insert($0).inserted }
+            if let resolved = dissolvedFolderItem(folder) {
+                result.append(resolved)
+            }
+        }
+    }
+
+    for id in discoveredIDs where placed.insert(id).inserted {
+        result.append(.app(id))
+    }
+    return result
+}
+
+struct DrawerGridMetrics: Equatable, Sendable {
+    static let maxColumns = 7
+    static let maxRows = 5
+
+    let columns: Int
+    let rows: Int
+    let cellSize: CGSize
+    let gridOrigin: CGPoint
+    let gridSize: CGSize
+
+    var pageCapacity: Int { columns * rows }
+}
+
+/// 기본 7열 × 5행이며, 화면이 작으면 들어갈 수 있도록 열·행 수를 줄인다.
+func drawerGridMetrics(screenSize: CGSize,
+                       topInset: CGFloat = 108,
+                       bottomInset: CGFloat = 112,
+                       sideInset: CGFloat = 72) -> DrawerGridMetrics {
+    let minCellW: CGFloat = 132
+    let minCellH: CGFloat = 118
+    let usableW = max(minCellW * 3, screenSize.width - sideInset * 2)
+    let usableH = max(minCellH * 2, screenSize.height - topInset - bottomInset)
+
+    let columns = min(DrawerGridMetrics.maxColumns, max(3, Int((usableW / minCellW).rounded(.down))))
+    let rows = min(DrawerGridMetrics.maxRows, max(2, Int((usableH / minCellH).rounded(.down))))
+
+    let maxGridW = min(usableW, CGFloat(columns) * 168)
+    let maxGridH = min(usableH, CGFloat(rows) * 146)
+    let cellW = (maxGridW / CGFloat(columns)).rounded(.down)
+    let cellH = (maxGridH / CGFloat(rows)).rounded(.down)
+    let gridW = cellW * CGFloat(columns)
+    let gridH = cellH * CGFloat(rows)
+    let originX = ((screenSize.width - gridW) / 2).rounded()
+    let originY = (topInset + (usableH - gridH) / 2).rounded()
+
+    return DrawerGridMetrics(
+        columns: columns,
+        rows: rows,
+        cellSize: CGSize(width: cellW, height: cellH),
+        gridOrigin: CGPoint(x: originX, y: originY),
+        gridSize: CGSize(width: gridW, height: gridH)
+    )
+}
+
+/// flipped 좌표계(원점 왼쪽 위) 기준 한 쪽 안 슬롯의 셀 사각형.
+func drawerCellFrame(slotIndex: Int, metrics: DrawerGridMetrics) -> CGRect {
+    let col = slotIndex % metrics.columns
+    let row = slotIndex / metrics.columns
+    return CGRect(
+        x: metrics.gridOrigin.x + CGFloat(col) * metrics.cellSize.width,
+        y: metrics.gridOrigin.y + CGFloat(row) * metrics.cellSize.height,
+        width: metrics.cellSize.width,
+        height: metrics.cellSize.height
+    )
+}
+
+/// 항목을 한 쪽 용량(열 × 행) 단위로 나눈다. 비어 있어도 빈 첫 쪽 1개는 유지한다.
+func paginateDrawerItems<T>(_ items: [T], pageCapacity: Int) -> [[T]] {
+    let cap = max(1, pageCapacity)
+    guard !items.isEmpty else { return [[]] }
+    var pages: [[T]] = []
+    var index = 0
+    while index < items.count {
+        let end = min(items.count, index + cap)
+        pages.append(Array(items[index..<end]))
+        index = end
+    }
+    return pages
+}
+
+/// 검색어 부분 일치(대소문자·발음 구별 기호 무시). 서랍 배치 순서를 유지하며 폴더 안 앱도 함께 검색한다.
+func filterDrawerApps(items: [PinnedItem], catalog: [String: DrawerAppInfo], query: String) -> [DrawerAppInfo] {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return [] }
+    var orderedIDs: [String] = []
+    for item in items {
+        switch item {
+        case .app(let id): orderedIDs.append(id)
+        case .folder(let folder): orderedIDs.append(contentsOf: folder.apps)
+        }
+    }
+    return orderedIDs.compactMap { catalog[$0] }.filter { info in
+        info.searchTerms.contains {
+            $0.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        }
+    }
+}
+
+enum DrawerDropAction: Equatable, Sendable {
+    case reorder(toGlobalIndex: Int)
+    case intoFolder(targetGlobalIndex: Int)
+}
+
+/// 서랍 끌기 중 미리보기 순서(원본 인덱스 배열)를 계산한다.
+func drawerPreviewOrder(totalCount: Int, from sourceIndex: Int, to destIndex: Int) -> [Int] {
+    guard totalCount > 0, (0..<totalCount).contains(sourceIndex) else { return Array(0..<max(0, totalCount)) }
+    var order = Array(0..<totalCount)
+    let moved = order.remove(at: sourceIndex)
+    order.insert(moved, at: min(max(0, destIndex), totalCount - 1))
+    return order
+}
+
+/// 서랍 한 쪽(flipped 좌표)에서 포인터 위치로 아이콘 위(중심 50% 폴더 만들기·넣기)와 사이(순서 이동)를 판정한다.
+/// `visualOrder` 가 주어지면 현재 화면에 비켜나 보이는 자리의 실제 원본 인덱스로 폴더 대상을 고른다.
+func classifyDrawerDrop(flippedPoint: CGPoint,
+                        pageIndex: Int,
+                        pageItemCount: Int,
+                        totalItemCount: Int,
+                        metrics: DrawerGridMetrics,
+                        draggedGlobalIndex: Int,
+                        visualOrder: [Int]? = nil,
+                        iconLength: CGFloat = 64,
+                        canAcceptFolderDrop: (Int) -> Bool) -> DrawerDropAction {
+    let pageStart = pageIndex * metrics.pageCapacity
+    for slot in 0..<pageItemCount {
+        let visualGlobal = pageStart + slot
+        let targetIdx = (visualOrder != nil && visualOrder!.indices.contains(visualGlobal))
+            ? visualOrder![visualGlobal]
+            : visualGlobal
+        let cell = drawerCellFrame(slotIndex: slot, metrics: metrics)
+        let iconCenter = CGPoint(x: cell.midX, y: cell.minY + iconLength / 2 + 12)
+        if targetIdx != draggedGlobalIndex,
+           canAcceptFolderDrop(targetIdx),
+           isInsideIconCenterHalf(coord: flippedPoint.x, mid: iconCenter.x, length: iconLength),
+           isInsideIconCenterHalf(coord: flippedPoint.y, mid: iconCenter.y, length: iconLength) {
+            return .intoFolder(targetGlobalIndex: targetIdx)
+        }
+    }
+
+    for slot in 0..<pageItemCount {
+        let cell = drawerCellFrame(slotIndex: slot, metrics: metrics)
+        if flippedPoint.y < cell.minY {
+            return .reorder(toGlobalIndex: min(totalItemCount - 1, pageStart + slot))
+        }
+        if flippedPoint.y <= cell.maxY && flippedPoint.x < cell.midX {
+            return .reorder(toGlobalIndex: min(totalItemCount - 1, pageStart + slot))
+        }
+    }
+    let endOfPage = min(max(0, totalItemCount - 1), pageStart + max(0, pageItemCount - 1))
+    return .reorder(toGlobalIndex: endOfPage)
+}
+
+func applyDrawerReorder(items: [PinnedItem], from sourceIndex: Int, to destinationIndex: Int) -> [PinnedItem] {
+    guard items.indices.contains(sourceIndex), !items.isEmpty else { return items }
+    let clampedDest = min(max(0, destinationIndex), items.count - 1)
+    guard sourceIndex != clampedDest else { return items }
+    var next = items
+    let moved = next.remove(at: sourceIndex)
+    next.insert(moved, at: clampedDest)
+    return next
+}
+
+/// 서랍에서 앱을 다른 앱이나 폴더 위에 놓아 폴더를 만들거나 추가한다(폴더를 다른 항목 위에 놓는 중첩은 거부).
+func applyDrawerFolderDrop(items: [PinnedItem], draggedIndex: Int, onto targetIndex: Int) -> [PinnedItem] {
+    guard items.indices.contains(draggedIndex),
+          items.indices.contains(targetIndex),
+          draggedIndex != targetIndex,
+          case .app(let draggedID) = items[draggedIndex] else { return items }
+
+    var next = items
+    switch next[targetIndex] {
+    case .app(let targetID):
+        guard targetID != draggedID else { return items }
+        next[targetIndex] = .folder(AppFolder(name: AppFolder.defaultName, apps: [targetID, draggedID]))
+        next.remove(at: draggedIndex)
+        return next
+    case .folder(var folder):
+        if !folder.apps.contains(draggedID) {
+            folder.apps.append(draggedID)
+        }
+        next[targetIndex] = .folder(folder)
+        next.remove(at: draggedIndex)
+        return next
+    }
+}
+
+/// 서랍 폴더에서 앱을 바깥(폴더 바로 뒤)으로 빼고, 1개만 남으면 폴더를 해제한다.
+func extractAppFromDrawerFolder(appID: String, folderIndex: Int, in items: [PinnedItem]) -> [PinnedItem] {
+    guard items.indices.contains(folderIndex),
+          case .folder(var folder) = items[folderIndex],
+          folder.apps.contains(appID) else { return items }
+    var next = items
+    folder.apps.removeAll { $0 == appID }
+    if let kept = dissolvedFolderItem(folder) {
+        next[folderIndex] = kept
+        next.insert(.app(appID), at: folderIndex + 1)
+    } else {
+        next[folderIndex] = .app(appID)
+    }
+    return next
+}
+
+/// 끌기 중 화면 좌·우 끝 문턱에 닿았을 때 넘어갈 쪽 번호(넘어갈 수 없으면 nil).
+func drawerEdgePageTurn(x: CGFloat, screenWidth: CGFloat, currentPage: Int, pageCount: Int, edgeMargin: CGFloat = 56) -> Int? {
+    if x < edgeMargin && currentPage > 0 { return currentPage - 1 }
+    if x > screenWidth - edgeMargin && currentPage + 1 < pageCount { return currentPage + 1 }
+    return nil
+}
+
+/// 펼친 폴더 판의 5열 격자 크기, 화면 높이 60% 초과 시 스크롤 여부, 화면 안쪽 원점을 계산한다.
+func folderPanelLayout(itemCount: Int, screen: CGRect, visible: CGRect,
+                       anchorRect: CGRect, barFrame: CGRect, position: DockPosition,
+                       cellSize: CGSize = CGSize(width: 76, height: 78),
+                       spacing: CGSize = CGSize(width: 10, height: 12),
+                       headerHeight: CGFloat = 46,
+                       padding: CGSize = CGSize(width: 18, height: 16)) -> FolderPanelLayout {
+    let count = max(itemCount, 1)
+    let columns = min(folderGridColumns, count)
+    let rows = (count + folderGridColumns - 1) / folderGridColumns
+    let gridWidth = CGFloat(columns) * cellSize.width + CGFloat(max(0, columns - 1)) * spacing.width
+    let contentHeight = CGFloat(rows) * cellSize.height + CGFloat(max(0, rows - 1)) * spacing.height
+
+    let maxTotalHeight = (screen.height * 0.6).rounded(.down)
+    let chromeHeight = headerHeight + padding.height * 2
+    let idealTotalHeight = chromeHeight + contentHeight
+    let isScrollable = idealTotalHeight > maxTotalHeight
+    let totalHeight = isScrollable ? maxTotalHeight : idealTotalHeight
+    let viewportHeight = max(cellSize.height, totalHeight - chromeHeight)
+    let scrollerExtra: CGFloat = isScrollable ? 10 : 0
+    let totalWidth = max(180, gridWidth + padding.width * 2 + scrollerExtra)
+
+    let gap: CGFloat = 10
+    let edgeMargin: CGFloat = 8
+    var x: CGFloat
+    var y: CGFloat
+    switch position {
+    case .bottom:
+        x = anchorRect.midX - totalWidth / 2
+        y = barFrame.maxY + gap
+    case .top:
+        x = anchorRect.midX - totalWidth / 2
+        y = barFrame.minY - totalHeight - gap
+    case .left:
+        x = barFrame.maxX + gap
+        y = anchorRect.midY - totalHeight / 2
+    case .right:
+        x = barFrame.minX - totalWidth - gap
+        y = anchorRect.midY - totalHeight / 2
+    }
+    x = min(max(x, visible.minX + edgeMargin), max(visible.minX + edgeMargin, visible.maxX - totalWidth - edgeMargin))
+    y = min(max(y, visible.minY + edgeMargin), max(visible.minY + edgeMargin, visible.maxY - totalHeight - edgeMargin))
+
+    return FolderPanelLayout(
+        columns: columns,
+        rows: rows,
+        contentHeight: contentHeight,
+        viewportHeight: viewportHeight,
+        isScrollable: isScrollable,
+        frame: CGRect(x: x.rounded(), y: y.rounded(), width: totalWidth.rounded(), height: totalHeight.rounded())
+    )
+}
+
+// MARK: 배치
+
+struct SystemDock: Equatable {
+    enum Orientation: String, Equatable { case bottom, left, right }
+    var orientation: Orientation = .bottom
+    var autohide = false
+    var tileSize: CGFloat = 64
+
+    var atBottom: Bool {
+        get { orientation == .bottom }
+        set { orientation = newValue ? .bottom : .right }
+    }
+
+    init(orientation: Orientation, autohide: Bool = false, tileSize: CGFloat = 64) {
+        self.orientation = orientation
+        self.autohide = autohide
+        self.tileSize = tileSize
+    }
+
+    init(atBottom: Bool = true, autohide: Bool = false, tileSize: CGFloat = 64) {
+        self.orientation = atBottom ? .bottom : .right
+        self.autohide = autohide
+        self.tileSize = tileSize
+    }
+}
+
+/// 양 끝 여백 8pt 를 뺀 막대의 최대 허용 길이.
+/// 세로 배치에서도 위쪽 메뉴 막대(visible.maxY 위)는 침범하지 않는다.
+func maxBarLength(screen: CGRect, visible: CGRect, position: DockPosition, replaceSystemDock: Bool) -> CGFloat {
+    let span: CGFloat = if position.isVertical {
+        replaceSystemDock ? (visible.maxY - screen.minY) : visible.height
+    } else {
+        replaceSystemDock ? screen.width : visible.width
+    }
+    return max(0, span - 16)
+}
+
+/// 선택한 방향(하·상·좌·우)에 맞춰 막대 원점을 계산한다.
+/// 상단은 메뉴 막대 바로 아래(visible.maxY)에 아래쪽과 같은 8pt 여백을 둔다.
+func barOrigin(size: CGSize, screen: CGRect, visible: CGRect, dock: SystemDock,
+               replaceSystemDock: Bool = false, position: DockPosition = .bottom) -> CGPoint {
+    let margin: CGFloat = 8
+    switch position {
+    case .bottom:
+        if replaceSystemDock {
+            return CGPoint(x: screen.midX - size.width / 2, y: screen.minY + margin)
+        }
+        var reserved = visible.minY - screen.minY
+        if dock.orientation == .bottom && dock.autohide { reserved = max(reserved, dock.tileSize + 24) }
+        return CGPoint(x: visible.midX - size.width / 2, y: screen.minY + reserved + margin)
+    case .top:
+        let centerX = replaceSystemDock ? screen.midX : visible.midX
+        return CGPoint(x: centerX - size.width / 2, y: visible.maxY - size.height - margin)
+    case .left:
+        let minY = replaceSystemDock ? screen.minY : visible.minY
+        let centerY = (minY + visible.maxY - size.height) / 2
+        if replaceSystemDock {
+            return CGPoint(x: screen.minX + margin, y: centerY)
+        }
+        var reserved = visible.minX - screen.minX
+        if dock.orientation == .left && dock.autohide { reserved = max(reserved, dock.tileSize + 24) }
+        return CGPoint(x: screen.minX + reserved + margin, y: centerY)
+    case .right:
+        let minY = replaceSystemDock ? screen.minY : visible.minY
+        let centerY = (minY + visible.maxY - size.height) / 2
+        if replaceSystemDock {
+            return CGPoint(x: screen.maxX - size.width - margin, y: centerY)
+        }
+        var reserved = screen.maxX - visible.maxX
+        if dock.orientation == .right && dock.autohide { reserved = max(reserved, dock.tileSize + 24) }
+        return CGPoint(x: screen.maxX - reserved - size.width - margin, y: centerY)
+    }
+}
+
+/// 팝오버 등이 화면 안쪽으로 열리도록 기준 뷰의 안쪽 모서리를 돌려준다(뷰의 isFlipped 반영).
+func inwardRectEdge(for position: DockPosition, isFlipped: Bool = false) -> CGRectEdge {
+    switch position {
+    case .bottom: isFlipped ? .minYEdge : .maxYEdge
+    case .top: isFlipped ? .maxYEdge : .minYEdge
+    case .left: .maxXEdge
+    case .right: .minXEdge
+    }
 }
 
 // MARK: 원래 Dock 숨기기·복구
@@ -316,12 +1621,51 @@ enum DockSyncAction: Equatable, Sendable {
     case restore
 }
 
+enum DockRestoreOutcome {
+    case noFile
+    case restored
+    case failed(Error)
+}
+
+struct ReloadOutcome: Equatable {
+    var config: Config
+    var configError: String?
+    var syncAction: DockSyncAction
+    var alertMessage: String?
+}
+
 /// 설정과 복구 파일 유무로 지금 원래 Dock 에 할 일을 정한다.
-/// 설정 파일이 깨져 있어도 복구 파일이 남아 있으면 시작 때 복구한다.
-func dockSyncAction(replaceSystemDock: Bool, hasRestoreFile: Bool, configBroken: Bool = false) -> DockSyncAction {
-    if configBroken { return hasRestoreFile ? .restore : .none }
+/// 설정 파일이 깨져 있을 때의 자동 복구는 앱 시작 때만 한다.
+func dockSyncAction(replaceSystemDock: Bool, hasRestoreFile: Bool,
+                    configBroken: Bool = false, isStartup: Bool = true) -> DockSyncAction {
+    if configBroken { return (isStartup && hasRestoreFile) ? .restore : .none }
     if replaceSystemDock { return .hide }
     return hasRestoreFile ? .restore : .none
+}
+
+/// 시작 또는 "설정 다시 읽기" 결과를 판정한다.
+/// 다시 읽기에서 설정이 깨졌을 때 직전의 올바른 설정이 있으면 설정과 대체 상태를 그대로 두고 오류만 알린다.
+func evaluateConfigLoad(_ result: Result<Config, Error>, configURL: URL,
+                        previous: Config, previousError: String?,
+                        hasRestoreFile: Bool, isStartup: Bool) -> ReloadOutcome {
+    switch result {
+    case .success(let loaded):
+        let action = dockSyncAction(replaceSystemDock: loaded.replaceSystemDock,
+                                    hasRestoreFile: hasRestoreFile,
+                                    configBroken: false, isStartup: isStartup)
+        return ReloadOutcome(config: loaded, configError: nil, syncAction: action, alertMessage: nil)
+    case .failure(let error):
+        let formatted = "\(configURL.path)\n\(error)"
+        if isStartup {
+            let action = dockSyncAction(replaceSystemDock: previous.replaceSystemDock,
+                                        hasRestoreFile: hasRestoreFile,
+                                        configBroken: true, isStartup: true)
+            return ReloadOutcome(config: previous, configError: formatted, syncAction: action, alertMessage: nil)
+        }
+        let nextError = previousError == nil ? nil : formatted
+        return ReloadOutcome(config: previous, configError: nextError,
+                             syncAction: .none, alertMessage: error.localizedDescription)
+    }
 }
 
 /// 숨기기 직전 기존 복구 파일이 읽히는지 검사하고 실행 계획을 세운다.
@@ -339,6 +1683,7 @@ func prepareDockHide(current: DockDefaults, restoreURL: URL) throws -> DockHideP
 }
 
 /// 숨길 때 저장할 값과 실행할 명령. 복구 파일이 이미 있으면 덮어쓰지 않고, 이미 숨김 상태면 다시 띄우지 않는다.
+/// 이미 숨겨진 상태(true, 1000)인데 복구 파일이 없으면 autohide-delay 를 "없음"(nil)으로 저장한다.
 func dockHidePlan(current: DockDefaults, hasRestoreFile: Bool) -> DockHidePlan {
     let alreadyHidden = current.autohide == true && current.autohideDelay == 1000
     let commands: [[String]] = hasRestoreFile && alreadyHidden ? [] : [
@@ -346,7 +1691,14 @@ func dockHidePlan(current: DockDefaults, hasRestoreFile: Bool) -> DockHidePlan {
         ["/usr/bin/defaults", "write", "com.apple.dock", "autohide-delay", "-float", "1000"],
         ["/usr/bin/killall", "Dock"],
     ]
-    return DockHidePlan(snapshotToSave: hasRestoreFile ? nil : current, commands: commands)
+    let snapshot: DockDefaults? = if hasRestoreFile {
+        nil
+    } else if alreadyHidden {
+        DockDefaults(autohide: current.autohide, autohideDelay: nil)
+    } else {
+        current
+    }
+    return DockHidePlan(snapshotToSave: snapshot, commands: commands)
 }
 
 /// 저장해 둔 값으로 되돌리는 명령. 원래 없던 키는 지운다.
@@ -388,10 +1740,228 @@ func loadDockRestore(from url: URL) throws -> DockDefaults {
     try JSONDecoder().decode(DockDefaults.self, from: Data(contentsOf: url))
 }
 
-/// 기본 크기로 놓았을 때 화면을 넘는 폭(overflow)을 아이콘 수로 나눠 줄인다.
+/// 복구 파일이 없으면 .noFile, 복구 성공 시 파일을 지우고 .restored, 실패 시 파일을 남기고 .failed 를 돌려준다.
+func performDockRestore(restoreURL: URL,
+                        hasPreferenceKey: (String) -> Bool,
+                        execute: ([String]) throws -> Void) -> DockRestoreOutcome {
+    guard FileManager.default.fileExists(atPath: restoreURL.path) else { return .noFile }
+    do {
+        let saved = try loadDockRestore(from: restoreURL)
+        for argv in dockRestoreCommands(for: saved) {
+            if argv.count == 4, argv[1] == "delete", !hasPreferenceKey(argv[3]) {
+                continue
+            }
+            try execute(argv)
+        }
+        try FileManager.default.removeItem(at: restoreURL)
+        return .restored
+    } catch {
+        return .failed(error)
+    }
+}
+
+/// 표시용 크기로 놓았을 때 화면을 넘는 길이(overflow)를 아이콘 수로 나눠 줄인다. 하한 24pt.
 // ponytail: 24pt 까지만 줄인다. 그래도 넘칠 만큼 앱이 많으면 양끝이 잘린다 — 필요해지면 스크롤.
-func iconSize(count: Int, overflow: CGFloat) -> CGFloat {
-    max(24, 44 - (max(0, overflow) / CGFloat(max(count, 1))).rounded(.up))
+func iconSize(base: CGFloat = Appearance.defaultIconSize, count: Int, overflow: CGFloat) -> CGFloat {
+    let clampedBase = min(Appearance.maxIconSize, max(Appearance.minDisplayIconSize, base))
+    guard count > 0, overflow > 0 else { return clampedBase }
+    return max(Appearance.minDisplayIconSize, clampedBase - (overflow / CGFloat(count)).rounded(.up))
+}
+
+/// 네 방향 모두에서 화면 허용 길이(양 끝 8pt 여백 제외)에 들어갈 때까지 줄인 표시용 아이콘 크기를 돌려준다.
+func fittedIconSize(base: CGFloat, count: Int, measuredLength: CGFloat,
+                    screen: CGRect, visible: CGRect, position: DockPosition,
+                    replaceSystemDock: Bool) -> CGFloat {
+    let maxLen = maxBarLength(screen: screen, visible: visible, position: position, replaceSystemDock: replaceSystemDock)
+    return iconSize(base: Appearance.clampIconSize(base), count: count, overflow: measuredLength - maxLen)
+}
+
+enum TrashState: Equatable, Sendable {
+    case empty
+    case nonEmpty
+    case unreadable
+}
+
+/// 휴지통 디렉터리 상태를 빈 상태·찬 상태·읽기 불가(권한 부족 등)로 구분한다.
+func trashState(at url: URL) -> TrashState {
+    do {
+        let items = try FileManager.default.contentsOfDirectory(atPath: url.path)
+        return items.contains { $0 != ".DS_Store" && $0 != ".localized" } ? .nonEmpty : .empty
+    } catch {
+        return .unreadable
+    }
+}
+
+/// 휴지통 디렉터리에 실제 항목(.DS_Store·.localized 제외)이 있는지 확인한다.
+func trashIsNonEmpty(at url: URL) -> Bool {
+    trashState(at: url) == .nonEmpty
+}
+
+/// 지정한 디렉터리(예: 휴지통)의 내용을 모두 비운다. 한 항목이 실패해도 나머지를 계속 시도하고 실패 목록을 돌려준다.
+@discardableResult
+func emptyDirectoryContents(at url: URL) -> [Error] {
+    let fm = FileManager.default
+    let items: [URL]
+    do {
+        items = try fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+    } catch {
+        return [error]
+    }
+    var errors: [Error] = []
+    for item in items {
+        do {
+            try fm.removeItem(at: item)
+        } catch {
+            errors.append(error)
+        }
+    }
+    return errors
+}
+
+/// 아이콘 호버 이름 풍선의 화면 원점을 네 방향 배치에 맞춰 계산한다.
+func nameBalloonOrigin(anchorRect: CGRect, balloonSize: CGSize, position: DockPosition, screen: CGRect, gap: CGFloat = 10) -> CGPoint {
+    let margin: CGFloat = 8
+    func clampX(_ x: CGFloat) -> CGFloat {
+        min(max(screen.minX + margin, x), max(screen.minX + margin, screen.maxX - balloonSize.width - margin))
+    }
+    func clampY(_ y: CGFloat) -> CGFloat {
+        min(max(screen.minY + margin, y), max(screen.minY + margin, screen.maxY - balloonSize.height - margin))
+    }
+    switch position {
+    case .bottom:
+        return CGPoint(x: clampX(anchorRect.midX - balloonSize.width / 2), y: anchorRect.maxY + gap)
+    case .top:
+        return CGPoint(x: clampX(anchorRect.midX - balloonSize.width / 2), y: anchorRect.minY - balloonSize.height - gap)
+    case .left:
+        return CGPoint(x: anchorRect.maxX + gap, y: clampY(anchorRect.midY - balloonSize.height / 2))
+    case .right:
+        return CGPoint(x: anchorRect.minX - balloonSize.width - gap, y: clampY(anchorRect.midY - balloonSize.height / 2))
+    }
+}
+
+/// 포인터와의 거리에 따른 Dock 확대 배율(코사인 곡선, 1.0 ~ maxScale).
+func magnifiedScale(distance: CGFloat, radius: CGFloat, maxScale: CGFloat = 1.45) -> CGFloat {
+    guard radius > 0, maxScale > 1 else { return 1 }
+    let d = abs(distance)
+    guard d < radius else { return 1 }
+    let t = 0.5 * (1 + cos(.pi * d / radius))
+    return 1 + (maxScale - 1) * t
+}
+
+/// 자동 가리기 활성화 시 포인터가 주 화면 안쪽 가장자리 영역에 들어왔는지 판정한다(인접 모니터 배제).
+func isInAutoHideTriggerZone(point: CGPoint, screen: CGRect, position: DockPosition, edgeMargin: CGFloat = 6) -> Bool {
+    guard point.x >= screen.minX && point.x <= screen.maxX
+            && point.y >= screen.minY && point.y <= screen.maxY else {
+        return false
+    }
+    switch position {
+    case .bottom: return point.y <= screen.minY + edgeMargin
+    case .top: return point.y >= screen.maxY - edgeMargin
+    case .left: return point.x <= screen.minX + edgeMargin
+    case .right: return point.x >= screen.maxX - edgeMargin
+    }
+}
+
+/// 자동 가리기 숨김 상태의 막대 화면 원점을 계산한다.
+func hiddenBarOrigin(visibleOrigin: CGPoint, size: CGSize, screen: CGRect, position: DockPosition) -> CGPoint {
+    switch position {
+    case .bottom: CGPoint(x: visibleOrigin.x, y: screen.minY - size.height - 6)
+    case .top: CGPoint(x: visibleOrigin.x, y: screen.maxY + 6)
+    case .left: CGPoint(x: screen.minX - size.width - 6, y: visibleOrigin.y)
+    case .right: CGPoint(x: screen.maxX + 6, y: visibleOrigin.y)
+    }
+}
+
+/// 종료된 정규 앱을 최근 사용 앱 목록 맨 앞에 기록한다(고정 앱·Finder 제외, 최대 maxCount).
+func updateRecentApps(_ recent: [String], terminatedID: String, pinnedIDs: Set<String>, maxCount: Int = 3) -> [String] {
+    guard canPinApp(terminatedID), !pinnedIDs.contains(terminatedID), maxCount > 0 else { return recent }
+    var next = recent.filter { $0 != terminatedID }
+    next.insert(terminatedID, at: 0)
+    if next.count > maxCount { next = Array(next.prefix(maxCount)) }
+    return next
+}
+
+/// 최근 사용 앱 중 현재 실행 중이거나 고정된 앱·미설치 앱을 제외하고 표시할 목록을 추린다.
+func visibleRecentApps(_ recent: [String], running: Set<String>, pinnedIDs: Set<String>, installed: (String) -> Bool, maxCount: Int = 3) -> [String] {
+    Array(recent.filter { !running.contains($0) && !pinnedIDs.contains($0) && installed($0) }.prefix(maxCount))
+}
+
+final class FlippedDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// 폴더 스택 팝오버의 스크롤 뷰를 너비·높이 제약과 위에서부터 보이는 뒤집힌 문서 뷰로 구성한다.
+@MainActor
+func makeStackScrollView(documentContent: NSView, viewportSize: CGSize) -> NSScrollView {
+    documentContent.layoutSubtreeIfNeeded()
+    let contentSize = documentContent.fittingSize
+    let docWidth = max(viewportSize.width, contentSize.width)
+    let docHeight = max(viewportSize.height, contentSize.height)
+    let doc = FlippedDocumentView(frame: NSRect(x: 0, y: 0, width: docWidth, height: docHeight))
+    documentContent.translatesAutoresizingMaskIntoConstraints = false
+    doc.addSubview(documentContent)
+    NSLayoutConstraint.activate([
+        documentContent.topAnchor.constraint(equalTo: doc.topAnchor),
+        documentContent.leadingAnchor.constraint(equalTo: doc.leadingAnchor),
+        documentContent.trailingAnchor.constraint(lessThanOrEqualTo: doc.trailingAnchor),
+    ])
+    doc.layoutSubtreeIfNeeded()
+
+    let scroll = NSScrollView(frame: NSRect(origin: .zero, size: viewportSize))
+    scroll.translatesAutoresizingMaskIntoConstraints = false
+    scroll.drawsBackground = false
+    scroll.hasVerticalScroller = true
+    scroll.documentView = doc
+    NSLayoutConstraint.activate([
+        scroll.widthAnchor.constraint(equalToConstant: viewportSize.width),
+        scroll.heightAnchor.constraint(equalToConstant: viewportSize.height),
+    ])
+    doc.scroll(.zero)
+    return scroll
+}
+
+/// 폴더 스택 팝오버의 스크롤 뷰 크기(격자·목록)를 계산한다.
+func stackScrollViewportSize(entryCount: Int, viewMode: StackViewMode) -> CGSize {
+    let count = max(1, entryCount)
+    switch viewMode {
+    case .list:
+        return CGSize(width: 270, height: min(340, CGFloat(count * 26 + 24)))
+    case .grid:
+        let rows = (count + 3) / 4
+        return CGSize(width: 324, height: min(360, CGFloat(rows * 82 + 24)))
+    }
+}
+
+/// 폴더 스택 디렉터리 안의 보이는 항목을 지정한 정렬 기준으로 나열한다.
+func listStackEntries(at directoryURL: URL, sortBy: StackSortBy, limit: Int = 40) -> [URL] {
+    let keys: [URLResourceKey] = [.nameKey, .contentModificationDateKey, .addedToDirectoryDateKey, .localizedTypeDescriptionKey, .isHiddenKey]
+    guard let raw = try? FileManager.default.contentsOfDirectory(
+        at: directoryURL,
+        includingPropertiesForKeys: keys,
+        options: [.skipsHiddenFiles]
+    ) else { return [] }
+    let sorted = raw.sorted { a, b in
+        let va = try? a.resourceValues(forKeys: Set(keys))
+        let vb = try? b.resourceValues(forKeys: Set(keys))
+        switch sortBy {
+        case .name:
+            return a.lastPathComponent.localizedStandardCompare(b.lastPathComponent) == .orderedAscending
+        case .dateModified:
+            let da = va?.contentModificationDate ?? .distantPast
+            let db = vb?.contentModificationDate ?? .distantPast
+            return da == db ? a.lastPathComponent.localizedStandardCompare(b.lastPathComponent) == .orderedAscending : da > db
+        case .dateAdded:
+            let da = va?.addedToDirectoryDate ?? va?.contentModificationDate ?? .distantPast
+            let db = vb?.addedToDirectoryDate ?? vb?.contentModificationDate ?? .distantPast
+            return da == db ? a.lastPathComponent.localizedStandardCompare(b.lastPathComponent) == .orderedAscending : da > db
+        case .kind:
+            let ka = va?.localizedTypeDescription ?? a.pathExtension
+            let kb = vb?.localizedTypeDescription ?? b.pathExtension
+            let cmp = ka.localizedStandardCompare(kb)
+            return cmp == .orderedSame ? a.lastPathComponent.localizedStandardCompare(b.lastPathComponent) == .orderedAscending : cmp == .orderedAscending
+        }
+    }
+    return Array(sorted.prefix(max(0, limit)))
 }
 
 // MARK: 사용량
@@ -460,9 +2030,17 @@ func visibleProviders(_ providers: [Provider], hidden: [String]) -> [Provider] {
     return providers.filter { !hiddenSet.contains($0.provider) }
 }
 
+/// 공급자 숨김 여부를 지정한 값으로 맞춘 hiddenProviders 를 돌려준다. 목록에 없는 기존 id 는 지우지 않는다.
+func settingHiddenProvider(_ id: String, hidden shouldHide: Bool, in hidden: [String]) -> [String] {
+    if shouldHide {
+        return hidden.contains(id) ? hidden : hidden + [id]
+    }
+    return hidden.filter { $0 != id }
+}
+
 /// 공급자 표시 여부를 뒤집은 hiddenProviders 를 돌려준다. 목록에 없는 기존 id 는 지우지 않는다.
 func togglingHiddenProvider(_ id: String, in hidden: [String]) -> [String] {
-    hidden.contains(id) ? hidden.filter { $0 != id } : hidden + [id]
+    settingHiddenProvider(id, hidden: !hidden.contains(id), in: hidden)
 }
 
 /// 사용량 블록에서 공급자 대신 보일 안내. nil 이면 공급자를 그린다.
