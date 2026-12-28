@@ -125,7 +125,91 @@ final class Gauge: NSView {
     return container
 }
 
-/// macOS 26 공개 API 기반 Liquid Glass 판.
+/// 메뉴 안에서 끌고 있는 동안 즉시 반영하고 마우스를 놓을 때 한 번만 저장하는 슬라이더.
+final class MenuSlider: NSSlider {
+    var onDrag: ((Double) -> Void)?
+    var onCommit: ((Double) -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        super.mouseDown(with: event)
+        onCommit?(doubleValue)
+    }
+
+    override func accessibilityPerformIncrement() -> Bool {
+        let ok = super.accessibilityPerformIncrement()
+        if ok { onDrag?(doubleValue); onCommit?(doubleValue) }
+        return ok
+    }
+
+    override func accessibilityPerformDecrement() -> Bool {
+        let ok = super.accessibilityPerformDecrement()
+        if ok { onDrag?(doubleValue); onCommit?(doubleValue) }
+        return ok
+    }
+}
+
+/// 유리 판(NSGlassEffectView)과 내용(글자·아이콘)을 형제 뷰로 분리해 투명도가 유리 판에만 적용되게 한 블록 컨테이너.
+final class BlockPlateView: NSView {
+    let glass = NSGlassEffectView()
+    let contentStack: NSStackView
+    private var thicknessConstraint: NSLayoutConstraint?
+    private var minLengthConstraint: NSLayoutConstraint?
+    let isEmptyApps: Bool
+
+    init(content: NSStackView, isVertical: Bool, isEmptyApps: Bool, opacity: Double) {
+        self.contentStack = content
+        self.isEmptyApps = isEmptyApps
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+
+        glass.style = .regular
+        glass.cornerRadius = 20
+        glass.alphaValue = CGFloat(opacity)
+        glass.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(glass)
+
+        let body = inset(content, x: isVertical ? 0 : 12, y: isVertical ? 12 : 0)
+        body.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(body)
+
+        NSLayoutConstraint.activate([
+            glass.leadingAnchor.constraint(equalTo: leadingAnchor),
+            glass.trailingAnchor.constraint(equalTo: trailingAnchor),
+            glass.topAnchor.constraint(equalTo: topAnchor),
+            glass.bottomAnchor.constraint(equalTo: bottomAnchor),
+            body.leadingAnchor.constraint(equalTo: leadingAnchor),
+            body.trailingAnchor.constraint(equalTo: trailingAnchor),
+            body.topAnchor.constraint(equalTo: topAnchor),
+            body.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
+        let thickness = isVertical
+            ? widthAnchor.constraint(equalToConstant: 64)
+            : heightAnchor.constraint(equalToConstant: 64)
+        thickness.isActive = true
+        thicknessConstraint = thickness
+
+        if isEmptyApps {
+            let minLen = isVertical
+                ? heightAnchor.constraint(greaterThanOrEqualToConstant: 68)
+                : widthAnchor.constraint(greaterThanOrEqualToConstant: 68)
+            minLen.isActive = true
+            minLengthConstraint = minLen
+        }
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func applyMetrics(iconSize: CGFloat, opacity: Double) {
+        let thickness = iconSize + 20
+        thicknessConstraint?.constant = thickness
+        minLengthConstraint?.constant = iconSize + 24
+        glass.cornerRadius = min(32, max(14, (thickness * 0.3125).rounded()))
+        glass.alphaValue = CGFloat(opacity)
+    }
+}
+
+/// macOS 26 공개 API 기반 Liquid Glass 판(드래그 배지 등 단발 보조 뷰용).
 @MainActor func glassPlate(_ content: NSView, radius: CGFloat, x: CGFloat, y: CGFloat) -> NSGlassEffectView {
     let glass = NSGlassEffectView()
     glass.style = .regular
@@ -226,13 +310,16 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     let menu = NSMenu()
     let usageMenu = NSMenu()
     var shown: [ShownBlock] = []
-    var appsBlockRows: [Int: (glass: NSView, row: NSStackView, hasTitle: Bool)] = [:]
+    var renderedPosition: DockPosition = .bottom
+    var appsBlockRows: [Int: (glass: BlockPlateView, row: NSStackView, hasTitle: Bool)] = [:]
     var isDragging = false
     var isExternalDragging = false
     var pendingAppsRefresh = false
     var dropPlaceholder: NSView?
     var currentDropSlot: (blockIndex: Int, beforeAppID: String?)?
     let iconWidths = NSHashTable<NSLayoutConstraint>.weakObjects()  // 블록을 버리면 같이 사라진다
+    let providerIconWidths = NSHashTable<NSLayoutConstraint>.weakObjects()
+    let usageWrapConstraints = NSHashTable<NSLayoutConstraint>.weakObjects()
     let popover = NSPopover()
     var clickMonitor: Any?
     let signalQueue = DispatchQueue(label: "lab.docklab.signal")
@@ -287,6 +374,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         menuNeedsUpdate(menu)
         menuNeedsUpdate(usageMenu)
         bar.menu = menu
+        glassContainer.menu = menu
         usageButton.menu = usageMenu  // 손쉬운 사용의 '메뉴 보기'는 버튼 자신의 메뉴만 연다
 
         glassContainer.spacing = 0  // 블록 사이는 띄운 채 유리 렌더링만 한 묶음으로 처리한다
@@ -306,16 +394,65 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         popover.delegate = self
     }
 
+    func blockPlates() -> [BlockPlateView] {
+        bar.arrangedSubviews.compactMap { $0 as? BlockPlateView }
+    }
+
+    func applyIconMetrics(_ iconW: CGFloat) {
+        let opacity = config.appearance.opacity
+        for constraint in iconWidths.allObjects where (constraint.firstItem as? NSView)?.window != nil {
+            constraint.constant = iconW
+        }
+        let providerW = max(16, (iconW * 28 / 44).rounded())
+        for constraint in providerIconWidths.allObjects where (constraint.firstItem as? NSView)?.window != nil {
+            constraint.constant = providerW
+        }
+        for constraint in usageWrapConstraints.allObjects where (constraint.firstItem as? NSView)?.window != nil {
+            constraint.constant = max(44, iconW + 8)
+        }
+        for plate in blockPlates() {
+            plate.applyMetrics(iconSize: iconW, opacity: opacity)
+        }
+    }
+
+    func applyOpacity() {
+        let alpha = CGFloat(config.appearance.opacity)
+        for plate in blockPlates() {
+            plate.glass.alphaValue = alpha
+        }
+    }
+
     @objc func layoutBar() {
         guard let screen = NSScreen.screens.first else { return }
-        let icons = iconWidths.allObjects.filter { ($0.firstItem as? NSView)?.window != nil }
-        icons.forEach { $0.constant = 44 }
-        let availableWidth = config.replaceSystemDock ? screen.frame.width : screen.visibleFrame.width
-        let overflow = bar.fittingSize.width - (availableWidth - 32)
-        icons.forEach { $0.constant = iconSize(count: icons.count, overflow: overflow) }
+        let position = config.appearance.position
+        let preferred = config.appearance.iconSize
+        bar.orientation = position.isVertical ? .vertical : .horizontal
+        bar.alignment = position.isVertical ? .centerX : .centerY
+
+        let activeIcons = iconWidths.allObjects.filter { ($0.firstItem as? NSView)?.window != nil }
+        let activeProviderIcons = providerIconWidths.allObjects.filter { ($0.firstItem as? NSView)?.window != nil }
+        let scalableCount = activeIcons.count + (position.isVertical ? activeProviderIcons.count : 0)
+
+        applyIconMetrics(preferred)
+        let maxLen = maxBarLength(screen: screen.frame, visible: screen.visibleFrame,
+                                  position: position, replaceSystemDock: config.replaceSystemDock)
+        let measured = position.isVertical ? bar.fittingSize.height : bar.fittingSize.width
+        var effective = fittedIconSize(base: preferred, count: max(scalableCount, 1), measuredLength: measured,
+                                       screen: screen.frame, visible: screen.visibleFrame,
+                                       position: position, replaceSystemDock: config.replaceSystemDock)
+        if effective != preferred {
+            applyIconMetrics(effective)
+            let remeasured = position.isVertical ? bar.fittingSize.height : bar.fittingSize.width
+            if remeasured > maxLen, effective > Appearance.minDisplayIconSize {
+                effective = iconSize(base: effective, count: max(activeIcons.count, 1), overflow: remeasured - maxLen)
+                applyIconMetrics(effective)
+            }
+        }
+
         let size = bar.fittingSize
         let origin = barOrigin(size: size, screen: screen.frame, visible: screen.visibleFrame,
-                               dock: readSystemDock(), replaceSystemDock: config.replaceSystemDock)
+                               dock: readSystemDock(), replaceSystemDock: config.replaceSystemDock,
+                               position: position)
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
     }
 
@@ -325,7 +462,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         func value(_ key: String) -> Any? { CFPreferencesCopyAppValue(key as CFString, "com.apple.dock" as CFString) }
         func number(_ key: String) -> CGFloat { CGFloat((value(key) as? NSNumber)?.doubleValue ?? 64) }
         let magnified = value("magnification") as? Bool ?? false
-        return SystemDock(atBottom: (value("orientation") as? String ?? "bottom") == "bottom",
+        let rawOrientation = value("orientation") as? String ?? "bottom"
+        let orientation = SystemDock.Orientation(rawValue: rawOrientation) ?? .bottom
+        return SystemDock(orientation: orientation,
                           autohide: value("autohide") as? Bool ?? false,
                           tileSize: max(number("tilesize"), magnified ? number("largesize") : 0))
     }
@@ -348,16 +487,21 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             let id = app.bundleIdentifier ?? "pid:\(app.processIdentifier)"
             if running.updateValue(app, forKey: id) == nil { order.append(id) }
         }
+        let position = config.appearance.position
+        let orientationChanged = position != renderedPosition
         let blocks = blocksToShow(config.blocks, running: order, installed: {
             NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil
         }, needsUsage: configError != nil, includeEmptyApps: isDragging || isExternalDragging)
-        guard blocks != shown else { return }
+        guard orientationChanged || blocks != shown else { return }
 
-        // 바뀐 블록만 새로 만든다. 그대로인 블록(열린 팝오버의 기준점 포함)은 건드리지 않는다.
-        var old = Array(zip(shown, bar.arrangedSubviews))
+        // 방향이 같으면 바뀐 블록만 새로 만든다. 방향이 바뀌었으면 블록 배치를 새로 짠다.
+        var old = orientationChanged ? [] : Array(zip(shown, bar.arrangedSubviews))
+        if orientationChanged {
+            bar.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        }
         let views = blocks.map { block in
             if let index = old.firstIndex(where: { $0.0 == block }) { return old.remove(at: index).1 }
-            return blockView(block, running: running)
+            return blockView(block, running: running, position: position)
         }
         old.forEach { $0.1.removeFromSuperview() }
         for (index, view) in views.enumerated() where index >= bar.arrangedSubviews.count || bar.arrangedSubviews[index] !== view {
@@ -365,41 +509,67 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         appsBlockRows = [:]
         for (block, view) in zip(blocks, views) where block.type == .apps {
-            if let idx = block.blockIndex,
-               let glass = view as? NSGlassEffectView,
-               let row = glass.contentView?.subviews.first as? NSStackView {
-                appsBlockRows[idx] = (glass: glass, row: row, hasTitle: block.title != nil)
+            if let idx = block.blockIndex, let plate = view as? BlockPlateView {
+                appsBlockRows[idx] = (glass: plate, row: plate.contentStack, hasTitle: block.title != nil)
             }
         }
         shown = blocks
+        renderedPosition = position
         layoutBar()
     }
 
-    /// 블록은 모두 같은 높이·같은 모양의 판이다.
-    func blockView(_ block: ShownBlock, running: [String: NSRunningApplication]) -> NSView {
+    /// 블록은 모두 같은 두께·같은 모양의 판이다.
+    func blockView(_ block: ShownBlock, running: [String: NSRunningApplication], position: DockPosition) -> NSView {
+        let isVertical = position.isVertical
         var views: [NSView] = switch block.type {
         case .usage: [usageButton]
-        case .trash: [trashTile()]
-        case .apps: block.apps.map { tile($0, app: running[$0.id], pinnedBlockIndex: block.blockIndex) }
-        case .running: block.apps.map { tile($0, app: running[$0.id], pinnedBlockIndex: nil) }
+        case .trash: [trashTile(position: position)]
+        case .apps: block.apps.map { tile($0, app: running[$0.id], pinnedBlockIndex: block.blockIndex, position: position) }
+        case .running: block.apps.map { tile($0, app: running[$0.id], pinnedBlockIndex: nil, position: position) }
         }
         if let title = block.title {
             let field = label(title, size: 11, weight: .semibold, color: .secondaryLabelColor)
             field.lineBreakMode = .byTruncatingTail
-            field.widthAnchor.constraint(lessThanOrEqualToConstant: 120).isActive = true
+            let maxW = field.widthAnchor.constraint(lessThanOrEqualToConstant: isVertical ? 52 : 120)
+            if isVertical { usageWrapConstraints.add(maxW) }
+            maxW.isActive = true
             views.insert(field, at: 0)
         }
-        let row = stack(views, .horizontal, spacing: 6, align: .centerY)
-        let glass = glassPlate(row, radius: 20, x: 12, y: 0)
-        glass.heightAnchor.constraint(equalToConstant: 64).isActive = true
-        if block.type == .apps && block.apps.isEmpty {
-            glass.widthAnchor.constraint(greaterThanOrEqualToConstant: 68).isActive = true
-        }
-        if block.type == .usage { glass.menu = usageMenu }
-        return glass
+        let row = stack(views, isVertical ? .vertical : .horizontal, spacing: 6, align: isVertical ? .centerX : .centerY)
+        let plate = BlockPlateView(content: row, isVertical: isVertical,
+                                   isEmptyApps: block.type == .apps && block.apps.isEmpty,
+                                   opacity: config.appearance.opacity)
+        plate.menu = block.type == .usage ? usageMenu : menu
+        return plate
     }
 
-    func trashTile() -> NSView {
+    func runningMarkView(visible: Bool, isVertical: Bool) -> NSBox {
+        let mark = NSBox()
+        mark.boxType = .custom
+        mark.setAccessibilityElement(false)
+        mark.borderWidth = 0
+        mark.cornerRadius = 1.5
+        mark.fillColor = visible ? .secondaryLabelColor : .clear
+        mark.widthAnchor.constraint(equalToConstant: isVertical ? 3 : 12).isActive = true
+        mark.heightAnchor.constraint(equalToConstant: isVertical ? 12 : 3).isActive = true
+        return mark
+    }
+
+    func makeTileContainer(button: BarButton, running: Bool, position: DockPosition) -> NSStackView {
+        let mark = runningMarkView(visible: running, isVertical: position.isVertical)
+        switch position {
+        case .bottom:
+            return stack([button, mark], .vertical, spacing: 3, align: .centerX)
+        case .top:
+            return stack([mark, button], .vertical, spacing: 3, align: .centerX)
+        case .left:
+            return stack([mark, button], .horizontal, spacing: 3, align: .centerY)
+        case .right:
+            return stack([button, mark], .horizontal, spacing: 3, align: .centerY)
+        }
+    }
+
+    func trashTile(position: DockPosition) -> NSView {
         let button = BarButton(title: "", target: self, action: #selector(openTrash))
         button.isBordered = false
         button.image = NSImage(contentsOfFile: "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/TrashIcon.icns")
@@ -409,19 +579,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         button.toolTip = "휴지통"
         button.menu = menu
         button.setAccessibilityLabel("휴지통")
-        let width = button.widthAnchor.constraint(equalToConstant: 44)
+        let width = button.widthAnchor.constraint(equalToConstant: config.appearance.iconSize)
         iconWidths.add(width)
         width.isActive = true
         button.heightAnchor.constraint(equalTo: button.widthAnchor).isActive = true
-
-        let spacer = NSBox()
-        spacer.boxType = .custom
-        spacer.setAccessibilityElement(false)
-        spacer.borderWidth = 0
-        spacer.fillColor = .clear
-        spacer.widthAnchor.constraint(equalToConstant: 12).isActive = true
-        spacer.heightAnchor.constraint(equalToConstant: 3).isActive = true
-        return stack([button, spacer], .vertical, spacing: 3, align: .centerX)
+        return makeTileContainer(button: button, running: false, position: position)
     }
 
     @objc func openTrash() {
@@ -435,7 +597,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
     }
 
-    func tile(_ entry: AppEntry, app: NSRunningApplication?, pinnedBlockIndex: Int?) -> NSView {
+    func tile(_ entry: AppEntry, app: NSRunningApplication?, pinnedBlockIndex: Int?, position: DockPosition) -> NSView {
         let url = app?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: entry.id)
         let name = app?.localizedName ?? url.map { FileManager.default.displayName(atPath: $0.path) } ?? entry.id
         let button = BarButton(title: "", target: self, action: #selector(openApp))
@@ -452,20 +614,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         button.menu = itemMenu
         button.onLeftMouseDown = { [weak self] btn, event in self?.handleAppMouseDown(btn, event: event) }
         button.setAccessibilityLabel(entry.running ? "\(name), 실행 중" : name)
-        let width = button.widthAnchor.constraint(equalToConstant: 44)
+        let width = button.widthAnchor.constraint(equalToConstant: config.appearance.iconSize)
         iconWidths.add(width)
         width.isActive = true
         button.heightAnchor.constraint(equalTo: button.widthAnchor).isActive = true
 
-        let mark = NSBox()
-        mark.boxType = .custom
-        mark.setAccessibilityElement(false)
-        mark.borderWidth = 0
-        mark.cornerRadius = 1.5
-        mark.fillColor = entry.running ? .secondaryLabelColor : .clear
-        mark.widthAnchor.constraint(equalToConstant: 12).isActive = true
-        mark.heightAnchor.constraint(equalToConstant: 3).isActive = true
-        let container = stack([button, mark], .vertical, spacing: 3, align: .centerX)
+        let container = makeTileContainer(button: button, running: entry.running, position: position)
         button.tileView = container
         return container
     }
@@ -473,11 +627,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     // MARK: 아이콘 끌기·놓기·편집
 
     func currentIconWidth() -> CGFloat {
-        iconWidths.allObjects.first(where: { ($0.firstItem as? NSView)?.window != nil })?.constant ?? 44
+        iconWidths.allObjects.first(where: { ($0.firstItem as? NSView)?.window != nil })?.constant ?? config.appearance.iconSize
     }
 
     func tileAppID(for view: NSView) -> String? {
-        ((view as? NSStackView)?.arrangedSubviews.first as? BarButton)?.appID
+        (view as? NSStackView)?.arrangedSubviews.compactMap { $0 as? BarButton }.first?.appID
     }
 
     func hasHiddenAppsBlock() -> Bool {
@@ -495,7 +649,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 guard view !== dropPlaceholder, view !== excludedTile, !view.isHidden,
                       let appID = tileAppID(for: view) else { return nil }
                 let rect = panel.convertToScreen(view.convert(view.bounds, to: nil))
-                return AppsBlockDropArea.IconSlot(appID: appID, midX: rect.midX)
+                return AppsBlockDropArea.IconSlot(appID: appID, midX: rect.midX, midY: rect.midY)
             }
             return AppsBlockDropArea(blockIndex: blockIndex, frame: glassRect, icons: icons)
         }
@@ -594,7 +748,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 }
                 let drop = classifyDrop(point: screenPos, barFrame: self.panel.frame,
                                         appsBlocks: self.appsDropAreas(excluding: button.tileView),
-                                        removable: isRemovable)
+                                        removable: isRemovable, position: self.config.appearance.position)
                 finalDrop = drop
                 switch drop {
                 case .move(let blockIndex, let beforeAppID):
@@ -619,7 +773,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 }
                 finalDrop = classifyDrop(point: screenPos, barFrame: self.panel.frame,
                                          appsBlocks: self.appsDropAreas(excluding: button.tileView),
-                                         removable: isRemovable)
+                                         removable: isRemovable, position: self.config.appearance.position)
             default:
                 break
             }
@@ -650,7 +804,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     func externalDropTarget(at point: NSPoint) -> (blockIndex: Int, beforeAppID: String?)? {
         let areas = appsDropAreas()
-        if case .move(let blockIndex, let beforeAppID) = classifyDrop(point: point, barFrame: panel.frame, appsBlocks: areas, removable: false) {
+        if case .move(let blockIndex, let beforeAppID) = classifyDrop(point: point, barFrame: panel.frame, appsBlocks: areas,
+                                                                      removable: false, position: config.appearance.position) {
             return (blockIndex, beforeAppID)
         }
         if let first = areas.first {
@@ -762,10 +917,25 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     func showUsage() {
         let visible = shownProviders
+        let isVertical = config.appearance.position.isVertical
         let content: NSStackView
         if let message = usageMessage {
-            content = stack([label("AI 사용량", size: 11, weight: .semibold), label(message, size: 11, color: .secondaryLabelColor)],
-                            .vertical, spacing: 3, align: .leading)
+            if isVertical {
+                let notice = NSTextField(wrappingLabelWithString: message)
+                notice.font = .systemFont(ofSize: 10)
+                notice.textColor = .secondaryLabelColor
+                notice.alignment = .center
+                let w = notice.widthAnchor.constraint(lessThanOrEqualToConstant: max(44, config.appearance.iconSize + 8))
+                usageWrapConstraints.add(w)
+                w.isActive = true
+                content = stack([label("AI", size: 10, weight: .semibold), notice], .vertical, spacing: 2, align: .centerX)
+            } else {
+                content = stack([label("AI 사용량", size: 11, weight: .semibold), label(message, size: 11, color: .secondaryLabelColor)],
+                                .vertical, spacing: 3, align: .leading)
+            }
+        } else if isVertical {
+            content = stack(visible.map(verticalProviderView), .vertical, spacing: 10, align: .centerX)
+            content.alphaValue = usageError == nil ? 1 : 0.4
         } else {
             content = stack(visible.map(providerView), .horizontal, spacing: 16, align: .top)
             content.alphaValue = usageError == nil ? 1 : 0.4
@@ -795,6 +965,28 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                     updated: updatedAt != nil, failed: usageError != nil)
     }
 
+    func makeProviderIconView(_ provider: Provider) -> NSImageView {
+        let icon = NSImageView(image: providerIcon(provider))
+        icon.imageScaling = .scaleProportionallyUpOrDown
+        let size = max(16, (config.appearance.iconSize * 28 / 44).rounded())
+        let w = icon.widthAnchor.constraint(equalToConstant: size)
+        providerIconWidths.add(w)
+        w.isActive = true
+        icon.heightAnchor.constraint(equalTo: icon.widthAnchor).isActive = true
+        return icon
+    }
+
+    func verticalProviderView(_ provider: Provider) -> NSView {
+        let icon = makeProviderIconView(provider)
+        let pct = provider.meters.first?.leftPct
+        let text = label(percentText(pct), size: 10, weight: .medium)
+        text.alignment = .center
+        let item = stack([icon, text], .vertical, spacing: 2, align: .centerX)
+        let detail = provider.meters.map { "\($0.name) \(percentText($0.leftPct))" }.joined(separator: " · ")
+        item.toolTip = detail.isEmpty ? provider.label : "\(provider.label): \(detail)"
+        return item
+    }
+
     func providerView(_ provider: Provider) -> NSView {
         let meters: [(name: String, leftPct: Double?)] = provider.meters.isEmpty ? [("", nil)] : provider.meters.map { ($0.name, $0.leftPct) }
         let views = meters.map { meter in
@@ -808,10 +1000,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let name = label(provider.label, size: 11, weight: .semibold)
         name.lineBreakMode = .byTruncatingTail
         name.widthAnchor.constraint(lessThanOrEqualToConstant: 120).isActive = true
-        let icon = NSImageView(image: providerIcon(provider))
-        icon.imageScaling = .scaleProportionallyUpOrDown
-        icon.widthAnchor.constraint(equalToConstant: 28).isActive = true
-        icon.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        let icon = makeProviderIconView(provider)
         let values = stack([name, stack(views, .horizontal, spacing: 8, align: .top)], .vertical, spacing: 3, align: .leading)
         return stack([icon, values], .horizontal, spacing: 6, align: .centerY)
     }
@@ -846,7 +1035,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     @objc func togglePopover() {
         if popover.isShown { return popover.performClose(nil) }
         popover.contentViewController = popoverContent()
-        popover.show(relativeTo: usageButton.bounds, of: usageButton, preferredEdge: .maxY)
+        let edge = NSRectEdge(rectEdge: inwardRectEdge(for: config.appearance.position, isFlipped: usageButton.isFlipped))
+        popover.show(relativeTo: usageButton.bounds, of: usageButton, preferredEdge: edge)
         removeClickMonitor()
         guard popover.isShown else { return }  // 안 떴으면 닫힘 알림도 없어 감시를 뗄 곳이 없다
         // 앱이 비활성이라 바깥 클릭을 transient 만으로는 못 받는다. 마우스 감시는 권한이 필요 없다.
@@ -1013,6 +1203,95 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         layoutBar()
     }
 
+    func commitAppearance(_ transform: @escaping (Appearance) -> Appearance, fallback: Config) {
+        guard configError == nil else { return }
+        do {
+            let updated = try Config.update(at: configURL, fallback: fallback, .appearance(transform))
+            let positionChanged = updated.appearance.position != renderedPosition
+            config.appearance = updated.appearance
+            lastError = nil
+            if positionChanged {
+                if popover.isShown { popover.performClose(nil) }
+                refreshApps()
+                showUsage()
+            } else {
+                applyOpacity()
+                layoutBar()
+            }
+        } catch {
+            let positionReverted = fallback.appearance.position != renderedPosition
+            config.appearance = fallback.appearance
+            if positionReverted {
+                refreshApps()
+                showUsage()
+            } else {
+                applyOpacity()
+                layoutBar()
+            }
+            reportError("설정 저장 실패", error)
+        }
+    }
+
+    @objc func changePosition(_ sender: NSMenuItem) {
+        guard configError == nil,
+              let raw = sender.representedObject as? String,
+              let nextPos = DockPosition(rawValue: raw),
+              nextPos != config.appearance.position else { return }
+        let snapshot = config
+        commitAppearance({ var a = $0; a.position = nextPos; return a }, fallback: snapshot)
+    }
+
+    @objc func sizeSliderMoved(_ sender: MenuSlider) {
+        sender.onDrag?(sender.doubleValue)
+    }
+
+    @objc func opacitySliderMoved(_ sender: MenuSlider) {
+        sender.onDrag?(sender.doubleValue)
+    }
+
+    func makeSliderMenuItem(title: String, value: Double, min: Double, max: Double,
+                            format: @escaping (Double) -> String,
+                            action: Selector,
+                            onLiveChange: @escaping (Double) -> Void,
+                            onCommitValue: @escaping (Double) -> Void) -> NSMenuItem {
+        let item = NSMenuItem()
+        let enabled = configError == nil
+        let titleField = label(title, size: 13, color: enabled ? .labelColor : .tertiaryLabelColor)
+        titleField.font = .systemFont(ofSize: 13)
+        titleField.widthAnchor.constraint(equalToConstant: 44).isActive = true
+
+        let valueField = label(format(value), size: 12, color: enabled ? .secondaryLabelColor : .tertiaryLabelColor)
+        valueField.alignment = .right
+        valueField.widthAnchor.constraint(equalToConstant: 38).isActive = true
+
+        let slider = MenuSlider(value: value, minValue: min, maxValue: max, target: self, action: action)
+        slider.isContinuous = true
+        slider.isEnabled = enabled
+        slider.controlSize = .small
+        slider.setAccessibilityLabel(title)
+        slider.widthAnchor.constraint(equalToConstant: 118).isActive = true
+        slider.onDrag = { next in
+            valueField.stringValue = format(next)
+            onLiveChange(next)
+        }
+        slider.onCommit = { final in
+            valueField.stringValue = format(final)
+            onCommitValue(final)
+        }
+
+        let row = stack([titleField, slider, valueField], .horizontal, spacing: 8, align: .centerY)
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 244, height: 28))
+        row.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            row.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            row.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+        ])
+        item.view = container
+        return item
+    }
+
     func applyConfigLoad(isStartup: Bool) {
         let result = Result { try Config.load(from: configURL) }
         let outcome = evaluateConfigLoad(result, configURL: configURL,
@@ -1023,10 +1302,15 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             if loaded.usageCommand != config.usageCommand {
                 (providers, usageBroken, updatedAt, usageError) = ([], 0, nil, nil)
             }
+            if loaded.appearance.position != config.appearance.position, popover.isShown {
+                popover.performClose(nil)
+            }
             (config, configError, lastError) = (loaded, nil, nil)
             applySyncAction(outcome.syncAction, alertOnFailure: !isStartup)
             refreshApps()
             showUsage()
+            applyOpacity()
+            layoutBar()
             refreshUsage()
         } else {
             configError = outcome.configError
@@ -1079,6 +1363,68 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 item.isEnabled = configError == nil
                 targetMenu.addItem(item)
             }
+            targetMenu.addItem(.separator())
+        }
+        if !(targetMenu is AppIconMenu) {
+            let snapshot = config
+            let sizeItem = makeSliderMenuItem(
+                title: "크기",
+                value: Double(config.appearance.iconSize),
+                min: Double(Appearance.minIconSize),
+                max: Double(Appearance.maxIconSize),
+                format: { "\(Int($0.rounded()))" },
+                action: #selector(sizeSliderMoved(_:)),
+                onLiveChange: { [weak self] val in
+                    guard let self else { return }
+                    self.config.appearance.iconSize = Appearance.clampIconSize(CGFloat(val.rounded()))
+                    self.layoutBar()
+                },
+                onCommitValue: { [weak self] val in
+                    guard let self else { return }
+                    let finalSize = Appearance.clampIconSize(CGFloat(val.rounded()))
+                    self.config.appearance.iconSize = finalSize
+                    self.layoutBar()
+                    self.commitAppearance({ var a = $0; a.iconSize = finalSize; return a }, fallback: snapshot)
+                }
+            )
+            targetMenu.addItem(sizeItem)
+
+            let opacityItem = makeSliderMenuItem(
+                title: "투명도",
+                value: config.appearance.opacity,
+                min: Appearance.minOpacity,
+                max: Appearance.maxOpacity,
+                format: { "\(Int(($0 * 100).rounded()))%" },
+                action: #selector(opacitySliderMoved(_:)),
+                onLiveChange: { [weak self] val in
+                    guard let self else { return }
+                    self.config.appearance.opacity = Appearance.clampOpacity(val)
+                    self.applyOpacity()
+                },
+                onCommitValue: { [weak self] val in
+                    guard let self else { return }
+                    let finalOpacity = Appearance.clampOpacity((val * 100).rounded() / 100)
+                    self.config.appearance.opacity = finalOpacity
+                    self.applyOpacity()
+                    self.commitAppearance({ var a = $0; a.opacity = finalOpacity; return a }, fallback: snapshot)
+                }
+            )
+            targetMenu.addItem(opacityItem)
+
+            let positionItem = NSMenuItem(title: "위치", action: nil, keyEquivalent: "")
+            let posMenu = NSMenu(title: "위치")
+            posMenu.autoenablesItems = false
+            for (title, pos) in [("아래쪽", DockPosition.bottom), ("위쪽", .top), ("왼쪽", .left), ("오른쪽", .right)] {
+                let sub = NSMenuItem(title: title, action: #selector(changePosition(_:)), keyEquivalent: "")
+                sub.target = self
+                sub.representedObject = pos.rawValue
+                sub.state = config.appearance.position == pos ? .on : .off
+                sub.isEnabled = configError == nil
+                posMenu.addItem(sub)
+            }
+            positionItem.submenu = posMenu
+            positionItem.isEnabled = configError == nil
+            targetMenu.addItem(positionItem)
             targetMenu.addItem(.separator())
         }
         let replaceItem = NSMenuItem(title: "원래 Dock 숨기기", action: #selector(toggleReplaceSystemDock), keyEquivalent: "")

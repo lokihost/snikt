@@ -136,6 +136,76 @@ check("대체 모드는 원래 Dock 자리에 배치", barOrigin(size: bar, scre
 check("아이콘 크기 한계", iconSize(count: 0, overflow: -5) == 44 && iconSize(count: 20, overflow: 101) == 38
     && iconSize(count: 10, overflow: 5000) == 24)
 
+// 크기·투명도·위치 (네 방향 배치, 상단 메뉴막대 여백, 양 끝 8pt 제외 자동 축소, 세로 놓기·네 방향 끌어 삭제, 안쪽 팝오버 모서리)
+let visibleWithMenuAndBottomDock = CGRect(x: 0, y: 70, width: 1000, height: 700)  // 아래 Dock 70, 위 메뉴 막대 30 (maxY=770)
+let vBar = CGSize(width: 64, height: 300)
+check("위치 네 방향 원점 (기본 모드: 하·상·좌·우, 메뉴 막대 아래 8pt 여백)",
+      barOrigin(size: bar, screen: screen, visible: visibleWithMenuAndBottomDock, dock: SystemDock(), position: .bottom) == CGPoint(x: 300, y: 78)
+      && barOrigin(size: bar, screen: screen, visible: visibleWithMenuAndBottomDock, dock: SystemDock(), position: .top) == CGPoint(x: 300, y: 702)
+      && barOrigin(size: vBar, screen: screen, visible: visibleWithMenuAndBottomDock, dock: SystemDock(), position: .left) == CGPoint(x: 8, y: 270)
+      && barOrigin(size: vBar, screen: screen, visible: visibleWithMenuAndBottomDock, dock: SystemDock(), position: .right) == CGPoint(x: 928, y: 270))
+check("위치 네 방향 원점 (대체 모드: 하·상·좌·우 + 원래 Dock 좌·우 자동숨김 회피)",
+      barOrigin(size: bar, screen: screen, visible: visibleWithMenuAndBottomDock, dock: SystemDock(), replaceSystemDock: true, position: .bottom) == CGPoint(x: 300, y: 8)
+      && barOrigin(size: bar, screen: screen, visible: visibleWithMenuAndBottomDock, dock: SystemDock(), replaceSystemDock: true, position: .top) == CGPoint(x: 300, y: 702)
+      && barOrigin(size: vBar, screen: screen, visible: visibleWithMenuAndBottomDock, dock: SystemDock(), replaceSystemDock: true, position: .left) == CGPoint(x: 8, y: 235)
+      && barOrigin(size: vBar, screen: screen, visible: visibleWithMenuAndBottomDock, dock: SystemDock(), replaceSystemDock: true, position: .right) == CGPoint(x: 928, y: 235)
+      && barOrigin(size: vBar, screen: screen, visible: CGRect(x: 0, y: 0, width: 1000, height: 770),
+                   dock: SystemDock(orientation: .left, autohide: true, tileSize: 50), replaceSystemDock: false, position: .left) == CGPoint(x: 82, y: 235)
+      && barOrigin(size: vBar, screen: screen, visible: CGRect(x: 0, y: 0, width: 1000, height: 770),
+                   dock: SystemDock(orientation: .right, autohide: true, tileSize: 50), replaceSystemDock: false, position: .right) == CGPoint(x: 854, y: 235))
+
+check("네 방향 허용 길이(양 끝 8pt 제외) 및 자동 축소(하한 24pt, 설정값 불변)",
+      maxBarLength(screen: screen, visible: visibleWithMenuAndBottomDock, position: .bottom, replaceSystemDock: false) == 984
+      && maxBarLength(screen: screen, visible: visibleWithMenuAndBottomDock, position: .top, replaceSystemDock: true) == 984
+      && maxBarLength(screen: screen, visible: visibleWithMenuAndBottomDock, position: .left, replaceSystemDock: false) == 684
+      && maxBarLength(screen: screen, visible: visibleWithMenuAndBottomDock, position: .right, replaceSystemDock: true) == 754
+      && fittedIconSize(base: 80, count: 10, measuredLength: 1084, screen: screen, visible: visibleWithMenuAndBottomDock, position: .bottom, replaceSystemDock: false) == 70
+      && fittedIconSize(base: 80, count: 10, measuredLength: 1084, screen: screen, visible: visibleWithMenuAndBottomDock, position: .top, replaceSystemDock: true) == 70
+      && fittedIconSize(base: 64, count: 10, measuredLength: 784, screen: screen, visible: visibleWithMenuAndBottomDock, position: .left, replaceSystemDock: false) == 54
+      && fittedIconSize(base: 64, count: 10, measuredLength: 5000, screen: screen, visible: visibleWithMenuAndBottomDock, position: .right, replaceSystemDock: true) == 24)
+
+check("네 방향 팝오버 안쪽 모서리 (unflipped·flipped)",
+      inwardRectEdge(for: .bottom, isFlipped: false) == .maxYEdge
+      && inwardRectEdge(for: .top, isFlipped: false) == .minYEdge
+      && inwardRectEdge(for: .left, isFlipped: false) == .maxXEdge
+      && inwardRectEdge(for: .right, isFlipped: false) == .minXEdge
+      && inwardRectEdge(for: .bottom, isFlipped: true) == .minYEdge
+      && inwardRectEdge(for: .top, isFlipped: true) == .maxYEdge)
+
+// 네 방향 놓기·삭제 판정 (가로축 vs 세로축 위→아래 + 반대쪽 60pt 삭제)
+let topBarRect = CGRect(x: 100, y: 700, width: 500, height: 64)
+let topAreas = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 100, y: 700, width: 150, height: 64), icons: [
+    .init(appID: "A", midX: 130, midY: 732),
+    .init(appID: "B", midX: 180, midY: 732),
+])]
+check("상단 막대 놓기·아래쪽(반대쪽) 끌어 삭제",
+      classifyDrop(point: CGPoint(x: 155, y: 732), barFrame: topBarRect, appsBlocks: topAreas, removable: true, position: .top) == .move(blockIndex: 0, beforeAppID: "B")
+      && classifyDrop(point: CGPoint(x: 200, y: 639), barFrame: topBarRect, appsBlocks: topAreas, removable: true, position: .top) == .remove
+      && classifyDrop(point: CGPoint(x: 200, y: 650), barFrame: topBarRect, appsBlocks: topAreas, removable: true, position: .top) == .cancel)
+
+let leftBarRect = CGRect(x: 8, y: 200, width: 64, height: 300)
+let leftAreas = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 8, y: 300, width: 64, height: 180), icons: [
+    .init(appID: "Top", midX: 40, midY: 450),
+    .init(appID: "Mid", midX: 40, midY: 400),
+    .init(appID: "Bot", midX: 40, midY: 350),
+])]
+check("왼쪽 세로 막대: 세로축(위→아래) 놓을 자리 + 오른쪽(반대쪽) 60pt 끌어 삭제",
+      classifyDrop(point: CGPoint(x: 40, y: 470), barFrame: leftBarRect, appsBlocks: leftAreas, removable: true, position: .left) == .move(blockIndex: 0, beforeAppID: "Top")
+      && classifyDrop(point: CGPoint(x: 40, y: 425), barFrame: leftBarRect, appsBlocks: leftAreas, removable: true, position: .left) == .move(blockIndex: 0, beforeAppID: "Mid")
+      && classifyDrop(point: CGPoint(x: 40, y: 320), barFrame: leftBarRect, appsBlocks: leftAreas, removable: true, position: .left) == .move(blockIndex: 0, beforeAppID: nil)
+      && classifyDrop(point: CGPoint(x: 133, y: 380), barFrame: leftBarRect, appsBlocks: leftAreas, removable: true, position: .left) == .remove
+      && classifyDrop(point: CGPoint(x: 120, y: 380), barFrame: leftBarRect, appsBlocks: leftAreas, removable: true, position: .left) == .cancel)
+
+let rightBarRect = CGRect(x: 928, y: 200, width: 64, height: 300)
+let rightAreas = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 928, y: 300, width: 64, height: 180), icons: [
+    .init(appID: "Top", midX: 960, midY: 450),
+    .init(appID: "Bot", midX: 960, midY: 350),
+])]
+check("오른쪽 세로 막대: 세로축 놓을 자리 + 왼쪽(반대쪽) 60pt 끌어 삭제",
+      classifyDrop(point: CGPoint(x: 960, y: 400), barFrame: rightBarRect, appsBlocks: rightAreas, removable: true, position: .right) == .move(blockIndex: 0, beforeAppID: "Bot")
+      && classifyDrop(point: CGPoint(x: 867, y: 380), barFrame: rightBarRect, appsBlocks: rightAreas, removable: true, position: .right) == .remove
+      && classifyDrop(point: CGPoint(x: 880, y: 380), barFrame: rightBarRect, appsBlocks: rightAreas, removable: true, position: .right) == .cancel)
+
 // 원래 Dock 숨기기·복구
 let expectedHideCommands = [
     ["/usr/bin/defaults", "write", "com.apple.dock", "autohide", "-bool", "true"],
@@ -388,6 +458,29 @@ check("nit 4: 정상 복구 시 없는 키 delete 는 건너뛰고 파일을 지
       ])
 try Data(#"{"blocks":[{"type":"clock"}]}"#.utf8).write(to: file)
 check("모르는 블록 종류는 오류", message { _ = try Config.load(from: file) } != nil)
+
+// appearance 파싱·클램프·오류·부분 저장 검증
+try Data(#"{"usageCommand":["/bin/x"]}"#.utf8).write(to: file)
+check("appearance 생략 시 기본값(44, 1.0, bottom)", try Config.load(from: file).appearance == Appearance(iconSize: 44, opacity: 1.0, position: .bottom))
+try Data(#"{"appearance":{"iconSize":12,"opacity":5.0,"position":"left","extraKey":"keep"},"topExtra":7}"#.utf8).write(to: file)
+let clampedLoaded = try Config.load(from: file)
+check("appearance 범위 밖 수는 끝값(32~96, 0.2~1.0)으로 맞춤",
+      clampedLoaded.appearance == Appearance(iconSize: 32, opacity: 1.0, position: .left))
+try Data(#"{"appearance":{"iconSize":200,"opacity":-1,"position":"top"}}"#.utf8).write(to: file)
+check("appearance 상한·하한 반대쪽 클램프",
+      try Config.load(from: file).appearance == Appearance(iconSize: 96, opacity: 0.2, position: .top))
+try Data(#"{"appearance":{"position":"center"}}"#.utf8).write(to: file)
+check("모르는 position 은 설정 오류", message { _ = try Config.load(from: file) } != nil)
+try Data(#"{"appearance":{"iconSize":48,"opacity":0.8,"position":"right","extraKey":"keep"},"topExtra":7}"#.utf8).write(to: file)
+let updatedAppearance = try Config.update(at: file, .appearance { var a = $0; a.opacity = 0.5; return a })
+let rawAfterAppearance = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]
+let rawAppearanceObj = rawAfterAppearance?["appearance"] as? [String: Any]
+check("Config.update(.appearance) 저장 및 최상위·appearance 내부 모르는 키 보존",
+      updatedAppearance.appearance == Appearance(iconSize: 48, opacity: 0.5, position: .right)
+      && (rawAfterAppearance?["topExtra"] as? Int) == 7
+      && (rawAppearanceObj?["extraKey"] as? String) == "keep")
+check("위치를 바꿔도 대체 모드 숨김 판정은 그대로 유지",
+      DockPosition.allCases.allSatisfy { _ in dockSyncAction(replaceSystemDock: true, hasRestoreFile: true) == .hide })
 try FileManager.default.removeItem(at: folder)
 
 // 명령 실행

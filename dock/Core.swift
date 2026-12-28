@@ -12,6 +12,63 @@ struct Block: Codable, Equatable {
     var apps: [String]?
 }
 
+enum DockPosition: String, Codable, CaseIterable, Equatable, Sendable {
+    case bottom, top, left, right
+
+    var isVertical: Bool { self == .left || self == .right }
+}
+
+struct Appearance: Codable, Equatable, Sendable {
+    static let defaultIconSize: CGFloat = 44
+    static let minIconSize: CGFloat = 32
+    static let maxIconSize: CGFloat = 96
+    static let minDisplayIconSize: CGFloat = 24
+    static let defaultOpacity: Double = 1.0
+    static let minOpacity: Double = 0.2
+    static let maxOpacity: Double = 1.0
+
+    var iconSize: CGFloat
+    var opacity: Double
+    var position: DockPosition
+
+    static func clampIconSize(_ value: CGFloat) -> CGFloat {
+        min(maxIconSize, max(minIconSize, value))
+    }
+
+    static func clampOpacity(_ value: Double) -> Double {
+        min(maxOpacity, max(minOpacity, value))
+    }
+
+    init(iconSize: CGFloat = Self.defaultIconSize,
+         opacity: Double = Self.defaultOpacity,
+         position: DockPosition = .bottom) {
+        self.iconSize = Self.clampIconSize(iconSize)
+        self.opacity = Self.clampOpacity(opacity)
+        self.position = position
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let rawSize = try c.decodeIfPresent(Double.self, forKey: .iconSize) {
+            guard rawSize.isFinite else {
+                throw DecodingError.dataCorruptedError(forKey: .iconSize, in: c, debugDescription: "유한한 수가 아닙니다.")
+            }
+            iconSize = Self.clampIconSize(CGFloat(rawSize))
+        } else {
+            iconSize = Self.defaultIconSize
+        }
+        if let rawOpacity = try c.decodeIfPresent(Double.self, forKey: .opacity) {
+            guard rawOpacity.isFinite else {
+                throw DecodingError.dataCorruptedError(forKey: .opacity, in: c, debugDescription: "유한한 수가 아닙니다.")
+            }
+            opacity = Self.clampOpacity(rawOpacity)
+        } else {
+            opacity = Self.defaultOpacity
+        }
+        position = try c.decodeIfPresent(DockPosition.self, forKey: .position) ?? .bottom
+    }
+}
+
 struct Config: Codable, Equatable {
     var blocks = [
         Block(type: .apps, apps: ["com.apple.finder", "com.apple.Safari", "com.apple.systempreferences"]),
@@ -23,6 +80,7 @@ struct Config: Codable, Equatable {
     var icons: [String: String] = [:]  // provider → 아이콘 파일 경로
     var replaceSystemDock = false
     var hiddenProviders: [String] = []
+    var appearance = Appearance()
 
     init() {}
 
@@ -33,12 +91,14 @@ struct Config: Codable, Equatable {
         icons = try c.decodeIfPresent([String: String].self, forKey: .icons) ?? icons
         replaceSystemDock = try c.decodeIfPresent(Bool.self, forKey: .replaceSystemDock) ?? replaceSystemDock
         hiddenProviders = try c.decodeIfPresent([String].self, forKey: .hiddenProviders) ?? hiddenProviders
+        appearance = try c.decodeIfPresent(Appearance.self, forKey: .appearance) ?? appearance
     }
 
     enum Patch {
         case replaceSystemDock(Bool)
         case hiddenProviders(([String]) -> [String])
         case blocks(([Block]) -> [Block])
+        case appearance((Appearance) -> Appearance)
     }
 
     private static func writeJSON(_ object: [String: Any], to url: URL) throws {
@@ -109,6 +169,15 @@ struct Config: Codable, Equatable {
             let existingRawBlocks = raw["blocks"] as? [[String: Any]] ?? []
             raw["blocks"] = try mergeBlocks(next, with: existingRawBlocks, previousCount: previousCount)
             disk.blocks = next
+        case .appearance(let transform):
+            let rawNext = transform(disk.appearance)
+            let next = Appearance(iconSize: rawNext.iconSize, opacity: rawNext.opacity, position: rawNext.position)
+            disk.appearance = next
+            var rawAppearance = (raw["appearance"] as? [String: Any]) ?? [:]
+            rawAppearance["iconSize"] = Double(next.iconSize)
+            rawAppearance["opacity"] = (next.opacity * 1000).rounded() / 1000
+            rawAppearance["position"] = next.position.rawValue
+            raw["appearance"] = rawAppearance
         }
         try writeJSON(raw, to: url)
         return disk
@@ -228,6 +297,13 @@ struct AppsBlockDropArea: Equatable {
     struct IconSlot: Equatable {
         let appID: String
         let midX: CGFloat
+        var midY: CGFloat
+
+        init(appID: String, midX: CGFloat, midY: CGFloat = 0) {
+            self.appID = appID
+            self.midX = midX
+            self.midY = midY
+        }
     }
     let blockIndex: Int
     let frame: CGRect
@@ -239,14 +315,32 @@ func isDragStart(from start: CGPoint, to current: CGPoint, threshold: CGFloat = 
     hypot(current.x - start.x, current.y - start.y) >= threshold
 }
 
+/// 막대가 붙은 가장자리의 반대쪽(화면 안쪽)으로 문턱 이상 끌어냈는지 판정한다.
+func isPastRemoveThreshold(point: CGPoint, barFrame: CGRect, position: DockPosition, threshold: CGFloat = 60) -> Bool {
+    switch position {
+    case .bottom: point.y > barFrame.maxY + threshold
+    case .top: point.y < barFrame.minY - threshold
+    case .left: point.x > barFrame.maxX + threshold
+    case .right: point.x < barFrame.minX - threshold
+    }
+}
+
 /// 끌기 끝 지점(화면 좌표)으로 이동·삭제·취소를 판정한다.
+/// 가로 배치는 왼쪽→오른쪽(midX 증가), 세로 배치는 위→아래(화면 좌표 midY 감소) 순서로 슬롯을 고른다.
 func classifyDrop(point: CGPoint, barFrame: CGRect, appsBlocks: [AppsBlockDropArea],
-                  removable: Bool, removeThreshold: CGFloat = 60) -> DockDropResult {
-    for block in appsBlocks where block.frame.insetBy(dx: -10, dy: -18).contains(point) {
-        let beforeAppID = block.icons.first(where: { $0.midX >= point.x })?.appID
+                  removable: Bool, position: DockPosition = .bottom,
+                  removeThreshold: CGFloat = 60) -> DockDropResult {
+    let dx: CGFloat = position.isVertical ? -18 : -10
+    let dy: CGFloat = position.isVertical ? -10 : -18
+    for block in appsBlocks where block.frame.insetBy(dx: dx, dy: dy).contains(point) {
+        let beforeAppID: String? = if position.isVertical {
+            block.icons.first(where: { $0.midY <= point.y })?.appID
+        } else {
+            block.icons.first(where: { $0.midX >= point.x })?.appID
+        }
         return .move(blockIndex: block.blockIndex, beforeAppID: beforeAppID)
     }
-    if removable && point.y > barFrame.maxY + removeThreshold {
+    if removable && isPastRemoveThreshold(point: point, barFrame: barFrame, position: position, threshold: removeThreshold) {
         return .remove
     }
     return .cancel
@@ -254,21 +348,86 @@ func classifyDrop(point: CGPoint, barFrame: CGRect, appsBlocks: [AppsBlockDropAr
 
 // MARK: 배치
 
-struct SystemDock {
-    var atBottom = true
+struct SystemDock: Equatable {
+    enum Orientation: String, Equatable { case bottom, left, right }
+    var orientation: Orientation = .bottom
     var autohide = false
     var tileSize: CGFloat = 64
+
+    var atBottom: Bool {
+        get { orientation == .bottom }
+        set { orientation = newValue ? .bottom : .right }
+    }
+
+    init(orientation: Orientation, autohide: Bool = false, tileSize: CGFloat = 64) {
+        self.orientation = orientation
+        self.autohide = autohide
+        self.tileSize = tileSize
+    }
+
+    init(atBottom: Bool = true, autohide: Bool = false, tileSize: CGFloat = 64) {
+        self.orientation = atBottom ? .bottom : .right
+        self.autohide = autohide
+        self.tileSize = tileSize
+    }
 }
 
-/// 원래 Dock 위, 가로 가운데. 대체 모드에서는 화면 맨 아래(원래 Dock 자리)에 놓는다.
-/// 자동으로 숨는 Dock 은 visibleFrame 에 안 잡히므로 나타날 자리를 비워 둔다.
-func barOrigin(size: CGSize, screen: CGRect, visible: CGRect, dock: SystemDock, replaceSystemDock: Bool = false) -> CGPoint {
-    if replaceSystemDock {
-        return CGPoint(x: screen.midX - size.width / 2, y: screen.minY + 8)
+/// 양 끝 여백 8pt 를 뺀 막대의 최대 허용 길이.
+/// 세로 배치에서도 위쪽 메뉴 막대(visible.maxY 위)는 침범하지 않는다.
+func maxBarLength(screen: CGRect, visible: CGRect, position: DockPosition, replaceSystemDock: Bool) -> CGFloat {
+    let span: CGFloat = if position.isVertical {
+        replaceSystemDock ? (visible.maxY - screen.minY) : visible.height
+    } else {
+        replaceSystemDock ? screen.width : visible.width
     }
-    var reserved = visible.minY - screen.minY
-    if dock.atBottom && dock.autohide { reserved = max(reserved, dock.tileSize + 24) }
-    return CGPoint(x: visible.midX - size.width / 2, y: screen.minY + reserved + 8)
+    return max(0, span - 16)
+}
+
+/// 선택한 방향(하·상·좌·우)에 맞춰 막대 원점을 계산한다.
+/// 상단은 메뉴 막대 바로 아래(visible.maxY)에 아래쪽과 같은 8pt 여백을 둔다.
+func barOrigin(size: CGSize, screen: CGRect, visible: CGRect, dock: SystemDock,
+               replaceSystemDock: Bool = false, position: DockPosition = .bottom) -> CGPoint {
+    let margin: CGFloat = 8
+    switch position {
+    case .bottom:
+        if replaceSystemDock {
+            return CGPoint(x: screen.midX - size.width / 2, y: screen.minY + margin)
+        }
+        var reserved = visible.minY - screen.minY
+        if dock.orientation == .bottom && dock.autohide { reserved = max(reserved, dock.tileSize + 24) }
+        return CGPoint(x: visible.midX - size.width / 2, y: screen.minY + reserved + margin)
+    case .top:
+        let centerX = replaceSystemDock ? screen.midX : visible.midX
+        return CGPoint(x: centerX - size.width / 2, y: visible.maxY - size.height - margin)
+    case .left:
+        let minY = replaceSystemDock ? screen.minY : visible.minY
+        let centerY = (minY + visible.maxY - size.height) / 2
+        if replaceSystemDock {
+            return CGPoint(x: screen.minX + margin, y: centerY)
+        }
+        var reserved = visible.minX - screen.minX
+        if dock.orientation == .left && dock.autohide { reserved = max(reserved, dock.tileSize + 24) }
+        return CGPoint(x: screen.minX + reserved + margin, y: centerY)
+    case .right:
+        let minY = replaceSystemDock ? screen.minY : visible.minY
+        let centerY = (minY + visible.maxY - size.height) / 2
+        if replaceSystemDock {
+            return CGPoint(x: screen.maxX - size.width - margin, y: centerY)
+        }
+        var reserved = screen.maxX - visible.maxX
+        if dock.orientation == .right && dock.autohide { reserved = max(reserved, dock.tileSize + 24) }
+        return CGPoint(x: screen.maxX - reserved - size.width - margin, y: centerY)
+    }
+}
+
+/// 팝오버 등이 화면 안쪽으로 열리도록 기준 뷰의 안쪽 모서리를 돌려준다(뷰의 isFlipped 반영).
+func inwardRectEdge(for position: DockPosition, isFlipped: Bool = false) -> CGRectEdge {
+    switch position {
+    case .bottom: isFlipped ? .minYEdge : .maxYEdge
+    case .top: isFlipped ? .maxYEdge : .minYEdge
+    case .left: .maxXEdge
+    case .right: .minXEdge
+    }
 }
 
 // MARK: 원래 Dock 숨기기·복구
@@ -440,10 +599,20 @@ func performDockRestore(restoreURL: URL,
     }
 }
 
-/// 기본 크기로 놓았을 때 화면을 넘는 폭(overflow)을 아이콘 수로 나눠 줄인다.
+/// 설정 크기로 놓았을 때 화면을 넘는 길이(overflow)를 아이콘 수로 나눠 줄인다. 하한 24pt.
 // ponytail: 24pt 까지만 줄인다. 그래도 넘칠 만큼 앱이 많으면 양끝이 잘린다 — 필요해지면 스크롤.
-func iconSize(count: Int, overflow: CGFloat) -> CGFloat {
-    max(24, 44 - (max(0, overflow) / CGFloat(max(count, 1))).rounded(.up))
+func iconSize(base: CGFloat = Appearance.defaultIconSize, count: Int, overflow: CGFloat) -> CGFloat {
+    let clampedBase = Appearance.clampIconSize(base)
+    guard count > 0, overflow > 0 else { return clampedBase }
+    return max(Appearance.minDisplayIconSize, clampedBase - (overflow / CGFloat(count)).rounded(.up))
+}
+
+/// 네 방향 모두에서 화면 허용 길이(양 끝 8pt 여백 제외)에 들어갈 때까지 줄인 표시용 아이콘 크기를 돌려준다.
+func fittedIconSize(base: CGFloat, count: Int, measuredLength: CGFloat,
+                    screen: CGRect, visible: CGRect, position: DockPosition,
+                    replaceSystemDock: Bool) -> CGFloat {
+    let maxLen = maxBarLength(screen: screen, visible: visible, position: position, replaceSystemDock: replaceSystemDock)
+    return iconSize(base: base, count: count, overflow: measuredLength - maxLen)
 }
 
 // MARK: 사용량

@@ -35,17 +35,19 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
   "usageCommand": ["/opt/homebrew/bin/baton", "usage", "--json"],
   "icons": {"cursor": "~/Pictures/my-icon.png"},
   "replaceSystemDock": false,
-  "hiddenProviders": []
+  "hiddenProviders": [],
+  "appearance": {"iconSize": 44, "opacity": 1.0, "position": "bottom"}
 }
 ```
 
 | 키 | 뜻 |
 |---|---|
-| `blocks` | 왼쪽부터 놓을 블록. 빈 블록은 그리지 않습니다. |
+| `blocks` | 순서대로 놓을 블록(가로 배치는 왼쪽→오른쪽, 세로 배치는 위→아래). 빈 블록은 그리지 않습니다. |
 | `usageCommand` | 사용량 JSON 을 출력하는 명령. 첫 값은 절대경로이고 나머지는 인자입니다. |
 | `icons` | 공급자(`provider` 값)별 아이콘 파일. 선택 사항입니다. |
-| `replaceSystemDock` | `true` 면 원래 Dock 을 숨기고 화면 맨 아래(원래 Dock 자리)에 놓습니다. 기본값 `false`. |
+| `replaceSystemDock` | `true` 면 원래 Dock 을 숨기고 가장자리 끝까지 사용해 배치합니다(위치를 바꿔도 숨김은 유지). 기본값 `false`. |
 | `hiddenProviders` | 사용량 영역과 팝오버에서 숨길 공급자(`provider` 값) 목록. 기본값 `[]` (새 공급자는 기본 표시). |
+| `appearance` | 막대 모양. `iconSize`(32~96, 기본 44), `opacity`(0.2~1.0, 유리 판 불투명도, 기본 1.0), `position`(`bottom`·`top`·`left`·`right`, 기본 `bottom`). 범위 밖 수는 가까운 끝값으로 맞추고, 모르는 `position` 은 오류로 처리합니다. 막대 빈 곳이나 블록 우클릭 메뉴에서도 바로 조절할 수 있습니다. |
 
 블록 종류:
 
