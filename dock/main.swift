@@ -2,22 +2,145 @@ import AppKit
 import ApplicationServices
 import QuartzCore
 
-@MainActor
-final class AXWindowHandle: NSObject {
+struct AXWindowSnapshot: Equatable, Sendable {
     let pid: pid_t
     let appID: String
     let appName: String
     let title: String
     let isMinimized: Bool
-    let element: AXUIElement
+    let windowIndex: Int
+}
 
-    init(pid: pid_t, appID: String, appName: String, title: String, isMinimized: Bool, element: AXUIElement) {
-        self.pid = pid
-        self.appID = appID
-        self.appName = appName
-        self.title = title
-        self.isMinimized = isMinimized
-        self.element = element
+struct AXPollSnapshot: Equatable, Sendable {
+    let windowsByPID: [pid_t: [AXWindowSnapshot]]
+    let minimized: [AXWindowSnapshot]
+    let badgesByBundleID: [String: String]
+    let badgesByTitle: [String: String]
+}
+
+@MainActor
+final class AXWindowHandle: NSObject {
+    let snapshot: AXWindowSnapshot
+    init(snapshot: AXWindowSnapshot) {
+        self.snapshot = snapshot
+    }
+}
+
+private func queryAXStandardWindows(pid: pid_t, appID: String, appName: String, timeout: Float = 0.25) -> [AXWindowSnapshot] {
+    let appEl = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(appEl, timeout)
+    var rawWindows: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWindows) == .success,
+          let list = rawWindows as? [AXUIElement] else { return [] }
+    var result: [AXWindowSnapshot] = []
+    for (idx, win) in list.enumerated() {
+        AXUIElementSetMessagingTimeout(win, timeout)
+        var subroleRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(win, kAXSubroleAttribute as CFString, &subroleRef) == .success,
+           let subrole = subroleRef as? String,
+           subrole != kAXStandardWindowSubrole as String {
+            continue
+        }
+        var titleRef: CFTypeRef?
+        let title = (AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleRef) == .success
+                     ? (titleRef as? String) : nil) ?? ""
+        var minRef: CFTypeRef?
+        let minimized = (AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minRef) == .success
+                         ? ((minRef as? NSNumber)?.boolValue ?? false) : false)
+        result.append(AXWindowSnapshot(pid: pid, appID: appID, appName: appName, title: title, isMinimized: minimized, windowIndex: idx))
+    }
+    return result
+}
+
+/// 시스템 Dock 프로세스의 AXList 항목에서 `AXStatusLabel`(배지 숫자/문자)을 읽는다(손쉬운 사용 권한이 있을 때만).
+private func querySystemDockBadges(dockPID: pid_t, timeout: Float = 0.25) -> (byBundleID: [String: String], byTitle: [String: String]) {
+    let dockEl = AXUIElementCreateApplication(dockPID)
+    AXUIElementSetMessagingTimeout(dockEl, timeout)
+    var childrenRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(dockEl, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+          let children = childrenRef as? [AXUIElement] else { return ([:], [:]) }
+    var byBundleID: [String: String] = [:]
+    var byTitle: [String: String] = [:]
+    for child in children {
+        AXUIElementSetMessagingTimeout(child, timeout)
+        var roleRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleRef) == .success,
+              (roleRef as? String) == (kAXListRole as String) else { continue }
+        var itemsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(child, kAXChildrenAttribute as CFString, &itemsRef) == .success,
+              let items = itemsRef as? [AXUIElement] else { continue }
+        for item in items {
+            AXUIElementSetMessagingTimeout(item, timeout)
+            var statusRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(item, "AXStatusLabel" as CFString, &statusRef) == .success,
+                  let badge = (statusRef as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !badge.isEmpty else { continue }
+            var titleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(item, kAXTitleAttribute as CFString, &titleRef) == .success,
+               let title = titleRef as? String, !title.isEmpty {
+                byTitle[title] = badge
+            }
+            var urlRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(item, kAXURLAttribute as CFString, &urlRef) == .success,
+               let url = urlRef as? URL,
+               let bundleID = Bundle(url: url)?.bundleIdentifier {
+                byBundleID[bundleID] = badge
+            }
+        }
+    }
+    return (byBundleID, byTitle)
+}
+
+private func fetchAXPollSnapshot(apps: [(pid: pid_t, appID: String, appName: String)], dockPID: pid_t?) -> AXPollSnapshot {
+    var byPID: [pid_t: [AXWindowSnapshot]] = [:]
+    var minimized: [AXWindowSnapshot] = []
+    for app in apps {
+        let wins = queryAXStandardWindows(pid: app.pid, appID: app.appID, appName: app.appName)
+        if !wins.isEmpty {
+            byPID[app.pid] = wins
+            minimized.append(contentsOf: wins.filter(\.isMinimized))
+        }
+    }
+    let badges = dockPID.map { querySystemDockBadges(dockPID: $0) } ?? ([:], [:])
+    return AXPollSnapshot(windowsByPID: byPID, minimized: minimized, badgesByBundleID: badges.0, badgesByTitle: badges.1)
+}
+
+private func raiseAXWindowOffMain(snapshot: AXWindowSnapshot, timeout: Float = 0.3) {
+    let appEl = AXUIElementCreateApplication(snapshot.pid)
+    AXUIElementSetMessagingTimeout(appEl, timeout)
+    var rawWindows: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWindows) == .success,
+          let list = rawWindows as? [AXUIElement], !list.isEmpty else { return }
+    let chosen: AXUIElement? = if list.indices.contains(snapshot.windowIndex) {
+        list[snapshot.windowIndex]
+    } else {
+        list.first { win in
+            var titleRef: CFTypeRef?
+            return AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleRef) == .success
+                && (titleRef as? String) == snapshot.title
+        }
+    }
+    guard let win = chosen else { return }
+    AXUIElementSetMessagingTimeout(win, timeout)
+    if snapshot.isMinimized {
+        AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+    }
+    AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+}
+
+private func unminimizeAllAXWindowsOffMain(pid: pid_t, timeout: Float = 0.3) {
+    let appEl = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(appEl, timeout)
+    var rawWindows: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWindows) == .success,
+          let list = rawWindows as? [AXUIElement] else { return }
+    for win in list {
+        AXUIElementSetMessagingTimeout(win, timeout)
+        var minRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minRef) == .success,
+           (minRef as? NSNumber)?.boolValue == true {
+            AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        }
     }
 }
 
@@ -50,6 +173,44 @@ final class BarButton: NSButton {
     var onHoverChange: ((BarButton, Bool) -> Void)?
     var onLeftMouseDown: ((BarButton, NSEvent) -> Void)?
     private var hoverTrackingArea: NSTrackingArea?
+    private var badgeContainer: NSView?
+    private var badgeField: NSTextField?
+
+    func setBadgeText(_ text: String?) {
+        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else {
+            badgeContainer?.isHidden = true
+            return
+        }
+        if badgeContainer == nil {
+            let box = NSView()
+            box.wantsLayer = true
+            box.translatesAutoresizingMaskIntoConstraints = false
+            box.layer?.backgroundColor = NSColor.systemRed.cgColor
+            box.layer?.cornerRadius = 8
+            let lbl = NSTextField(labelWithString: "")
+            lbl.font = .systemFont(ofSize: 10, weight: .bold)
+            lbl.textColor = .white
+            lbl.alignment = .center
+            lbl.translatesAutoresizingMaskIntoConstraints = false
+            box.addSubview(lbl)
+            addSubview(box)
+            NSLayoutConstraint.activate([
+                lbl.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 4),
+                lbl.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -4),
+                lbl.topAnchor.constraint(equalTo: box.topAnchor, constant: 1),
+                lbl.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -1),
+                box.heightAnchor.constraint(greaterThanOrEqualToConstant: 16),
+                box.widthAnchor.constraint(greaterThanOrEqualToConstant: 16),
+                box.topAnchor.constraint(equalTo: topAnchor, constant: -2),
+                box.trailingAnchor.constraint(equalTo: trailingAnchor, constant: 2),
+            ])
+            badgeContainer = box
+            badgeField = lbl
+        }
+        badgeField?.stringValue = trimmed
+        badgeContainer?.isHidden = false
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -484,6 +645,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var pointerLocalMonitor: Any?
     var isMagnified = false
     var knownLoginItemPaths: Set<String>?
+    let axQueue = DispatchQueue(label: "lab.docklab.ax", qos: .utility)
+    var axPollInFlight = false
+    var cachedWindowsByPID: [pid_t: [AXWindowSnapshot]] = [:]
+    var cachedBadgesByBundleID: [String: String] = [:]
+    var cachedBadgesByTitle: [String: String] = [:]
     weak var trashButton: BarButton?
     var trashWatchSource: DispatchSourceFileSystemObject?
     var nameBalloonPanel: NSPanel?
@@ -1227,60 +1393,35 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         commitAppearance({ var a = $0; a.magnification = nextVal; return a }, fallback: snapshot)
     }
 
-    // MARK: 열린 창 · 최소화 창 (손쉬운 사용 권한이 있을 때 동작)
-
-    func queryAppWindows(pid: pid_t, appID: String, appName: String) -> [AXWindowHandle] {
-        guard AXIsProcessTrusted() else { return [] }
-        let appEl = AXUIElementCreateApplication(pid)
-        var rawWindows: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWindows) == .success,
-              let list = rawWindows as? [AXUIElement] else { return [] }
-        var result: [AXWindowHandle] = []
-        for win in list {
-            var subroleRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(win, kAXSubroleAttribute as CFString, &subroleRef) == .success,
-               let subrole = subroleRef as? String,
-               subrole != kAXStandardWindowSubrole as String {
-                continue
-            }
-            var titleRef: CFTypeRef?
-            let title = (AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleRef) == .success
-                         ? (titleRef as? String) : nil) ?? ""
-            var minRef: CFTypeRef?
-            let minimized = (AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minRef) == .success
-                             ? ((minRef as? NSNumber)?.boolValue ?? false) : false)
-            result.append(AXWindowHandle(pid: pid, appID: appID, appName: appName, title: title, isMinimized: minimized, element: win))
-        }
-        return result
-    }
+    // MARK: 열린 창 · 최소화 창 · 알림 배지 (손쉬운 사용 권한이 있을 때 백그라운드 조회)
 
     func focusAXWindow(_ handle: AXWindowHandle) {
-        if handle.isMinimized {
-            AXUIElementSetAttributeValue(handle.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-        }
-        AXUIElementPerformAction(handle.element, kAXRaiseAction as CFString)
-        if let app = NSRunningApplication(processIdentifier: handle.pid) {
-            if app.isHidden { app.unhide() }
-            app.activate(options: [.activateAllWindows])
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            self?.refreshMinimizedWindows()
+        let snap = handle.snapshot
+        axQueue.async { [weak self] in
+            raiseAXWindowOffMain(snapshot: snap)
+            DispatchQueue.main.async {
+                if let app = NSRunningApplication(processIdentifier: snap.pid) {
+                    if app.isHidden { app.unhide() }
+                    app.activate(options: [.activateAllWindows])
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    self?.refreshMinimizedWindows()
+                }
+            }
         }
     }
 
     @objc func selectContextWindow(_ sender: NSMenuItem) {
+        if appDrawer.isOpen { appDrawer.close(animate: true) }
         guard let handle = sender.representedObject as? AXWindowHandle else { return }
         focusAXWindow(handle)
     }
 
     @objc func restoreMinimizedWindow(_ sender: BarButton) {
         hideNameBalloon()
+        if appDrawer.isOpen { appDrawer.close(animate: true) }
         guard let handle = sender.axWindow else { return }
         focusAXWindow(handle)
-    }
-
-    func positionMinimizedPlate() {
-        positionAuxiliaryPlates()
     }
 
     func makeMinimizedTileIcon(appIcon: NSImage?) -> NSImage {
@@ -1299,18 +1440,63 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
     }
 
-    @objc func refreshMinimizedWindows() {
-        guard !isDragging, !isExternalDragging else { return }
-        var minimized: [AXWindowHandle] = []
-        if AXIsProcessTrusted() {
-            for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && !app.isTerminated {
-                let id = app.bundleIdentifier ?? "pid:\(app.processIdentifier)"
-                let name = app.localizedName ?? id
-                let wins = queryAppWindows(pid: app.processIdentifier, appID: id, appName: name).filter(\.isMinimized)
-                minimized.append(contentsOf: wins)
+    func badgeText(for appID: String, displayName: String?) -> String? {
+        if let byID = cachedBadgesByBundleID[appID] { return byID }
+        if let displayName, let byTitle = cachedBadgesByTitle[displayName] { return byTitle }
+        return nil
+    }
+
+    func applyBadgesToVisibleTiles() {
+        for plate in blockPlates() {
+            for view in plate.contentStack.arrangedSubviews {
+                guard let btn = tileButton(for: view), !btn.appID.isEmpty else { continue }
+                btn.setBadgeText(badgeText(for: btn.appID, displayName: btn.hoverTitle))
             }
         }
-        let sig = minimized.map { "\($0.pid):\($0.title)" }
+    }
+
+    @objc func refreshMinimizedWindows() {
+        guard !isDragging, !isExternalDragging else { return }
+        guard AXIsProcessTrusted() else {
+            cachedWindowsByPID = [:]
+            if !cachedBadgesByBundleID.isEmpty || !cachedBadgesByTitle.isEmpty {
+                cachedBadgesByBundleID = [:]
+                cachedBadgesByTitle = [:]
+                applyBadgesToVisibleTiles()
+            }
+            if minimizedPlate != nil {
+                applyMinimizedSnapshots([])
+            }
+            return
+        }
+        guard !axPollInFlight else { return }
+        axPollInFlight = true
+        let apps: [(pid: pid_t, appID: String, appName: String)] = NSWorkspace.shared.runningApplications.compactMap { app in
+            guard app.activationPolicy == .regular && !app.isTerminated else { return nil }
+            let id = app.bundleIdentifier ?? "pid:\(app.processIdentifier)"
+            return (app.processIdentifier, id, app.localizedName ?? id)
+        }
+        let dockPID = NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == "com.apple.dock" && !$0.isTerminated }?.processIdentifier
+        axQueue.async { [weak self] in
+            let snap = fetchAXPollSnapshot(apps: apps, dockPID: dockPID)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.axPollInFlight = false
+                self.cachedWindowsByPID = snap.windowsByPID
+                if snap.badgesByBundleID != self.cachedBadgesByBundleID || snap.badgesByTitle != self.cachedBadgesByTitle {
+                    self.cachedBadgesByBundleID = snap.badgesByBundleID
+                    self.cachedBadgesByTitle = snap.badgesByTitle
+                    self.applyBadgesToVisibleTiles()
+                }
+                if !self.isDragging && !self.isExternalDragging {
+                    self.applyMinimizedSnapshots(snap.minimized)
+                }
+            }
+        }
+    }
+
+    func applyMinimizedSnapshots(_ minimized: [AXWindowSnapshot]) {
+        let sig = minimized.map { "\($0.pid):\($0.windowIndex):\($0.title)" }
         guard sig != minimizedSignature else { return }
         minimizedSignature = sig
 
@@ -1321,8 +1507,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         if !minimized.isEmpty {
             let position = config.appearance.position
-            let tiles: [NSView] = minimized.prefix(8).map { handle in
-                let running = NSRunningApplication(processIdentifier: handle.pid)
+            let tiles: [NSView] = minimized.map { snap in
+                let handle = AXWindowHandle(snapshot: snap)
+                let running = NSRunningApplication(processIdentifier: snap.pid)
                 let icon = running?.bundleURL.map { NSWorkspace.shared.icon(forFile: $0.path) } ?? running?.icon
                 let button = BarButton(title: "", target: self, action: #selector(restoreMinimizedWindow(_:)))
                 button.axWindow = handle
@@ -1330,7 +1517,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 button.image = makeMinimizedTileIcon(appIcon: icon)
                 button.imagePosition = .imageOnly
                 button.imageScaling = .scaleProportionallyUpOrDown
-                let labelTitle = handle.title.isEmpty ? handle.appName : "\(handle.appName) — \(handle.title)"
+                let labelTitle = snap.title.isEmpty ? snap.appName : "\(snap.appName) — \(snap.title)"
                 button.hoverTitle = labelTitle
                 button.onHoverChange = { [weak self] btn, entered in self?.handleButtonHover(btn, entered: entered) }
                 button.setAccessibilityLabel("최소화된 창: \(labelTitle)")
@@ -1340,10 +1527,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 button.heightAnchor.constraint(equalTo: button.widthAnchor).isActive = true
                 return makeTileContainer(button: button, running: false, position: position)
             }
-            let row = stack(tiles, position.isVertical ? .vertical : .horizontal, spacing: 6, align: .centerY)
+            let row = stack(tiles, position.isVertical ? .vertical : .horizontal, spacing: 6,
+                            align: position.isVertical ? .centerX : .centerY)
             let plate = BlockPlateView(content: row, isVertical: position.isVertical, isEmptyApps: false, opacity: config.appearance.opacity)
             minimizedPlate = plate
-            positionMinimizedPlate()
+            positionAuxiliaryPlates()
         }
         layoutBar()
     }
@@ -1730,6 +1918,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleProportionallyUpOrDown
         button.hoverTitle = name
+        button.setBadgeText(badgeText(for: entry.id, displayName: name))
         button.onHoverChange = { [weak self] btn, entered in self?.handleButtonHover(btn, entered: entered) }
         let itemMenu = AppIconMenu(appID: entry.id, isPinned: pinnedBlockIndex != nil, pid: app?.processIdentifier)
         itemMenu.delegate = self
@@ -2441,17 +2630,22 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     @objc func showAllContextAppWindows(_ sender: NSMenuItem) {
+        if appDrawer.isOpen { appDrawer.close(animate: true) }
         let payload = sender.representedObject as? AppActionPayload
         let id = payload?.appID ?? (sender.representedObject as? String ?? "")
         guard !id.isEmpty, let app = runningApp(for: id, preferredPID: payload?.pid) else { return }
+        let pid = app.processIdentifier
         if app.isHidden { app.unhide() }
         if AXIsProcessTrusted() {
-            let wins = queryAppWindows(pid: app.processIdentifier, appID: id, appName: app.localizedName ?? id)
-            for win in wins where win.isMinimized {
-                AXUIElementSetAttributeValue(win.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            axQueue.async {
+                unminimizeAllAXWindowsOffMain(pid: pid)
+                DispatchQueue.main.async {
+                    NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateAllWindows])
+                }
             }
+        } else {
+            app.activate(options: [.activateAllWindows])
         }
-        app.activate(options: [.activateAllWindows])
     }
 
     @objc func hideContextApp(_ sender: NSMenuItem) {
@@ -3748,14 +3942,14 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             }
             if let running {
                 if AXIsProcessTrusted() {
-                    let wins = queryAppWindows(pid: running.processIdentifier, appID: appItemMenu.appID, appName: running.localizedName ?? appItemMenu.appID)
+                    let wins = cachedWindowsByPID[running.processIdentifier] ?? []
                     if !wins.isEmpty {
                         for win in wins.prefix(12) {
                             let labelText = win.title.isEmpty ? "(제목 없음)" : win.title
                             let prefix = win.isMinimized ? "◇ " : ""
                             let winItem = NSMenuItem(title: prefix + labelText, action: #selector(selectContextWindow(_:)), keyEquivalent: "")
                             winItem.target = self
-                            winItem.representedObject = win
+                            winItem.representedObject = AXWindowHandle(snapshot: win)
                             targetMenu.addItem(winItem)
                         }
                         targetMenu.addItem(.separator())
