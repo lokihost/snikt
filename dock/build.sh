@@ -4,7 +4,8 @@ cd "$(dirname "$0")"
 version=$(cat VERSION)
 app=DockLab.app
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp ../assets/icons/DockLab.icns "$app/Contents/Resources/"
 swiftc -swift-version 6 -O -warnings-as-errors -target arm64-apple-macos26.0 \
     Core.swift main.swift -o "$app/Contents/MacOS/DockLab"
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -13,6 +14,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <plist version="1.0"><dict>
     <key>CFBundleIdentifier</key><string>lab.docklab</string>
     <key>CFBundleName</key><string>DockLab</string>
+    <key>CFBundleIconFile</key><string>DockLab</string>
     <key>CFBundleExecutable</key><string>DockLab</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
