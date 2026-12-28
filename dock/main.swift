@@ -70,7 +70,8 @@ final class Gauge: NSView {
     var providers: [Provider] = []
     var updatedAt: Date?
     var usageError: String?
-    var usageRun = 0
+    var usageBroken = 0  // 마지막 성공 출력에서 읽지 못한 항목 수
+    var usageRunning = false
 
     let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     let usageButton = BarButton(title: "", target: nil, action: nil)
@@ -238,17 +239,17 @@ final class Gauge: NSView {
     // MARK: 사용량
 
     @objc func refreshUsage() {
-        usageRun += 1  // 설정을 바꾼 뒤 늦게 온 이전 결과를 버린다
-        let run = usageRun
         let command = config.usageCommand
-        guard !command.isEmpty else { return showUsage() }
+        guard shouldRunUsage(command: command, running: usageRunning, configBroken: configError != nil, shown: shown) else { return }
+        usageRunning = true
         DispatchQueue.global(qos: .utility).async {
             let result = Result { try parseUsage(runCommand(command)) }
             DispatchQueue.main.async {
-                guard run == self.usageRun else { return }
+                self.usageRunning = false
+                guard command == self.config.usageCommand else { return }  // 그사이 명령이 바뀌었으면 버린다
                 switch result {
-                case .success(let providers):
-                    self.providers = providers
+                case .success(let usage):
+                    (self.providers, self.usageBroken) = usage
                     self.updatedAt = Date()
                     self.usageError = nil
                 case .failure(let error):
@@ -347,10 +348,17 @@ final class Gauge: NSView {
         if popover.isShown { return popover.performClose(nil) }
         popover.contentViewController = popoverContent()
         popover.show(relativeTo: usageButton.bounds, of: usageButton, preferredEdge: .maxY)
+        removeClickMonitor()
+        guard popover.isShown else { return }  // 안 떴으면 닫힘 알림도 없어 감시를 뗄 곳이 없다
         // 앱이 비활성이라 바깥 클릭을 transient 만으로는 못 받는다. 마우스 감시는 권한이 필요 없다.
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             self?.popover.performClose(nil)
         }
+    }
+
+    func removeClickMonitor() {
+        if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
+        clickMonitor = nil
     }
 
     func popoverContent() -> NSViewController {
@@ -364,7 +372,11 @@ final class Gauge: NSView {
         } else {
             if !providers.isEmpty { rows.append(usageTable()) }
             rows.append(label("마지막 갱신 \(timeText(updatedAt))", size: 11, color: .secondaryLabelColor))
-            if let usageError { rows.append(note("갱신 실패: \(usageError)")) }
+            if let usageError {
+                rows.append(note("갱신 실패: \(usageError)"))
+            } else if usageBroken > 0 {
+                rows.append(note("읽지 못한 항목 \(usageBroken)개"))
+            }
         }
         if configError != nil || config.usageCommand.isEmpty {
             rows.append(NSButton(title: "설정 파일 열기", target: self, action: #selector(openConfig)))
@@ -402,7 +414,7 @@ final class Gauge: NSView {
     @objc func reloadConfig() {
         do {
             let loaded = try Config.load(from: configURL)
-            if loaded.usageCommand != config.usageCommand { (providers, updatedAt, usageError) = ([], nil, nil) }
+            if loaded.usageCommand != config.usageCommand { (providers, usageBroken, updatedAt, usageError) = ([], 0, nil, nil) }
             (config, configError) = (loaded, nil)
         } catch {
             configError = "\(configURL.path)\n\(error)"
@@ -417,10 +429,7 @@ final class Gauge: NSView {
 }
 
 @MainActor extension AppDelegate: NSPopoverDelegate {
-    func popoverDidClose(_ notification: Notification) {
-        if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
-        clickMonitor = nil
-    }
+    func popoverDidClose(_ notification: Notification) { removeClickMonitor() }
 }
 
 let app = NSApplication.shared

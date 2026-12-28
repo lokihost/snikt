@@ -9,7 +9,7 @@ var checks = 0
 func message(_ body: () throws -> Void) -> String? {
     do { try body(); return nil } catch { return error.localizedDescription }
 }
-func parse(_ json: String) throws -> [Provider] { try parseUsage(Data(json.utf8)) }
+func parse(_ json: String) throws -> [Provider] { try parseUsage(Data(json.utf8)).providers }
 
 // 블록 선택
 func show(_ blocks: [Block], _ running: [String], needsUsage: Bool = false) -> [ShownBlock] {
@@ -57,7 +57,17 @@ check("없는 값은 0 이 아니라 없음", sample[2].meters.isEmpty)
 check("범위 밖 % 는 자름", try parse(#"[{"provider":"a","label":"A","available":true,"session":{"leftPct":140},"weekly":{"leftPct":-3}}]"#)[0].meters.map(\.leftPct) == [100, 0])
 check("빈 배열은 성공", try parse("[]").isEmpty)
 check("배열이 아니면 실패", message { _ = try parse("{}") } != nil && message { _ = try parse("") } != nil)
+check("읽지 못한 항목 수: 숨긴 공급자는 안 셈", try parseUsage(Data(#"[{"provider":"a","label":"A","available":true},{"label":"B"},3,{"provider":"d","label":"D","available":false}]"#.utf8)).broken == 2
+    && parseUsage(Data("[]".utf8)).broken == 0)
 check("쓸 항목이 없으면 실패", message { _ = try parse("[1,2]") } != nil)
+
+// 사용량 명령을 띄울지
+func runs(_ command: [String] = ["/bin/x"], running: Bool = false, configBroken: Bool = false, shown: [Block.Kind] = [.apps, .usage]) -> Bool {
+    shouldRunUsage(command: command, running: running, configBroken: configBroken, shown: shown.map { ShownBlock(type: $0) })
+}
+check("평소에는 실행", runs())
+check("실행 중이면 건너뜀", !runs(running: true))
+check("설정 오류·usage 블록 없음·명령 없음이면 실행 안 함", !runs(configBroken: true) && !runs(shown: [.apps]) && !runs([]))
 
 // 공급자 아이콘
 func icon(_ id: String, _ label: String = "x", icons: [String: String] = [:], installed: Bool = true) -> IconSource {

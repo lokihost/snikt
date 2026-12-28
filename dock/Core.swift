@@ -159,8 +159,13 @@ struct Failure: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-/// 계약에 안 맞는 항목은 건너뛰고, 쓸 항목이 하나도 없으면 실패로 본다. available 이 false 면 숨긴다.
-func parseUsage(_ data: Data) throws -> [Provider] {
+/// 사용량 명령을 지금 띄울지. 겹쳐 띄우지 않고, 결과를 보일 자리가 없으면 띄우지 않는다.
+func shouldRunUsage(command: [String], running: Bool, configBroken: Bool, shown: [ShownBlock]) -> Bool {
+    !command.isEmpty && !running && !configBroken && shown.contains { $0.type == .usage }
+}
+
+/// 계약에 안 맞는 항목은 빼고 수를 세며(broken), 쓸 항목이 하나도 없으면 실패로 본다. available 이 false 면 숨긴다.
+func parseUsage(_ data: Data) throws -> (providers: [Provider], broken: Int) {
     struct Lossy: Decodable {
         let value: Provider?
         init(from decoder: Decoder) { value = try? Provider(from: decoder) }
@@ -170,7 +175,7 @@ func parseUsage(_ data: Data) throws -> [Provider] {
     }
     let providers = items.compactMap(\.value)
     if providers.isEmpty && !items.isEmpty { throw Failure("출력이 약속한 JSON 형식과 다릅니다.") }
-    return providers.filter(\.available)
+    return (providers.filter(\.available), items.count - providers.count)
 }
 
 /// 셸 없이 실행하고 표준 출력을 돌려준다. 끝날 때까지 스레드를 막으므로 메인에서 부르지 않는다.
@@ -182,8 +187,9 @@ func runCommand(_ argv: [String], timeout: TimeInterval = 30) throws -> Data {
     guard FileManager.default.createFile(atPath: temp.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
         throw Failure("임시 파일을 만들지 못했습니다.")
     }
-    let output = try FileHandle(forUpdating: temp)
-    try FileManager.default.removeItem(at: temp)
+    let opened = Result { try FileHandle(forUpdating: temp) }
+    try FileManager.default.removeItem(at: temp)  // 열기에 실패했어도 지운다
+    let output = try opened.get()
 
     let process = Process()
     process.executableURL = URL(fileURLWithPath: path)
