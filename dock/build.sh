@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")"
 version=$(cat VERSION)
-app=DockLab.app
+app=${APP_OUT:-$PWD/DockLab.app}  # install.sh 는 임시 폴더(절대경로)에 만든다
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp ../assets/icons/DockLab.icns "$app/Contents/Resources/"
@@ -25,9 +25,9 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 # 서명이 같아야 다시 설치해도 손쉬운 사용 같은 허가가 유지된다.
 sign_id="${SIGN_ID:-Baton Local Signing}"
-if [ "$sign_id" != - ] && ! security find-identity -v -p codesigning | grep -qF "$sign_id"; then
+if [ "$sign_id" != - ] && ! security find-identity -v -p codesigning | grep -qF -- "\"$sign_id\""; then
     echo "경고: 서명 인증서 '$sign_id' 가 없어 ad-hoc 으로 서명합니다(install.sh 는 설치를 거절합니다)." >&2
     sign_id=-
 fi
 codesign --force --sign "$sign_id" "$app"
-echo "만듦: $PWD/$app"
+echo "만듦: $app"
