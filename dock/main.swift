@@ -1,12 +1,43 @@
 import AppKit
+import QuartzCore
+
+struct FolderLocation: Equatable {
+    let blockIndex: Int
+    let itemIndex: Int
+    let firstAppID: String?
+
+    var pinnedTarget: PinnedTarget {
+        .folder(index: itemIndex, firstAppID: firstAppID)
+    }
+}
 
 /// 비활성 패널에서도 첫 클릭을 바로 받는 버튼. 안에 넣은 글자·게이지가 클릭을 가로채지 않는다.
 final class BarButton: NSButton {
     var appID = ""
     var url: URL?
     var pinnedBlockIndex: Int?
+    var folderLocation: FolderLocation?
+    var pinnedTarget: PinnedTarget? {
+        if let folderLocation { return folderLocation.pinnedTarget }
+        if !appID.isEmpty { return .app(appID) }
+        return nil
+    }
     weak var tileView: NSView?
     var onLeftMouseDown: ((BarButton, NSEvent) -> Void)?
+
+    func setDropHighlighted(_ highlighted: Bool) {
+        wantsLayer = true
+        if highlighted {
+            layer?.cornerRadius = max(10, bounds.width * 0.24)
+            layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.28).cgColor
+            layer?.borderColor = NSColor.controlAccentColor.cgColor
+            layer?.borderWidth = 2
+        } else {
+            layer?.backgroundColor = nil
+            layer?.borderWidth = 0
+        }
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
     override func mouseDown(with event: NSEvent) {
@@ -22,13 +53,38 @@ final class BarButton: NSButton {
 final class AppIconMenu: NSMenu {
     let appID: String
     let isPinned: Bool
-    init(appID: String, isPinned: Bool) {
+    let inFolder: FolderLocation?
+    init(appID: String, isPinned: Bool, inFolder: FolderLocation? = nil) {
         self.appID = appID
         self.isPinned = isPinned
+        self.inFolder = inFolder
         super.init(title: "")
         autoenablesItems = false
     }
     required init(coder: NSCoder) { fatalError() }
+}
+
+/// 폴더 타일 컨텍스트 메뉴.
+final class FolderIconMenu: NSMenu {
+    let location: FolderLocation
+    init(location: FolderLocation) {
+        self.location = location
+        super.init(title: "")
+        autoenablesItems = false
+    }
+    required init(coder: NSCoder) { fatalError() }
+}
+
+/// 이름 편집과 Esc 닫기를 받을 수 있는 펼친 폴더 패널.
+final class FolderPanel: NSPanel {
+    var onEscape: (() -> Void)?
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+    override func cancelOperation(_ sender: Any?) { onEscape?() }
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { onEscape?(); return }
+        super.keyDown(with: event)
+    }
 }
 
 /// Finder 에서 .app 을 막대에 끌어다 놓을 수 있게 받는 Liquid Glass 묶음 뷰.
@@ -316,12 +372,26 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var isExternalDragging = false
     var pendingAppsRefresh = false
     var dropPlaceholder: NSView?
-    var currentDropSlot: (blockIndex: Int, beforeAppID: String?)?
+    var currentDropSlot: (blockIndex: Int, before: PinnedTarget?)?
+    weak var highlightedDropButton: BarButton?
     let iconWidths = NSHashTable<NSLayoutConstraint>.weakObjects()  // 블록을 버리면 같이 사라진다
     let providerIconWidths = NSHashTable<NSLayoutConstraint>.weakObjects()
     let usageWrapConstraints = NSHashTable<NSLayoutConstraint>.weakObjects()
     let popover = NSPopover()
     var clickMonitor: Any?
+
+    var folderPanel: FolderPanel?
+    var folderGlassView: NSGlassEffectView?
+    var openFolderLocation: FolderLocation?
+    weak var openFolderAnchorButton: BarButton?
+    var folderTitleButton: NSButton?
+    var folderTitleEditor: NSTextField?
+    var isEditingFolderTitle = false
+    var cancelledFolderRename = false
+    var folderCellButtons: [BarButton] = []
+    var folderGlobalMonitor: Any?
+    var folderLocalMonitor: Any?
+    var suppressNextFolderToggle: FolderLocation?
     let signalQueue = DispatchQueue(label: "lab.docklab.signal")
     var signalSources: [DispatchSourceSignal] = []
 
@@ -420,6 +490,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         for plate in blockPlates() {
             plate.glass.alphaValue = alpha
         }
+        folderGlassView?.alphaValue = alpha
     }
 
     @objc func layoutBar() {
@@ -516,6 +587,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         shown = blocks
         renderedPosition = position
         layoutBar()
+        refreshOpenFolderIfNeeded()
     }
 
     /// 블록은 모두 같은 두께·같은 모양의 판이다.
@@ -524,8 +596,17 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         var views: [NSView] = switch block.type {
         case .usage: [usageButton]
         case .trash: [trashTile(position: position)]
-        case .apps: block.apps.map { tile($0, app: running[$0.id], pinnedBlockIndex: block.blockIndex, position: position) }
-        case .running: block.apps.map { tile($0, app: running[$0.id], pinnedBlockIndex: nil, position: position) }
+        case .apps:
+            block.items.map { item in
+                switch item {
+                case .app(let entry):
+                    tile(entry, app: running[entry.id], pinnedBlockIndex: block.blockIndex, position: position)
+                case .folder(let folder):
+                    folderTile(folder, blockIndex: block.blockIndex ?? 0, running: running, position: position)
+                }
+            }
+        case .running:
+            block.apps.map { tile($0, app: running[$0.id], pinnedBlockIndex: nil, position: position) }
         }
         if let title = block.title {
             let field = label(title, size: 11, weight: .semibold, color: .secondaryLabelColor)
@@ -537,7 +618,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         let row = stack(views, isVertical ? .vertical : .horizontal, spacing: 6, align: isVertical ? .centerX : .centerY)
         let plate = BlockPlateView(content: row, isVertical: isVertical,
-                                   isEmptyApps: block.type == .apps && block.apps.isEmpty,
+                                   isEmptyApps: block.type == .apps && block.items.isEmpty,
                                    opacity: config.appearance.opacity)
         plate.menu = block.type == .usage ? usageMenu : menu
         return plate
@@ -597,6 +678,60 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
     }
 
+    func makeFolderPreviewImage(previewAppIDs: [String], running: [String: NSRunningApplication]) -> NSImage {
+        let icons: [NSImage] = previewAppIDs.prefix(4).map { id in
+            let url = running[id]?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
+            return url.map { NSWorkspace.shared.icon(forFile: $0.path) } ?? running[id]?.icon ?? NSImage()
+        }
+        return NSImage(size: NSSize(width: 96, height: 96), flipped: true) { rect in
+            let box = rect.insetBy(dx: 4, dy: 4)
+            let bgPath = NSBezierPath(roundedRect: box, xRadius: 21, yRadius: 21)
+            NSColor.labelColor.withAlphaComponent(0.11).setFill()
+            bgPath.fill()
+            NSColor.labelColor.withAlphaComponent(0.22).setStroke()
+            bgPath.lineWidth = 1.5
+            bgPath.stroke()
+
+            let pad: CGFloat = 13
+            let gap: CGFloat = 6
+            let cell = (rect.width - pad * 2 - gap) / 2
+            for (idx, icon) in icons.enumerated() {
+                let col = CGFloat(idx % 2)
+                let row = CGFloat(idx / 2)
+                let target = NSRect(x: pad + col * (cell + gap),
+                                    y: pad + row * (cell + gap),
+                                    width: cell, height: cell)
+                icon.draw(in: target, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
+            }
+            return true
+        }
+    }
+
+    func folderTile(_ folder: ShownFolder, blockIndex: Int, running: [String: NSRunningApplication], position: DockPosition) -> NSView {
+        let loc = FolderLocation(blockIndex: blockIndex, itemIndex: folder.itemIndex, firstAppID: folder.firstConfigAppID)
+        let button = BarButton(title: "", target: self, action: nil)
+        button.pinnedBlockIndex = blockIndex
+        button.folderLocation = loc
+        button.isBordered = false
+        button.image = makeFolderPreviewImage(previewAppIDs: folder.previewApps, running: running)
+        button.imagePosition = .imageOnly
+        button.imageScaling = .scaleProportionallyUpOrDown
+        button.toolTip = folder.name
+        let folderMenu = FolderIconMenu(location: loc)
+        folderMenu.delegate = self
+        button.menu = folderMenu
+        button.onLeftMouseDown = { [weak self] btn, event in self?.handleFolderMouseDown(btn, event: event) }
+        button.setAccessibilityLabel(folder.running ? "\(folder.name) 폴더, 실행 중" : "\(folder.name) 폴더")
+        let width = button.widthAnchor.constraint(equalToConstant: config.appearance.iconSize)
+        iconWidths.add(width)
+        width.isActive = true
+        button.heightAnchor.constraint(equalTo: button.widthAnchor).isActive = true
+
+        let container = makeTileContainer(button: button, running: folder.running, position: position)
+        button.tileView = container
+        return container
+    }
+
     func tile(_ entry: AppEntry, app: NSRunningApplication?, pinnedBlockIndex: Int?, position: DockPosition) -> NSView {
         let url = app?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: entry.id)
         let name = app?.localizedName ?? url.map { FileManager.default.displayName(atPath: $0.path) } ?? entry.id
@@ -630,8 +765,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         iconWidths.allObjects.first(where: { ($0.firstItem as? NSView)?.window != nil })?.constant ?? config.appearance.iconSize
     }
 
-    func tileAppID(for view: NSView) -> String? {
-        (view as? NSStackView)?.arrangedSubviews.compactMap { $0 as? BarButton }.first?.appID
+    func tileButton(for view: NSView) -> BarButton? {
+        (view as? NSStackView)?.arrangedSubviews.compactMap { $0 as? BarButton }.first
+    }
+
+    func tilePinnedTarget(for view: NSView) -> PinnedTarget? {
+        tileButton(for: view)?.pinnedTarget
     }
 
     func hasHiddenAppsBlock() -> Bool {
@@ -641,22 +780,45 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func appsDropAreas(excluding excludedTile: NSView? = nil) -> [AppsBlockDropArea] {
-        appsBlockRows.keys.sorted().compactMap { blockIndex in
+        let iconLen = currentIconWidth()
+        return appsBlockRows.keys.sorted().compactMap { blockIndex in
             guard let entry = appsBlockRows[blockIndex], entry.glass.window != nil else { return nil }
             let glassRect = panel.convertToScreen(entry.glass.convert(entry.glass.bounds, to: nil))
             let start = entry.hasTitle ? 1 : 0
             let icons: [AppsBlockDropArea.IconSlot] = entry.row.arrangedSubviews.dropFirst(start).compactMap { view in
                 guard view !== dropPlaceholder, view !== excludedTile, !view.isHidden,
-                      let appID = tileAppID(for: view) else { return nil }
-                let rect = panel.convertToScreen(view.convert(view.bounds, to: nil))
-                return AppsBlockDropArea.IconSlot(appID: appID, midX: rect.midX, midY: rect.midY)
+                      let btn = tileButton(for: view), let target = btn.pinnedTarget else { return nil }
+                let rect = panel.convertToScreen(btn.convert(btn.bounds, to: nil))
+                let acceptsFolder: Bool = switch target {
+                case .app(let id): canPutAppInFolder(id)
+                case .folder: true
+                }
+                return AppsBlockDropArea.IconSlot(target: target, midX: rect.midX, midY: rect.midY,
+                                                  length: iconLen, acceptsFolderDrop: acceptsFolder)
             }
             return AppsBlockDropArea(blockIndex: blockIndex, frame: glassRect, icons: icons)
         }
     }
 
-    func showDropPlaceholder(blockIndex: Int, beforeAppID: String?) {
-        if currentDropSlot?.blockIndex == blockIndex && currentDropSlot?.beforeAppID == beforeAppID { return }
+    func setHighlightedDropTarget(blockIndex: Int, target: PinnedTarget) {
+        let nextButton: BarButton? = appsBlockRows[blockIndex]?.row.arrangedSubviews.compactMap { view -> BarButton? in
+            guard !view.isHidden, let btn = tileButton(for: view), btn.pinnedTarget == target else { return nil }
+            return btn
+        }.first
+        if highlightedDropButton === nextButton { return }
+        highlightedDropButton?.setDropHighlighted(false)
+        nextButton?.setDropHighlighted(true)
+        highlightedDropButton = nextButton
+    }
+
+    func clearHighlightedDropTarget() {
+        highlightedDropButton?.setDropHighlighted(false)
+        highlightedDropButton = nil
+    }
+
+    func showDropPlaceholder(blockIndex: Int, before: PinnedTarget?) {
+        clearHighlightedDropTarget()
+        if currentDropSlot?.blockIndex == blockIndex && currentDropSlot?.before == before { return }
         clearDropPlaceholder(animate: false)
         guard let entry = appsBlockRows[blockIndex] else { return }
         let iconW = currentIconWidth()
@@ -667,14 +829,14 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             spacer.heightAnchor.constraint(equalToConstant: iconW),
         ])
         let start = entry.hasTitle ? 1 : 0
-        let insertAt = beforeAppID.flatMap { targetID in
+        let insertAt = before.flatMap { target in
             entry.row.arrangedSubviews.enumerated().first { offset, view in
-                offset >= start && !view.isHidden && tileAppID(for: view) == targetID
+                offset >= start && !view.isHidden && tilePinnedTarget(for: view) == target
             }?.offset
         } ?? entry.row.arrangedSubviews.count
         entry.row.insertArrangedSubview(spacer, at: insertAt)
         dropPlaceholder = spacer
-        currentDropSlot = (blockIndex, beforeAppID)
+        currentDropSlot = (blockIndex, before)
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.12
             ctx.allowsImplicitAnimation = true
@@ -696,33 +858,63 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
     }
 
-    func makeDragGhost(image: NSImage?, size: CGFloat) -> (panel: NSPanel, removeBadge: NSView) {
+    func makeDragGhost(image: NSImage?, size: CGFloat, badgeTitle: String = "삭제") -> (panel: NSPanel, removeBadge: NSView, badgeLabel: NSTextField) {
         let iconView = NSImageView(image: image ?? NSImage())
         iconView.imageScaling = .scaleProportionallyUpOrDown
         iconView.widthAnchor.constraint(equalToConstant: size).isActive = true
         iconView.heightAnchor.constraint(equalToConstant: size).isActive = true
 
-        let badge = glassPlate(label("삭제", size: 11, weight: .semibold), radius: 8, x: 8, y: 2)
+        let text = label(badgeTitle, size: 11, weight: .semibold)
+        let badge = glassPlate(text, radius: 8, x: 8, y: 2)
         badge.isHidden = true
 
         let content = stack([iconView, badge], .vertical, spacing: 4, align: .centerX)
-        let ghost = NSPanel(contentRect: NSRect(x: 0, y: 0, width: max(size + 16, 64), height: size + 28),
+        let ghost = NSPanel(contentRect: NSRect(x: 0, y: 0, width: max(size + 36, 92), height: size + 28),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         ghost.isOpaque = false
         ghost.backgroundColor = .clear
-        ghost.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        ghost.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
         ghost.ignoresMouseEvents = true
         ghost.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
         ghost.contentView = content
-        return (ghost, badge)
+        return (ghost, badge, text)
     }
 
-    func handleAppMouseDown(_ button: BarButton, event: NSEvent) {
+    func applyBarDropVisualFeedback(_ drop: DockDropResult, ghost: (panel: NSPanel, removeBadge: NSView, badgeLabel: NSTextField)?) {
+        switch drop {
+        case .move(let blockIndex, let beforeAppID):
+            showDropPlaceholder(blockIndex: blockIndex, before: beforeAppID.map(PinnedTarget.app))
+            ghost?.removeBadge.isHidden = true
+            ghost?.panel.alphaValue = 1
+        case .moveBeforeTarget(let blockIndex, let before):
+            showDropPlaceholder(blockIndex: blockIndex, before: before)
+            ghost?.removeBadge.isHidden = true
+            ghost?.panel.alphaValue = 1
+        case .onto(let blockIndex, let target):
+            clearDropPlaceholder(animate: true)
+            setHighlightedDropTarget(blockIndex: blockIndex, target: target)
+            ghost?.removeBadge.isHidden = true
+            ghost?.panel.alphaValue = 1
+        case .remove:
+            clearDropPlaceholder(animate: true)
+            clearHighlightedDropTarget()
+            ghost?.badgeLabel.stringValue = "삭제"
+            ghost?.removeBadge.isHidden = false
+            ghost?.panel.alphaValue = 0.65
+        case .cancel:
+            clearDropPlaceholder(animate: true)
+            clearHighlightedDropTarget()
+            ghost?.removeBadge.isHidden = true
+            ghost?.panel.alphaValue = 0.9
+        }
+    }
+
+    func handleFolderMouseDown(_ button: BarButton, event: NSEvent) {
+        guard let loc = button.folderLocation else { return }
         let startScreen = NSEvent.mouseLocation
-        let canDrag = configError == nil && canPinApp(button.appID)
-        let isRemovable = button.pinnedBlockIndex != nil && canRemovePinnedApp(button.appID)
+        let canDrag = configError == nil
         var started = false
-        var ghost: (panel: NSPanel, removeBadge: NSView)?
+        var ghost: (panel: NSPanel, removeBadge: NSView, badgeLabel: NSTextField)?
         var finalDrop: DockDropResult = .cancel
         let iconW = currentIconWidth()
 
@@ -734,6 +926,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 if !started {
                     guard canDrag && isDragStart(from: startScreen, to: screenPos) else { return }
                     started = true
+                    self.closeExpandedFolder()
                     self.isDragging = true
                     if self.hasHiddenAppsBlock() { self.refreshApps(forDragTransition: true) }
                     button.tileView?.isHidden = true
@@ -748,22 +941,88 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 }
                 let drop = classifyDrop(point: screenPos, barFrame: self.panel.frame,
                                         appsBlocks: self.appsDropAreas(excluding: button.tileView),
-                                        removable: isRemovable, position: self.config.appearance.position)
+                                        removable: false, position: self.config.appearance.position,
+                                        canFolderDrop: false)
                 finalDrop = drop
-                switch drop {
-                case .move(let blockIndex, let beforeAppID):
-                    self.showDropPlaceholder(blockIndex: blockIndex, beforeAppID: beforeAppID)
-                    ghost?.removeBadge.isHidden = true
-                    ghost?.panel.alphaValue = 1
-                case .remove:
-                    self.clearDropPlaceholder(animate: true)
-                    ghost?.removeBadge.isHidden = false
-                    ghost?.panel.alphaValue = 0.65
-                case .cancel:
-                    self.clearDropPlaceholder(animate: true)
-                    ghost?.removeBadge.isHidden = true
-                    ghost?.panel.alphaValue = 0.9
+                self.applyBarDropVisualFeedback(drop, ghost: ghost)
+            case .leftMouseUp:
+                stop.pointee = true
+                if !started {
+                    let local = button.convert(event.locationInWindow, from: nil)
+                    if button.bounds.contains(local) {
+                        if self.suppressNextFolderToggle == loc {
+                            self.suppressNextFolderToggle = nil
+                        } else {
+                            self.toggleExpandedFolder(for: loc, anchorButton: button)
+                        }
+                    } else {
+                        self.suppressNextFolderToggle = nil
+                    }
+                    return
                 }
+                finalDrop = classifyDrop(point: screenPos, barFrame: self.panel.frame,
+                                         appsBlocks: self.appsDropAreas(excluding: button.tileView),
+                                         removable: false, position: self.config.appearance.position,
+                                         canFolderDrop: false)
+            default:
+                break
+            }
+        }
+
+        guard started else { return }
+        ghost?.panel.orderOut(nil)
+        clearDropPlaceholder(animate: false)
+        clearHighlightedDropTarget()
+        button.tileView?.isHidden = false
+        isDragging = false
+
+        switch finalDrop {
+        case .move(let targetBlock, let beforeAppID):
+            editBlocks { movePinnedItem(loc.pinnedTarget, in: $0, toBlock: targetBlock, before: beforeAppID.map(PinnedTarget.app)) }
+        case .moveBeforeTarget(let targetBlock, let before):
+            editBlocks { movePinnedItem(loc.pinnedTarget, in: $0, toBlock: targetBlock, before: before) }
+        case .onto, .remove, .cancel:
+            finishDragWithoutEdit()
+        }
+    }
+
+    func handleAppMouseDown(_ button: BarButton, event: NSEvent) {
+        let startScreen = NSEvent.mouseLocation
+        let canDrag = configError == nil && canPinApp(button.appID)
+        let isRemovable = button.pinnedBlockIndex != nil && canRemovePinnedApp(button.appID)
+        let allowFolderOnto = canPutAppInFolder(button.appID)
+        var started = false
+        var ghost: (panel: NSPanel, removeBadge: NSView, badgeLabel: NSTextField)?
+        var finalDrop: DockDropResult = .cancel
+        let iconW = currentIconWidth()
+
+        panel.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { event, stop in
+            guard let event else { return }
+            let screenPos = NSEvent.mouseLocation
+            switch event.type {
+            case .leftMouseDragged:
+                if !started {
+                    guard canDrag && isDragStart(from: startScreen, to: screenPos) else { return }
+                    started = true
+                    self.closeExpandedFolder()
+                    self.isDragging = true
+                    if self.hasHiddenAppsBlock() { self.refreshApps(forDragTransition: true) }
+                    button.tileView?.isHidden = true
+                    let g = self.makeDragGhost(image: button.image, size: iconW)
+                    ghost = g
+                    g.panel.setFrameOrigin(NSPoint(x: screenPos.x - g.panel.frame.width / 2, y: screenPos.y - iconW / 2 - 20))
+                    g.panel.orderFrontRegardless()
+                    self.layoutBar()
+                }
+                if let g = ghost {
+                    g.panel.setFrameOrigin(NSPoint(x: screenPos.x - g.panel.frame.width / 2, y: screenPos.y - iconW / 2 - 20))
+                }
+                let drop = classifyDrop(point: screenPos, barFrame: self.panel.frame,
+                                        appsBlocks: self.appsDropAreas(excluding: button.tileView),
+                                        removable: isRemovable, position: self.config.appearance.position,
+                                        canFolderDrop: allowFolderOnto)
+                finalDrop = drop
+                self.applyBarDropVisualFeedback(drop, ghost: ghost)
             case .leftMouseUp:
                 stop.pointee = true
                 if !started {
@@ -773,7 +1032,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 }
                 finalDrop = classifyDrop(point: screenPos, barFrame: self.panel.frame,
                                          appsBlocks: self.appsDropAreas(excluding: button.tileView),
-                                         removable: isRemovable, position: self.config.appearance.position)
+                                         removable: isRemovable, position: self.config.appearance.position,
+                                         canFolderDrop: allowFolderOnto)
             default:
                 break
             }
@@ -782,12 +1042,17 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         guard started else { return }
         ghost?.panel.orderOut(nil)
         clearDropPlaceholder(animate: false)
+        clearHighlightedDropTarget()
         button.tileView?.isHidden = false
         isDragging = false
 
         switch finalDrop {
         case .move(let targetBlock, let beforeAppID):
             editBlocks { movePinnedApp(button.appID, in: $0, toBlock: targetBlock, before: beforeAppID) }
+        case .moveBeforeTarget(let targetBlock, let before):
+            editBlocks { movePinnedItem(.app(button.appID), in: $0, toBlock: targetBlock, before: before) }
+        case .onto(let targetBlock, let target):
+            editBlocks { putAppInFolder(button.appID, into: $0, blockIndex: targetBlock, target: target) }
         case .remove:
             editBlocks { removePinnedApp(button.appID, from: $0) }
         case .cancel:
@@ -796,54 +1061,85 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func finishDragWithoutEdit() {
-        let needsRefresh = pendingAppsRefresh || shown.contains { $0.type == .apps && $0.apps.isEmpty }
+        clearHighlightedDropTarget()
+        let needsRefresh = pendingAppsRefresh || shown.contains { $0.type == .apps && $0.items.isEmpty }
         pendingAppsRefresh = false
         if needsRefresh { refreshApps() }
         layoutBar()
     }
 
-    func externalDropTarget(at point: NSPoint) -> (blockIndex: Int, beforeAppID: String?)? {
-        let areas = appsDropAreas()
-        if case .move(let blockIndex, let beforeAppID) = classifyDrop(point: point, barFrame: panel.frame, appsBlocks: areas,
-                                                                      removable: false, position: config.appearance.position) {
-            return (blockIndex, beforeAppID)
-        }
-        if let first = areas.first {
-            return (first.blockIndex, nil)
-        }
-        return nil
+    func externalClassify(urls: [URL], at point: NSPoint) -> DockDropResult {
+        let ids = urls.compactMap { Bundle(url: $0)?.bundleIdentifier }.filter(canPinApp)
+        let allowFolder = !ids.isEmpty && ids.allSatisfy(canPutAppInFolder)
+        return classifyDrop(point: point, barFrame: panel.frame, appsBlocks: appsDropAreas(),
+                            removable: false, position: config.appearance.position, canFolderDrop: allowFolder)
     }
 
     func handleExternalDrag(urls: [URL], at point: NSPoint) -> NSDragOperation {
         guard configError == nil, urls.contains(where: { Bundle(url: $0)?.bundleIdentifier != nil }) else { return [] }
         if !isExternalDragging {
             isExternalDragging = true
+            closeExpandedFolder()
             if hasHiddenAppsBlock() { refreshApps(forDragTransition: true) }
         }
-        if let target = externalDropTarget(at: point) {
-            showDropPlaceholder(blockIndex: target.blockIndex, beforeAppID: target.beforeAppID)
+        let drop = externalClassify(urls: urls, at: point)
+        switch drop {
+        case .move(let blockIndex, let beforeAppID):
+            showDropPlaceholder(blockIndex: blockIndex, before: beforeAppID.map(PinnedTarget.app))
+        case .moveBeforeTarget(let blockIndex, let before):
+            showDropPlaceholder(blockIndex: blockIndex, before: before)
+        case .onto(let blockIndex, let target):
+            clearDropPlaceholder(animate: true)
+            setHighlightedDropTarget(blockIndex: blockIndex, target: target)
+        case .remove, .cancel:
+            if let first = appsDropAreas().first {
+                showDropPlaceholder(blockIndex: first.blockIndex, before: nil)
+            }
         }
         return .copy
     }
 
     func handleExternalExit() {
         clearDropPlaceholder(animate: true)
+        clearHighlightedDropTarget()
         guard isExternalDragging else { return }
         isExternalDragging = false
         finishDragWithoutEdit()
     }
 
     func handleExternalDrop(urls: [URL], at point: NSPoint) -> Bool {
-        let target = currentDropSlot ?? externalDropTarget(at: point)
+        let drop = externalClassify(urls: urls, at: point)
+        let savedSlot = currentDropSlot
         clearDropPlaceholder(animate: false)
+        clearHighlightedDropTarget()
         isExternalDragging = false
         guard configError == nil else { finishDragWithoutEdit(); return false }
         let ids = urls.compactMap { Bundle(url: $0)?.bundleIdentifier }.filter(canPinApp)
         guard !ids.isEmpty else { finishDragWithoutEdit(); return false }
         editBlocks { blocks in
             var next = blocks
-            for id in ids {
-                next = pinApp(id, into: next, blockIndex: target?.blockIndex, before: target?.beforeAppID)
+            switch drop {
+            case .onto(let blockIndex, var target):
+                for id in ids where canPutAppInFolder(id) {
+                    let prev = next
+                    next = putAppInFolder(id, into: next, blockIndex: blockIndex, target: target)
+                    if next != prev, case .app(let firstID) = target {
+                        target = .folder(index: 0, firstAppID: firstID)
+                    }
+                }
+            case .move(let blockIndex, let beforeAppID):
+                for id in ids {
+                    next = pinAppToTarget(id, into: next, blockIndex: blockIndex, before: beforeAppID.map(PinnedTarget.app))
+                }
+            case .moveBeforeTarget(let blockIndex, let before):
+                for id in ids {
+                    next = pinAppToTarget(id, into: next, blockIndex: blockIndex, before: before)
+                }
+            case .remove, .cancel:
+                let fallbackBlock = savedSlot?.blockIndex ?? self.appsDropAreas().first?.blockIndex
+                for id in ids {
+                    next = pinAppToTarget(id, into: next, blockIndex: fallbackBlock, before: savedSlot?.before)
+                }
             }
             return next
         }
@@ -874,6 +1170,497 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     @objc func unpinContextApp(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
         editBlocks { removePinnedApp(id, from: $0) }
+    }
+
+    @objc func createFolderForContextApp(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        editBlocks { createNewFolder(with: id, in: $0) }
+    }
+
+    @objc func extractContextAppFromFolder(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        editBlocks { extractAppFromFolder(id, in: $0) }
+    }
+
+    @objc func openContextFolder(_ sender: NSMenuItem) {
+        guard let loc = sender.representedObject as? FolderLocation else { return }
+        if let btn = findFolderButton(for: loc) {
+            openExpandedFolder(for: loc, anchorButton: btn, animate: true)
+        }
+    }
+
+    // MARK: 앱 폴더 펼친 판
+
+    func findShownFolder(for loc: FolderLocation) -> (ShownFolder, FolderLocation)? {
+        guard let shownBlock = shown.first(where: { $0.type == .apps && $0.blockIndex == loc.blockIndex }) else { return nil }
+        for item in shownBlock.items {
+            guard case .folder(let folder) = item else { continue }
+            if folder.itemIndex == loc.itemIndex && (loc.firstAppID == nil || folder.firstConfigAppID == loc.firstAppID) {
+                return (folder, FolderLocation(blockIndex: loc.blockIndex, itemIndex: folder.itemIndex, firstAppID: folder.firstConfigAppID))
+            }
+        }
+        if let firstID = loc.firstAppID {
+            for item in shownBlock.items {
+                if case .folder(let folder) = item,
+                   folder.firstConfigAppID == firstID || folder.apps.contains(where: { $0.id == firstID }) {
+                    return (folder, FolderLocation(blockIndex: loc.blockIndex, itemIndex: folder.itemIndex, firstAppID: folder.firstConfigAppID))
+                }
+            }
+        }
+        return nil
+    }
+
+    func findFolderButton(for loc: FolderLocation) -> BarButton? {
+        guard let entry = appsBlockRows[loc.blockIndex] else { return nil }
+        for view in entry.row.arrangedSubviews {
+            if let btn = tileButton(for: view), let bLoc = btn.folderLocation {
+                if bLoc == loc || (loc.firstAppID != nil && bLoc.firstAppID == loc.firstAppID) {
+                    return btn
+                }
+            }
+        }
+        return nil
+    }
+
+    func toggleExpandedFolder(for loc: FolderLocation, anchorButton: BarButton) {
+        if openFolderLocation == loc, folderPanel != nil {
+            closeExpandedFolder()
+        } else {
+            openExpandedFolder(for: loc, anchorButton: anchorButton, animate: true)
+        }
+    }
+
+    func refreshOpenFolderIfNeeded() {
+        guard let currentLoc = openFolderLocation, folderPanel != nil else { return }
+        guard let (_, updatedLoc) = findShownFolder(for: currentLoc),
+              let anchor = findFolderButton(for: updatedLoc) else {
+            closeExpandedFolder()
+            return
+        }
+        openExpandedFolder(for: updatedLoc, anchorButton: anchor, animate: false)
+    }
+
+    func closeExpandedFolder(commitPendingTitle: Bool = true) {
+        if commitPendingTitle {
+            commitFolderTitleIfEditing()
+        }
+        isEditingFolderTitle = false
+        cancelledFolderRename = false
+        removeFolderMonitors()
+        folderPanel?.orderOut(nil)
+        folderPanel = nil
+        folderGlassView = nil
+        openFolderLocation = nil
+        openFolderAnchorButton = nil
+        folderTitleButton = nil
+        folderTitleEditor = nil
+        folderCellButtons = []
+    }
+
+    func removeFolderMonitors() {
+        if let folderGlobalMonitor { NSEvent.removeMonitor(folderGlobalMonitor) }
+        if let folderLocalMonitor { NSEvent.removeMonitor(folderLocalMonitor) }
+        folderGlobalMonitor = nil
+        folderLocalMonitor = nil
+    }
+
+    func installFolderMonitors() {
+        removeFolderMonitors()
+        folderGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.closeExpandedFolder()
+            }
+        }
+        folderLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+            guard let self, let fp = self.folderPanel else { return event }
+            if event.type == .keyDown && event.keyCode == 53 {
+                self.cancelledFolderRename = true
+                self.closeExpandedFolder(commitPendingTitle: false)
+                return nil
+            }
+            if event.type == .leftMouseDown || event.type == .rightMouseDown {
+                if event.window !== fp {
+                    if event.type == .leftMouseDown,
+                       let anchor = self.openFolderAnchorButton,
+                       event.window === anchor.window {
+                        let pt = anchor.convert(event.locationInWindow, from: nil)
+                        if anchor.bounds.contains(pt) {
+                            self.suppressNextFolderToggle = self.openFolderLocation
+                        }
+                    }
+                    self.closeExpandedFolder()
+                }
+            }
+            return event
+        }
+    }
+
+    @objc func beginEditingFolderTitle() {
+        guard configError == nil,
+              let fp = folderPanel,
+              let titleButton = folderTitleButton,
+              let editor = folderTitleEditor else { return }
+        isEditingFolderTitle = true
+        cancelledFolderRename = false
+        titleButton.isHidden = true
+        editor.isHidden = false
+        NSApp.activate(ignoringOtherApps: true)
+        fp.makeKeyAndOrderFront(nil)
+        fp.makeFirstResponder(editor)
+        editor.selectText(nil)
+    }
+
+    func commitFolderTitleIfEditing() {
+        guard isEditingFolderTitle, !cancelledFolderRename,
+              let loc = openFolderLocation,
+              let editor = folderTitleEditor else { return }
+        isEditingFolderTitle = false
+        let nextName = editor.stringValue
+        folderTitleEditor?.isHidden = true
+        folderTitleButton?.isHidden = false
+        let trimmed = nextName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = trimmed.isEmpty ? AppFolder.defaultName : trimmed
+        folderTitleButton?.title = finalName
+        editBlocks { renameFolder(to: finalName, in: $0, blockIndex: loc.blockIndex, target: loc.pinnedTarget) }
+    }
+
+    func openExpandedFolder(for loc: FolderLocation, anchorButton: BarButton, animate: Bool) {
+        guard let screen = NSScreen.screens.first,
+              let (folder, resolvedLoc) = findShownFolder(for: loc) else {
+            closeExpandedFolder()
+            return
+        }
+        if popover.isShown { popover.performClose(nil) }
+        closeExpandedFolder()
+
+        let cellSize = CGSize(width: 76, height: 78)
+        let spacing = CGSize(width: 10, height: 12)
+        let headerHeight: CGFloat = 44
+        let padding = CGSize(width: 18, height: 16)
+        let anchorRect = panel.convertToScreen(anchorButton.convert(anchorButton.bounds, to: nil))
+        let metrics = folderPanelLayout(
+            itemCount: folder.apps.count,
+            screen: screen.frame,
+            visible: screen.visibleFrame,
+            anchorRect: anchorRect,
+            barFrame: panel.frame,
+            position: config.appearance.position,
+            cellSize: cellSize,
+            spacing: spacing,
+            headerHeight: headerHeight,
+            padding: padding
+        )
+
+        var runningMap: [String: NSRunningApplication] = [:]
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && !app.isTerminated {
+            if let bid = app.bundleIdentifier { runningMap[bid] = app }
+        }
+
+        let titleBtn = NSButton(title: folder.name, target: self, action: #selector(beginEditingFolderTitle))
+        titleBtn.isBordered = false
+        titleBtn.font = .systemFont(ofSize: 14, weight: .semibold)
+        titleBtn.contentTintColor = .labelColor
+        titleBtn.toolTip = "클릭하여 폴더 이름 바꾸기"
+        titleBtn.setAccessibilityLabel("\(folder.name), 폴더 이름 바꾸기")
+
+        let editor = NSTextField(string: folder.name)
+        editor.font = .systemFont(ofSize: 14, weight: .semibold)
+        editor.alignment = .center
+        editor.isBordered = true
+        editor.bezelStyle = .roundedBezel
+        editor.focusRingType = .default
+        editor.delegate = self
+        editor.isHidden = true
+        editor.widthAnchor.constraint(equalToConstant: min(220, metrics.frame.width - 36)).isActive = true
+
+        let headerContainer = NSView()
+        headerContainer.translatesAutoresizingMaskIntoConstraints = false
+        headerContainer.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        for v in [titleBtn, editor] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            headerContainer.addSubview(v)
+            NSLayoutConstraint.activate([
+                v.centerXAnchor.constraint(equalTo: headerContainer.centerXAnchor),
+                v.centerYAnchor.constraint(equalTo: headerContainer.centerYAnchor),
+            ])
+        }
+
+        var cellButtons: [BarButton] = []
+        var gridRows: [[NSView]] = []
+        for rowIdx in 0..<metrics.rows {
+            var rowViews: [NSView] = []
+            for colIdx in 0..<metrics.columns {
+                let idx = rowIdx * folderGridColumns + colIdx
+                if idx < folder.apps.count {
+                    let (cell, btn) = makeFolderAppCell(folder.apps[idx], app: runningMap[folder.apps[idx].id],
+                                                        inFolder: resolvedLoc, cellSize: cellSize)
+                    cellButtons.append(btn)
+                    rowViews.append(cell)
+                } else {
+                    let empty = NSView()
+                    empty.translatesAutoresizingMaskIntoConstraints = false
+                    NSLayoutConstraint.activate([
+                        empty.widthAnchor.constraint(equalToConstant: cellSize.width),
+                        empty.heightAnchor.constraint(equalToConstant: cellSize.height),
+                    ])
+                    rowViews.append(empty)
+                }
+            }
+            gridRows.append(rowViews)
+        }
+        let grid = NSGridView(views: gridRows)
+        grid.columnSpacing = spacing.width
+        grid.rowSpacing = spacing.height
+        grid.translatesAutoresizingMaskIntoConstraints = false
+
+        let gridBody: NSView
+        if metrics.isScrollable {
+            let docView = FlippedDocumentView(frame: NSRect(x: 0, y: 0, width: metrics.frame.width - padding.width * 2, height: metrics.contentHeight))
+            docView.addSubview(grid)
+            NSLayoutConstraint.activate([
+                grid.topAnchor.constraint(equalTo: docView.topAnchor),
+                grid.centerXAnchor.constraint(equalTo: docView.centerXAnchor),
+            ])
+            let scroll = NSScrollView()
+            scroll.translatesAutoresizingMaskIntoConstraints = false
+            scroll.drawsBackground = false
+            scroll.hasVerticalScroller = true
+            scroll.autohidesScrollers = true
+            scroll.documentView = docView
+            NSLayoutConstraint.activate([
+                scroll.widthAnchor.constraint(equalToConstant: metrics.frame.width - padding.width * 2),
+                scroll.heightAnchor.constraint(equalToConstant: metrics.viewportHeight),
+            ])
+            gridBody = scroll
+        } else {
+            gridBody = grid
+        }
+
+        let vStack = stack([headerContainer, gridBody], .vertical, spacing: 12, align: .centerX)
+        let root = NSView(frame: NSRect(origin: .zero, size: metrics.frame.size))
+        let glass = NSGlassEffectView()
+        glass.style = .regular
+        glass.cornerRadius = 22
+        glass.alphaValue = CGFloat(config.appearance.opacity)
+        glass.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(glass)
+
+        let body = inset(vStack, x: padding.width, y: padding.height)
+        body.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(body)
+        NSLayoutConstraint.activate([
+            glass.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            glass.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            glass.topAnchor.constraint(equalTo: root.topAnchor),
+            glass.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            body.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            body.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            body.topAnchor.constraint(equalTo: root.topAnchor),
+            body.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+        ])
+
+        let fp = FolderPanel(contentRect: metrics.frame, styleMask: [.borderless, .nonactivatingPanel],
+                             backing: .buffered, defer: false)
+        fp.isOpaque = false
+        fp.backgroundColor = .clear
+        fp.hasShadow = true
+        fp.level = NSWindow.Level(rawValue: panel.level.rawValue + 1)
+        fp.hidesOnDeactivate = false
+        fp.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
+        fp.contentView = root
+        fp.onEscape = { [weak self] in
+            self?.cancelledFolderRename = true
+            self?.closeExpandedFolder(commitPendingTitle: false)
+        }
+
+        folderPanel = fp
+        folderGlassView = glass
+        openFolderLocation = resolvedLoc
+        openFolderAnchorButton = anchorButton
+        folderTitleButton = titleBtn
+        folderTitleEditor = editor
+        folderCellButtons = cellButtons
+        installFolderMonitors()
+
+        let duration = animate ? folderOpenAnimationDuration(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) : 0
+        if duration > 0 {
+            var startFrame = metrics.frame
+            switch config.appearance.position {
+            case .bottom: startFrame.origin.y -= 8
+            case .top: startFrame.origin.y += 8
+            case .left: startFrame.origin.x -= 8
+            case .right: startFrame.origin.x += 8
+            }
+            fp.alphaValue = 0
+            fp.setFrame(startFrame, display: false)
+            fp.makeKeyAndOrderFront(nil)
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = duration
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                fp.animator().alphaValue = 1
+                fp.animator().setFrame(metrics.frame, display: true)
+            }
+        } else {
+            fp.alphaValue = 1
+            fp.setFrame(metrics.frame, display: true)
+            fp.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func makeFolderAppCell(_ entry: AppEntry, app: NSRunningApplication?,
+                           inFolder loc: FolderLocation, cellSize: CGSize) -> (NSView, BarButton) {
+        let url = app?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: entry.id)
+        let name = app?.localizedName ?? url.map { FileManager.default.displayName(atPath: $0.path) } ?? entry.id
+        let button = BarButton(title: "", target: self, action: nil)
+        button.appID = entry.id
+        button.url = url
+        button.pinnedBlockIndex = loc.blockIndex
+        button.isBordered = false
+        button.image = url.map { NSWorkspace.shared.icon(forFile: $0.path) } ?? app?.icon
+        button.imagePosition = .imageOnly
+        button.imageScaling = .scaleProportionallyUpOrDown
+        button.toolTip = name
+        let itemMenu = AppIconMenu(appID: entry.id, isPinned: true, inFolder: loc)
+        itemMenu.delegate = self
+        button.menu = itemMenu
+        button.onLeftMouseDown = { [weak self] btn, event in
+            self?.handleFolderItemMouseDown(btn, inFolder: loc, event: event)
+        }
+        button.setAccessibilityLabel(entry.running ? "\(name), 실행 중" : name)
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: 48),
+            button.heightAnchor.constraint(equalToConstant: 48),
+        ])
+
+        let caption = label(name, size: 11)
+        caption.font = .systemFont(ofSize: 11)
+        caption.alignment = .center
+        caption.lineBreakMode = .byTruncatingTail
+        caption.widthAnchor.constraint(equalToConstant: cellSize.width - 4).isActive = true
+
+        let mark = runningMarkView(visible: entry.running, isVertical: false)
+        let cell = stack([button, caption, mark], .vertical, spacing: 2, align: .centerX)
+        cell.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            cell.widthAnchor.constraint(equalToConstant: cellSize.width),
+            cell.heightAnchor.constraint(equalToConstant: cellSize.height),
+        ])
+        button.tileView = cell
+        return (cell, button)
+    }
+
+    func folderBeforeAppID(at screenPoint: NSPoint, excluding draggedButton: BarButton) -> String? {
+        guard let fp = folderPanel else { return nil }
+        let candidates: [(id: String, rect: CGRect)] = folderCellButtons.compactMap { btn in
+            guard btn !== draggedButton, btn.window === fp else { return nil }
+            let rect = fp.convertToScreen(btn.convert(btn.bounds, to: nil))
+            return (btn.appID, rect)
+        }
+        for item in candidates {
+            if screenPoint.y > item.rect.maxY + 6 { return item.id }
+            if screenPoint.y >= item.rect.minY - 6 && screenPoint.x <= item.rect.midX { return item.id }
+        }
+        return nil
+    }
+
+    func handleFolderItemMouseDown(_ button: BarButton, inFolder loc: FolderLocation, event: NSEvent) {
+        guard let fp = folderPanel else { return }
+        let startScreen = NSEvent.mouseLocation
+        let canDrag = configError == nil && canPinApp(button.appID)
+        let allowFolderOnto = canPutAppInFolder(button.appID)
+        var started = false
+        var ghost: (panel: NSPanel, removeBadge: NSView, badgeLabel: NSTextField)?
+        enum FolderDragOutcome {
+            case none
+            case reorderInFolder(beforeAppID: String?)
+            case barDrop(DockDropResult)
+            case extractOut
+        }
+        var outcome: FolderDragOutcome = .none
+
+        fp.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { event, stop in
+            guard let event else { return }
+            let screenPos = NSEvent.mouseLocation
+            switch event.type {
+            case .leftMouseDragged:
+                if !started {
+                    guard canDrag && isDragStart(from: startScreen, to: screenPos) else { return }
+                    started = true
+                    self.commitFolderTitleIfEditing()
+                    self.isDragging = true
+                    button.tileView?.alphaValue = 0.3
+                    let g = self.makeDragGhost(image: button.image, size: 48, badgeTitle: "폴더에서 빼기")
+                    ghost = g
+                    g.panel.setFrameOrigin(NSPoint(x: screenPos.x - g.panel.frame.width / 2, y: screenPos.y - 44))
+                    g.panel.orderFrontRegardless()
+                }
+                if let g = ghost {
+                    g.panel.setFrameOrigin(NSPoint(x: screenPos.x - g.panel.frame.width / 2, y: screenPos.y - 44))
+                }
+                if fp.frame.insetBy(dx: -12, dy: -12).contains(screenPos) {
+                    self.clearDropPlaceholder(animate: true)
+                    self.clearHighlightedDropTarget()
+                    ghost?.removeBadge.isHidden = true
+                    ghost?.panel.alphaValue = 1
+                    outcome = .reorderInFolder(beforeAppID: self.folderBeforeAppID(at: screenPos, excluding: button))
+                } else {
+                    let barDrop = classifyDrop(point: screenPos, barFrame: self.panel.frame,
+                                               appsBlocks: self.appsDropAreas(),
+                                               removable: false, position: self.config.appearance.position,
+                                               canFolderDrop: allowFolderOnto)
+                    switch barDrop {
+                    case .move, .moveBeforeTarget, .onto:
+                        self.applyBarDropVisualFeedback(barDrop, ghost: ghost)
+                        outcome = .barDrop(barDrop)
+                    case .remove, .cancel:
+                        self.clearDropPlaceholder(animate: true)
+                        self.clearHighlightedDropTarget()
+                        ghost?.badgeLabel.stringValue = "폴더에서 빼기"
+                        ghost?.removeBadge.isHidden = false
+                        ghost?.panel.alphaValue = 0.95
+                        outcome = .extractOut
+                    }
+                }
+            case .leftMouseUp:
+                stop.pointee = true
+                if !started {
+                    let local = button.convert(event.locationInWindow, from: nil)
+                    if button.bounds.contains(local) {
+                        self.openApp(button)
+                        self.closeExpandedFolder()
+                    }
+                }
+            default:
+                break
+            }
+        }
+
+        guard started else { return }
+        ghost?.panel.orderOut(nil)
+        clearDropPlaceholder(animate: false)
+        clearHighlightedDropTarget()
+        button.tileView?.alphaValue = 1
+        isDragging = false
+
+        switch outcome {
+        case .none:
+            finishDragWithoutEdit()
+        case .reorderInFolder(let beforeID):
+            editBlocks { reorderAppInFolder(button.appID, before: beforeID, in: $0, blockIndex: loc.blockIndex, target: loc.pinnedTarget) }
+        case .extractOut:
+            editBlocks { extractAppFromFolder(button.appID, in: $0) }
+        case .barDrop(let drop):
+            switch drop {
+            case .move(let targetBlock, let beforeAppID):
+                editBlocks { movePinnedApp(button.appID, in: $0, toBlock: targetBlock, before: beforeAppID) }
+            case .moveBeforeTarget(let targetBlock, let before):
+                editBlocks { movePinnedItem(.app(button.appID), in: $0, toBlock: targetBlock, before: before) }
+            case .onto(let targetBlock, let target):
+                editBlocks { putAppInFolder(button.appID, into: $0, blockIndex: targetBlock, target: target) }
+            case .remove, .cancel:
+                editBlocks { extractAppFromFolder(button.appID, in: $0) }
+            }
+        }
     }
 
     /// 실행과 전환이 같은 길: 실행 중이면 앞으로 나오고 닫히거나 최소화된 창도 다시 열린다(다시 열기 이벤트).
@@ -1212,6 +1999,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             lastError = nil
             if positionChanged {
                 if popover.isShown { popover.performClose(nil) }
+                closeExpandedFolder()
                 refreshApps()
                 showUsage()
             } else {
@@ -1302,8 +2090,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             if loaded.usageCommand != config.usageCommand {
                 (providers, usageBroken, updatedAt, usageError) = ([], 0, nil, nil)
             }
-            if loaded.appearance.position != config.appearance.position, popover.isShown {
-                popover.performClose(nil)
+            if loaded.appearance.position != config.appearance.position {
+                if popover.isShown { popover.performClose(nil) }
+                closeExpandedFolder()
             }
             (config, configError, lastError) = (loaded, nil, nil)
             applySyncAction(outcome.syncAction, alertOnFailure: !isStartup)
@@ -1336,21 +2125,61 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 @MainActor extension AppDelegate: NSMenuDelegate {
     func menuNeedsUpdate(_ targetMenu: NSMenu) {
         targetMenu.removeAllItems()
+        if let folderMenu = targetMenu as? FolderIconMenu {
+            let openItem = NSMenuItem(title: "폴더 열기", action: #selector(openContextFolder), keyEquivalent: "")
+            openItem.target = self
+            openItem.representedObject = folderMenu.location
+            targetMenu.addItem(openItem)
+            targetMenu.addItem(.separator())
+        }
         if let appItemMenu = targetMenu as? AppIconMenu {
-            if !appItemMenu.isPinned && canPinApp(appItemMenu.appID) {
+            if appItemMenu.inFolder != nil {
+                let extractItem = NSMenuItem(title: "폴더에서 빼기", action: #selector(extractContextAppFromFolder), keyEquivalent: "")
+                extractItem.target = self
+                extractItem.representedObject = appItemMenu.appID
+                extractItem.isEnabled = configError == nil
+                targetMenu.addItem(extractItem)
+                if canRemovePinnedApp(appItemMenu.appID) {
+                    let removeItem = NSMenuItem(title: "Dock 에서 삭제", action: #selector(unpinContextApp), keyEquivalent: "")
+                    removeItem.target = self
+                    removeItem.representedObject = appItemMenu.appID
+                    removeItem.isEnabled = configError == nil
+                    targetMenu.addItem(removeItem)
+                }
+                targetMenu.addItem(.separator())
+            } else if !appItemMenu.isPinned && canPinApp(appItemMenu.appID) {
                 let item = NSMenuItem(title: "Dock 에 추가", action: #selector(pinContextApp), keyEquivalent: "")
                 item.target = self
                 item.representedObject = appItemMenu.appID
                 item.isEnabled = configError == nil
                 targetMenu.addItem(item)
+                if canPutAppInFolder(appItemMenu.appID) {
+                    let folderItem = NSMenuItem(title: "새 폴더에 넣기", action: #selector(createFolderForContextApp), keyEquivalent: "")
+                    folderItem.target = self
+                    folderItem.representedObject = appItemMenu.appID
+                    folderItem.isEnabled = configError == nil
+                    targetMenu.addItem(folderItem)
+                }
                 targetMenu.addItem(.separator())
-            } else if appItemMenu.isPinned && canRemovePinnedApp(appItemMenu.appID) {
-                let item = NSMenuItem(title: "Dock 에서 삭제", action: #selector(unpinContextApp), keyEquivalent: "")
-                item.target = self
-                item.representedObject = appItemMenu.appID
-                item.isEnabled = configError == nil
-                targetMenu.addItem(item)
-                targetMenu.addItem(.separator())
+            } else if appItemMenu.isPinned {
+                var added = false
+                if canPutAppInFolder(appItemMenu.appID) {
+                    let folderItem = NSMenuItem(title: "새 폴더에 넣기", action: #selector(createFolderForContextApp), keyEquivalent: "")
+                    folderItem.target = self
+                    folderItem.representedObject = appItemMenu.appID
+                    folderItem.isEnabled = configError == nil
+                    targetMenu.addItem(folderItem)
+                    added = true
+                }
+                if canRemovePinnedApp(appItemMenu.appID) {
+                    let item = NSMenuItem(title: "Dock 에서 삭제", action: #selector(unpinContextApp), keyEquivalent: "")
+                    item.target = self
+                    item.representedObject = appItemMenu.appID
+                    item.isEnabled = configError == nil
+                    targetMenu.addItem(item)
+                    added = true
+                }
+                if added { targetMenu.addItem(.separator()) }
             }
         }
         if targetMenu === usageMenu && !providers.isEmpty {
@@ -1365,7 +2194,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             }
             targetMenu.addItem(.separator())
         }
-        if !(targetMenu is AppIconMenu) {
+        if !(targetMenu is AppIconMenu) && !(targetMenu is FolderIconMenu) {
             let snapshot = config
             let sizeItem = makeSliderMenuItem(
                 title: "크기",
@@ -1442,6 +2271,30 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
 @MainActor extension AppDelegate: NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) { removeClickMonitor() }
+}
+
+final class FlippedDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+@MainActor extension AppDelegate: NSTextFieldDelegate {
+    func controlTextDidEndEditing(_ obj: Notification) {
+        commitFolderTitleIfEditing()
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            cancelledFolderRename = true
+            closeExpandedFolder(commitPendingTitle: false)
+            return true
+        }
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            commitFolderTitleIfEditing()
+            folderPanel?.makeFirstResponder(nil)
+            return true
+        }
+        return false
+    }
 }
 
 let app = NSApplication.shared

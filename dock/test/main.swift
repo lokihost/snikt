@@ -481,6 +481,164 @@ check("Config.update(.appearance) 저장 및 최상위·appearance 내부 모르
       && (rawAppearanceObj?["extraKey"] as? String) == "keep")
 check("위치를 바꿔도 대체 모드 숨김 판정은 그대로 유지",
       DockPosition.allCases.allSatisfy { _ in dockSyncAction(replaceSystemDock: true, hasRestoreFile: true) == .hide })
+
+// 앱 폴더: 혼합 JSON·폴더 안 폴더 오류·모르는 키 보존·중심 50% 위/사이 판정·2×2 미리보기·1개 해제/0개 삭제(미설치 포함)·유일성·Finder 금지·running 제외·펼친 판 5열/60% 스크롤/동작 줄이기
+try Data(#"{"blocks":[{"type":"apps","apps":["com.apple.finder",{"folder":"도구","apps":["com.a","com.b","missing"],"customColor":"mint","rank":3}]},{"type":"running"}]}"#.utf8).write(to: file)
+let folderLoaded = try Config.load(from: file)
+check("앱 폴더 JSON 해석 및 기본값 이름",
+      folderLoaded.blocks[0].apps == [
+          .app("com.apple.finder"),
+          .folder(AppFolder(name: "도구", apps: ["com.a", "com.b", "missing"],
+                            extraFields: ["customColor": .string("mint"), "rank": .int(3)])),
+      ])
+
+// 폴더 안 폴더는 설정 오류
+try Data(#"{"blocks":[{"type":"apps","apps":[{"folder":"바깥","apps":[{"folder":"안쪽","apps":["com.a"]}]}]}]}"#.utf8).write(to: file)
+check("폴더 안 폴더는 설정 오류", message { _ = try Config.load(from: file) } != nil)
+
+// 폴더 객체 안 모르는 키 보존 (이름 변경·앱 추가 뒤에도 유지)
+try Data(#"{"blocks":[{"type":"apps","apps":["com.apple.finder",{"folder":"도구","apps":["com.a","com.b"],"customColor":"mint","nested":{"ok":true}}]}]}"#.utf8).write(to: file)
+_ = try Config.update(at: file, .blocks {
+    let renamed = renameFolder(to: "개발 도구", in: $0, blockIndex: 0, target: .folder(index: 1, firstAppID: "com.a"))
+    return putAppInFolder("com.c", into: renamed, blockIndex: 0, target: .folder(index: 1, firstAppID: "com.a"))
+})
+let rawAfterFolderUpdate = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]
+let rawFolderBlocks = rawAfterFolderUpdate?["blocks"] as? [[String: Any]]
+let rawFolderItems = rawFolderBlocks?[0]["apps"] as? [Any]
+let rawFolderDict = rawFolderItems?[1] as? [String: Any]
+check("폴더 편집·이름 변경 후 폴더 객체 내 모르는 키(customColor·nested) 보존",
+      (rawFolderDict?["folder"] as? String) == "개발 도구"
+      && (rawFolderDict?["apps"] as? [String]) == ["com.a", "com.b", "com.c"]
+      && (rawFolderDict?["customColor"] as? String) == "mint"
+      && ((rawFolderDict?["nested"] as? [String: Any])?["ok"] as? Bool) == true)
+
+// 같은 이름 폴더 두 개 허용 + 개별 이름 변경
+let twinFolders: [Block] = [Block(type: .apps, apps: [
+    .folder(AppFolder(name: "폴더", apps: ["a1", "a2"])),
+    .folder(AppFolder(name: "폴더", apps: ["b1", "b2"])),
+])]
+let renamedSecondTwin = renameFolder(to: "둘째", in: twinFolders, blockIndex: 0, target: .folder(index: 1, firstAppID: "b1"))
+check("같은 이름('폴더') 허용 및 특정 폴더만 이름 변경, 빈 이름은 기본값 '폴더'",
+      renamedSecondTwin[0].apps == [
+          .folder(AppFolder(name: "폴더", apps: ["a1", "a2"])),
+          .folder(AppFolder(name: "둘째", apps: ["b1", "b2"])),
+      ]
+      && renameFolder(to: "   ", in: renamedSecondTwin, blockIndex: 0, target: .folder(index: 1, firstAppID: "b1"))[0].apps?[1]
+         == .folder(AppFolder(name: "폴더", apps: ["b1", "b2"])))
+
+// 놓기 판정: 대상 아이콘 가운데 50% 안이면 .onto("위"), 그 밖(가장자리 25%)은 .move("사이"), Finder 는 "위" 불가
+let folderDropAreas = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 100, y: 8, width: 220, height: 64), icons: [
+    .init(appID: "com.apple.finder", midX: 130, midY: 40, length: 40),
+    .init(appID: "com.apple.Safari", midX: 190, midY: 40, length: 40),
+    .init(target: .folder(index: 2, firstAppID: "com.a"), midX: 250, midY: 40, length: 40, acceptsFolderDrop: true),
+])]
+check("놓기 판정: 가운데 50%(±10pt)는 위(.onto), 바깥 25%는 사이(.move), Finder 위/Finder 끌기는 폴더 불가",
+      classifyDrop(point: CGPoint(x: 190, y: 40), barFrame: barRect, appsBlocks: folderDropAreas, removable: true) == .onto(blockIndex: 0, target: .app("com.apple.Safari"))
+      && classifyDrop(point: CGPoint(x: 180, y: 40), barFrame: barRect, appsBlocks: folderDropAreas, removable: true) == .onto(blockIndex: 0, target: .app("com.apple.Safari"))
+      && classifyDrop(point: CGPoint(x: 200, y: 40), barFrame: barRect, appsBlocks: folderDropAreas, removable: true) == .onto(blockIndex: 0, target: .app("com.apple.Safari"))
+      && classifyDrop(point: CGPoint(x: 179, y: 40), barFrame: barRect, appsBlocks: folderDropAreas, removable: true) == .move(blockIndex: 0, beforeAppID: "com.apple.Safari")
+      && classifyDrop(point: CGPoint(x: 201, y: 40), barFrame: barRect, appsBlocks: folderDropAreas, removable: true) == .moveBeforeTarget(blockIndex: 0, before: .folder(index: 2, firstAppID: "com.a"))
+      && classifyDrop(point: CGPoint(x: 250, y: 40), barFrame: barRect, appsBlocks: folderDropAreas, removable: true) == .onto(blockIndex: 0, target: .folder(index: 2, firstAppID: "com.a"))
+      && classifyDrop(point: CGPoint(x: 130, y: 40), barFrame: barRect, appsBlocks: folderDropAreas, removable: true) == .move(blockIndex: 0, beforeAppID: "com.apple.finder")
+      && classifyDrop(point: CGPoint(x: 190, y: 40), barFrame: barRect, appsBlocks: folderDropAreas, removable: false, canFolderDrop: false) == .move(blockIndex: 0, beforeAppID: "com.apple.Safari"))
+
+// 유일성(폴더에 넣으면 바깥/다른 폴더에서 빠짐) + Finder 금지 + 1개 남으면 해제(미설치 앱도 개수에 포함) + 0개면 폴더 삭제
+let folderEditStart: [Block] = [
+    Block(type: .apps, apps: ["com.apple.finder", "com.apple.Safari", "com.apple.Terminal"]),
+    Block(type: .apps, apps: ["com.dev.a", .folder(AppFolder(name: "기존", apps: ["com.dev.b", "missing"]))]),
+    Block(type: .running),
+]
+let madeFolder = putAppInFolder("com.dev.a", into: folderEditStart, blockIndex: 0, target: .app("com.apple.Safari"))
+check("다른 블록 앱을 Safari 위에 놓으면 기본 이름 '폴더' 생성 + 원래 블록에서 빠져 한 곳에만 존재",
+      madeFolder[0].apps == [
+          .app("com.apple.finder"),
+          .folder(AppFolder(name: "폴더", apps: ["com.apple.Safari", "com.dev.a"])),
+          .app("com.apple.Terminal"),
+      ]
+      && madeFolder[1].apps == [.folder(AppFolder(name: "기존", apps: ["com.dev.b", "missing"]))]
+      && putAppInFolder("com.apple.finder", into: folderEditStart, blockIndex: 0, target: .app("com.apple.Safari")) == folderEditStart
+      && putAppInFolder("com.apple.Safari", into: folderEditStart, blockIndex: 0, target: .app("com.apple.finder")) == folderEditStart
+      && createNewFolder(with: "com.apple.finder", in: folderEditStart) == folderEditStart)
+
+// 미설치 앱 포함 폴더("com.dev.b", "missing")는 설정에 2개이므로 유지되고, com.dev.b 를 다른 폴더로 옮기면 1개("missing")만 남아 폴더가 풀림
+let movedFromWithMissing = putAppInFolder("com.dev.b", into: madeFolder, blockIndex: 0, target: .folder(index: 1, firstAppID: "com.apple.Safari"))
+check("미설치 앱도 설정 개수로 세며, 앱이 빠져 1개만 남으면 폴더를 풀어 제자리에 둠",
+      movedFromWithMissing[0].apps == [
+          .app("com.apple.finder"),
+          .folder(AppFolder(name: "폴더", apps: ["com.apple.Safari", "com.dev.a", "com.dev.b"])),
+          .app("com.apple.Terminal"),
+      ]
+      && movedFromWithMissing[1].apps == [.app("missing")])
+
+// 폴더에서 빼기 및 1개 남을 때 해제, 0개 남을 때 폴더 삭제
+let afterExtractOne = extractAppFromFolder("com.dev.b", in: movedFromWithMissing)
+let afterExtractTwo = extractAppFromFolder("com.dev.a", in: afterExtractOne)
+check("폴더에서 빼기: 2개 남으면 폴더 유지+뒤에 배치, 1개 남으면 폴더 해제+제자리 배치",
+      afterExtractOne[0].apps == [
+          .app("com.apple.finder"),
+          .folder(AppFolder(name: "폴더", apps: ["com.apple.Safari", "com.dev.a"])),
+          .app("com.dev.b"),
+          .app("com.apple.Terminal"),
+      ]
+      && afterExtractTwo[0].apps == [
+          .app("com.apple.finder"),
+          .app("com.apple.Safari"),
+          .app("com.dev.a"),
+          .app("com.dev.b"),
+          .app("com.apple.Terminal"),
+      ])
+let singleFolder = createNewFolder(with: "com.apple.Safari", in: [Block(type: .apps, apps: ["com.apple.finder", "com.apple.Safari"])])
+check("새 폴더에 넣기 뒤 유일한 앱을 삭제하면 0개 폴더는 사라짐",
+      singleFolder[0].apps == [.app("com.apple.finder"), .folder(AppFolder(name: "폴더", apps: ["com.apple.Safari"]))]
+      && removePinnedApp("com.apple.Safari", from: singleFolder)[0].apps == [.app("com.apple.finder")])
+
+// 2×2 미리보기(앞에서부터 설치된 앱 4개) 및 running 블록에서 폴더 안 앱 제외
+let previewFolder = AppFolder(name: "많음", apps: ["missing1", "p1", "p2", "missing2", "p3", "p4", "p5"])
+check("폴더 겉모양은 앞에서부터 설치된 앱 4개만 순서대로 선택",
+      previewFolderApps(in: previewFolder, installed: { !$0.hasPrefix("missing") }) == ["p1", "p2", "p3", "p4"])
+let shownWithFolder = blocksToShow(
+    [Block(type: .apps, apps: ["top", .folder(previewFolder)]), Block(type: .running)],
+    running: ["p2", "unpinnedRun"],
+    installed: { !$0.hasPrefix("missing") }
+)
+check("실행 중 앱 목록(running)은 폴더 안 앱(p2)도 고정된 앱으로 쳐서 제외",
+      shownWithFolder.first(where: { $0.type == .running })?.apps == [AppEntry(id: "unpinnedRun", running: true)])
+
+// 펼친 판 5열, 화면 높이 60% 초과 스크롤, 동작 줄이기 효과 시간
+let compactLayout = folderPanelLayout(itemCount: 7, screen: screen, visible: visibleWithMenuAndBottomDock,
+                                      anchorRect: CGRect(x: 200, y: 80, width: 44, height: 44),
+                                      barFrame: CGRect(x: 100, y: 78, width: 400, height: 64), position: .bottom)
+let hugeLayout = folderPanelLayout(itemCount: 45, screen: screen, visible: visibleWithMenuAndBottomDock,
+                                   anchorRect: CGRect(x: 200, y: 80, width: 44, height: 44),
+                                   barFrame: CGRect(x: 100, y: 78, width: 400, height: 64), position: .bottom)
+check("펼친 판 5열 배치, 화면 높이 60%(480pt) 초과 시 스크롤 전환, 동작 줄이기 애니메이션 시간",
+      compactLayout.columns == 5 && compactLayout.rows == 2 && !compactLayout.isScrollable && compactLayout.frame.height < 480
+      && hugeLayout.columns == 5 && hugeLayout.rows == 9 && hugeLayout.isScrollable && hugeLayout.frame.height == 480
+      && visibleWithMenuAndBottomDock.contains(hugeLayout.frame)
+      && folderOpenAnimationDuration(reduceMotion: false) == 0.15
+      && folderOpenAnimationDuration(reduceMotion: true) == 0)
+
+let verticalFolderAreas = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 8, y: 300, width: 64, height: 180), icons: [
+    .init(appID: "com.apple.finder", midX: 40, midY: 450, length: 40),
+    .init(appID: "com.apple.Safari", midX: 40, midY: 390, length: 40),
+])]
+let topFolderLayout = folderPanelLayout(itemCount: 3, screen: screen, visible: visibleWithMenuAndBottomDock,
+                                        anchorRect: CGRect(x: 300, y: 710, width: 44, height: 44),
+                                        barFrame: CGRect(x: 100, y: 702, width: 400, height: 64), position: .top)
+let leftFolderLayout = folderPanelLayout(itemCount: 3, screen: screen, visible: visibleWithMenuAndBottomDock,
+                                         anchorRect: CGRect(x: 18, y: 390, width: 44, height: 44),
+                                         barFrame: CGRect(x: 8, y: 270, width: 64, height: 300), position: .left)
+let rightFolderLayout = folderPanelLayout(itemCount: 3, screen: screen, visible: visibleWithMenuAndBottomDock,
+                                          anchorRect: CGRect(x: 938, y: 390, width: 44, height: 44),
+                                          barFrame: CGRect(x: 928, y: 270, width: 64, height: 300), position: .right)
+check("세로 배치 중심 50% 폴더 놓기(.onto) 및 상·좌·우 펼친 판 화면 안쪽 배치",
+      classifyDrop(point: CGPoint(x: 40, y: 390), barFrame: leftBarRect, appsBlocks: verticalFolderAreas, removable: true, position: .left)
+          == .onto(blockIndex: 0, target: .app("com.apple.Safari"))
+      && classifyDrop(point: CGPoint(x: 40, y: 405), barFrame: leftBarRect, appsBlocks: verticalFolderAreas, removable: true, position: .left)
+          == .move(blockIndex: 0, beforeAppID: "com.apple.Safari")
+      && topFolderLayout.frame.maxY <= 702 - 10 && visibleWithMenuAndBottomDock.contains(topFolderLayout.frame)
+      && leftFolderLayout.frame.minX >= 72 + 10 && visibleWithMenuAndBottomDock.contains(leftFolderLayout.frame)
+      && rightFolderLayout.frame.maxX <= 928 - 10 && visibleWithMenuAndBottomDock.contains(rightFolderLayout.frame))
 try FileManager.default.removeItem(at: folder)
 
 // 명령 실행
