@@ -1,0 +1,430 @@
+import AppKit
+
+/// 비활성 패널에서도 첫 클릭을 바로 받는 버튼. 안에 넣은 글자·게이지가 클릭을 가로채지 않는다.
+final class BarButton: NSButton {
+    var appID = ""
+    var url: URL?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
+}
+
+final class Gauge: NSView {
+    let pct: Double?
+    init(_ pct: Double?) {
+        self.pct = pct
+        super.init(frame: .zero)
+        heightAnchor.constraint(equalToConstant: 4).isActive = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.tertiaryLabelColor.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 2, yRadius: 2).fill()
+        guard let pct, pct > 0 else { return }
+        (pct < 10 ? NSColor.systemRed : pct < 25 ? .systemOrange : .systemTeal).setFill()
+        let width = max(4, bounds.width * pct / 100)
+        NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: width, height: 4), xRadius: 2, yRadius: 2).fill()
+    }
+}
+
+@MainActor func label(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular, color: NSColor = .labelColor) -> NSTextField {
+    let field = NSTextField(labelWithString: text)
+    field.font = .monospacedDigitSystemFont(ofSize: size, weight: weight)
+    field.textColor = color
+    return field
+}
+
+@MainActor func stack(_ views: [NSView], _ orientation: NSUserInterfaceLayoutOrientation, spacing: CGFloat,
+           align: NSLayoutConstraint.Attribute) -> NSStackView {
+    let stack = NSStackView(views: views)
+    stack.orientation = orientation
+    stack.spacing = spacing
+    stack.alignment = align
+    return stack
+}
+
+/// 유리 위에 바탕색을 깐다. 유리만으로는 어두운 창 위에서 글자 대비가 모자란다.
+@MainActor func plate(_ content: NSView, fill: NSColor, radius: CGFloat, x: CGFloat, y: CGFloat) -> NSView {
+    let box = NSBox()
+    box.boxType = .custom
+    box.borderWidth = 0
+    box.cornerRadius = radius
+    box.fillColor = fill
+    content.translatesAutoresizingMaskIntoConstraints = false
+    box.addSubview(content)
+    let safe = box.safeAreaLayoutGuide  // 팝오버 화살표 자리를 뺀 안쪽
+    NSLayoutConstraint.activate([
+        content.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: x),
+        content.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -x),
+        content.topAnchor.constraint(equalTo: safe.topAnchor, constant: y),
+        content.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -y),
+    ])
+    return box
+}
+
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
+    let configURL = URL.applicationSupportDirectory.appending(path: "DockLab/config.json")
+    var config = Config()
+    var configError: String?
+
+    var providers: [Provider] = []
+    var updatedAt: Date?
+    var usageError: String?
+    var usageRun = 0
+
+    let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    let usageButton = BarButton(title: "", target: nil, action: nil)
+    let bar = stack([], .horizontal, spacing: 10, align: .centerY)
+    let menu = NSMenu()
+    var shown: [ShownBlock] = []
+    let iconWidths = NSHashTable<NSLayoutConstraint>.weakObjects()  // 블록을 버리면 같이 사라진다
+    let popover = NSPopover()
+    var clickMonitor: Any?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        buildPanel()
+        reloadConfig()
+
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
+                     NSWorkspace.didActivateApplicationNotification] {
+            workspace.addObserver(self, selector: #selector(appsChanged), name: name, object: nil)
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(layoutBar),
+                                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        let timer = Timer.scheduledTimer(timeInterval: 300, target: self, selector: #selector(refreshUsage), userInfo: nil, repeats: true)
+        timer.tolerance = 15
+        panel.orderFrontRegardless()
+    }
+
+    // MARK: 막대
+
+    func buildPanel() {
+        usageButton.isBordered = false
+        usageButton.target = self
+        usageButton.action = #selector(togglePopover)
+
+        for (title, action) in [("사용량 지금 갱신", #selector(refreshUsage)), ("설정 파일 열기", #selector(openConfig)),
+                                ("설정 다시 읽기", #selector(reloadConfig)), ("DockLab 종료", #selector(quit))] {
+            menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
+        }
+        bar.menu = menu
+        usageButton.menu = menu  // 손쉬운 사용의 '메뉴 보기'는 버튼 자신의 메뉴만 연다
+
+        panel.contentView = bar
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        panel.allowsToolTipsWhenApplicationIsInactive = true
+        panel.title = "DockLab"
+        popover.behavior = .transient
+        popover.hasFullSizeContent = true
+        popover.delegate = self
+    }
+
+    @objc func layoutBar() {
+        guard let screen = NSScreen.screens.first else { return }
+        let icons = iconWidths.allObjects.filter { ($0.firstItem as? NSView)?.window != nil }
+        icons.forEach { $0.constant = 44 }
+        let overflow = bar.fittingSize.width - (screen.visibleFrame.width - 32)
+        icons.forEach { $0.constant = iconSize(count: icons.count, overflow: overflow) }
+        let size = bar.fittingSize
+        let origin = barOrigin(size: size, screen: screen.frame, visible: screen.visibleFrame, dock: readSystemDock())
+        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+    }
+
+    /// 원래 Dock 의 위치·크기를 읽기만 한다.
+    func readSystemDock() -> SystemDock {
+        func value(_ key: String) -> Any? { CFPreferencesCopyAppValue(key as CFString, "com.apple.dock" as CFString) }
+        func number(_ key: String) -> CGFloat { CGFloat((value(key) as? NSNumber)?.doubleValue ?? 64) }
+        let magnified = value("magnification") as? Bool ?? false
+        return SystemDock(atBottom: (value("orientation") as? String ?? "bottom") == "bottom",
+                          autohide: value("autohide") as? Bool ?? false,
+                          tileSize: max(number("tilesize"), magnified ? number("largesize") : 0))
+    }
+
+    // MARK: 앱
+
+    @objc func appsChanged() {
+        // 종료 알림 시점에는 목록이 아직 안 바뀌었을 수 있어 다음 차례에 읽는다.
+        DispatchQueue.main.async { self.refreshApps() }
+    }
+
+    func refreshApps() {
+        var running: [String: NSRunningApplication] = [:]
+        var order: [String] = []
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && !app.isTerminated {
+            let id = app.bundleIdentifier ?? "pid:\(app.processIdentifier)"
+            if running.updateValue(app, forKey: id) == nil { order.append(id) }
+        }
+        let blocks = blocksToShow(config.blocks, running: order, installed: {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil
+        }, needsUsage: configError != nil)
+        guard blocks != shown else { return }
+
+        // 바뀐 블록만 새로 만든다. 그대로인 블록(열린 팝오버의 기준점 포함)은 건드리지 않는다.
+        var old = Array(zip(shown, bar.arrangedSubviews))
+        let views = blocks.map { block in
+            if let index = old.firstIndex(where: { $0.0 == block }) { return old.remove(at: index).1 }
+            return blockView(block, running: running)
+        }
+        old.forEach { $0.1.removeFromSuperview() }
+        for (index, view) in views.enumerated() where index >= bar.arrangedSubviews.count || bar.arrangedSubviews[index] !== view {
+            bar.insertArrangedSubview(view, at: index)
+        }
+        shown = blocks
+        layoutBar()
+    }
+
+    /// 블록은 모두 같은 높이·같은 모양의 판이다.
+    func blockView(_ block: ShownBlock, running: [String: NSRunningApplication]) -> NSView {
+        var views: [NSView] = block.type == .usage ? [usageButton] : block.apps.map { tile($0, app: running[$0.id]) }
+        if let title = block.title {
+            let field = label(title, size: 11, weight: .semibold, color: .secondaryLabelColor)
+            field.lineBreakMode = .byTruncatingTail
+            field.widthAnchor.constraint(lessThanOrEqualToConstant: 120).isActive = true
+            views.insert(field, at: 0)
+        }
+        let row = stack(views, .horizontal, spacing: 6, align: .centerY)
+        let glass = NSGlassEffectView()
+        glass.cornerRadius = 18
+        glass.contentView = plate(row, fill: .windowBackgroundColor.withAlphaComponent(0.65), radius: 18, x: 12, y: 0)
+        glass.heightAnchor.constraint(equalToConstant: 64).isActive = true
+        return glass
+    }
+
+    func tile(_ entry: AppEntry, app: NSRunningApplication?) -> NSView {
+        let url = app?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: entry.id)
+        let name = app?.localizedName ?? url.map { FileManager.default.displayName(atPath: $0.path) } ?? entry.id
+        let button = BarButton(title: "", target: self, action: #selector(openApp))
+        button.appID = entry.id
+        button.url = url
+        button.isBordered = false
+        button.image = url.map { NSWorkspace.shared.icon(forFile: $0.path) } ?? app?.icon
+        button.imagePosition = .imageOnly
+        button.imageScaling = .scaleProportionallyUpOrDown
+        button.toolTip = name
+        button.menu = menu
+        button.setAccessibilityLabel(entry.running ? "\(name), 실행 중" : name)
+        let width = button.widthAnchor.constraint(equalToConstant: 44)
+        iconWidths.add(width)
+        width.isActive = true
+        button.heightAnchor.constraint(equalTo: button.widthAnchor).isActive = true
+
+        let mark = NSBox()
+        mark.boxType = .custom
+        mark.setAccessibilityElement(false)
+        mark.borderWidth = 0
+        mark.cornerRadius = 1.5
+        mark.fillColor = entry.running ? .secondaryLabelColor : .clear
+        mark.widthAnchor.constraint(equalToConstant: 12).isActive = true
+        mark.heightAnchor.constraint(equalToConstant: 3).isActive = true
+        return stack([button, mark], .vertical, spacing: 3, align: .centerX)
+    }
+
+    /// 실행과 전환이 같은 길: 실행 중이면 앞으로 나오고 닫힌 창도 다시 열린다.
+    @objc func openApp(_ sender: BarButton) {
+        guard let url = sender.url else {
+            NSWorkspace.shared.runningApplications.first { "pid:\($0.processIdentifier)" == sender.appID }?.activate()
+            return
+        }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            if let error { NSLog("앱을 열지 못함: %@", error.localizedDescription) }
+        }
+    }
+
+    // MARK: 사용량
+
+    @objc func refreshUsage() {
+        usageRun += 1  // 설정을 바꾼 뒤 늦게 온 이전 결과를 버린다
+        let run = usageRun
+        let command = config.usageCommand
+        guard !command.isEmpty else { return showUsage() }
+        DispatchQueue.global(qos: .utility).async {
+            let result = Result { try parseUsage(runCommand(command)) }
+            DispatchQueue.main.async {
+                guard run == self.usageRun else { return }
+                switch result {
+                case .success(let providers):
+                    self.providers = providers
+                    self.updatedAt = Date()
+                    self.usageError = nil
+                case .failure(let error):
+                    self.usageError = error.localizedDescription
+                }
+                self.showUsage()
+            }
+        }
+    }
+
+    func showUsage() {
+        let content: NSStackView
+        if let message = usageMessage {
+            content = stack([label("AI 사용량", size: 11, weight: .semibold), label(message, size: 11, color: .secondaryLabelColor)],
+                            .vertical, spacing: 3, align: .leading)
+        } else {
+            content = stack(providers.map(providerView), .horizontal, spacing: 16, align: .top)
+            content.alphaValue = usageError == nil ? 1 : 0.4
+        }
+        usageButton.subviews.forEach { $0.removeFromSuperview() }
+        content.translatesAutoresizingMaskIntoConstraints = false
+        usageButton.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: usageButton.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: usageButton.trailingAnchor),
+            content.topAnchor.constraint(equalTo: usageButton.topAnchor),
+            content.bottomAnchor.constraint(equalTo: usageButton.bottomAnchor),
+        ])
+        let summary = usageMessage ?? providers.map { provider in
+            let values = provider.meters.map { "\($0.name) \(percentText($0.leftPct)) 남음" }
+            return "\(provider.label) \(values.isEmpty ? "값 없음" : values.joined(separator: " "))"
+        }.joined(separator: ", ")
+        usageButton.setAccessibilityLabel("AI 사용량: \(summary)\(usageError == nil ? "" : " (이전 값)")")
+        if popover.isShown { popover.contentViewController = popoverContent() }
+        layoutBar()
+    }
+
+    /// 공급자 대신 보일 안내. nil 이면 공급자를 그린다.
+    var usageMessage: String? {
+        if configError != nil { return "설정 파일 오류" }
+        if config.usageCommand.isEmpty { return "usageCommand 를 설정하세요" }
+        if !providers.isEmpty { return nil }
+        if usageError != nil { return "— 읽지 못함" }
+        return updatedAt == nil ? "— 읽는 중" : "— 표시할 공급자 없음"
+    }
+
+    func providerView(_ provider: Provider) -> NSView {
+        let meters: [(name: String, leftPct: Double?)] = provider.meters.isEmpty ? [("", nil)] : provider.meters.map { ($0.name, $0.leftPct) }
+        let views = meters.map { meter in
+            let text = label("\(meter.name) \(percentText(meter.leftPct))".trimmingCharacters(in: .whitespaces), size: 11)
+            let gauge = Gauge(meter.leftPct)
+            let column = stack([text, gauge], .vertical, spacing: 3, align: .leading)
+            column.widthAnchor.constraint(greaterThanOrEqualToConstant: 54).isActive = true
+            gauge.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+            return column
+        }
+        let name = label(provider.label, size: 11, weight: .semibold)
+        name.lineBreakMode = .byTruncatingTail
+        name.widthAnchor.constraint(lessThanOrEqualToConstant: 120).isActive = true
+        let icon = NSImageView(image: providerIcon(provider))
+        icon.imageScaling = .scaleProportionallyUpOrDown
+        icon.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        let values = stack([name, stack(views, .horizontal, spacing: 8, align: .top)], .vertical, spacing: 3, align: .leading)
+        return stack([icon, values], .horizontal, spacing: 6, align: .centerY)
+    }
+
+    func providerIcon(_ provider: Provider) -> NSImage {
+        let colors: [NSColor] = [.systemIndigo, .systemBrown, .systemPurple, .systemBlue]
+        let source = iconSource(for: provider, icons: config.icons, badgeColors: colors.count,
+                                readable: { NSImage(contentsOfFile: $0) != nil },
+                                installed: { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil })
+        switch source {
+        case .file(let path):
+            return NSImage(contentsOfFile: path) ?? NSImage()
+        case .app(let id):
+            return NSWorkspace.shared.urlForApplication(withBundleIdentifier: id).map { NSWorkspace.shared.icon(forFile: $0.path) } ?? NSImage()
+        case .badge(let letter, let index):
+            let color = colors[index]
+            return NSImage(size: NSSize(width: 28, height: 28), flipped: false) { rect in
+                color.setFill()
+                NSBezierPath(ovalIn: rect.insetBy(dx: 2, dy: 2)).fill()
+                let text = NSAttributedString(string: letter, attributes: [
+                    .font: NSFont.systemFont(ofSize: 14, weight: .bold), .foregroundColor: NSColor.white,
+                ])
+                let size = text.size()
+                text.draw(at: NSPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2))
+                return true
+            }
+        }
+    }
+
+    // MARK: 팝오버
+
+    @objc func togglePopover() {
+        if popover.isShown { return popover.performClose(nil) }
+        popover.contentViewController = popoverContent()
+        popover.show(relativeTo: usageButton.bounds, of: usageButton, preferredEdge: .maxY)
+        // 앱이 비활성이라 바깥 클릭을 transient 만으로는 못 받는다. 마우스 감시는 권한이 필요 없다.
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            self?.popover.performClose(nil)
+        }
+    }
+
+    func popoverContent() -> NSViewController {
+        var rows: [NSView] = []
+        if let configError {
+            rows.append(label("설정 파일을 읽지 못했습니다", weight: .semibold))
+            rows.append(note(configError))
+        } else if config.usageCommand.isEmpty {
+            rows.append(label("AI 사용량 명령이 없습니다", weight: .semibold))
+            rows.append(note("설정 파일의 usageCommand 에 JSON 을 출력하는 명령을 절대경로로 적고, 막대를 오른쪽 클릭해 ‘설정 다시 읽기’를 고르세요."))
+        } else {
+            if !providers.isEmpty { rows.append(usageTable()) }
+            rows.append(label("마지막 갱신 \(timeText(updatedAt))", size: 11, color: .secondaryLabelColor))
+            if let usageError { rows.append(note("갱신 실패: \(usageError)")) }
+        }
+        if configError != nil || config.usageCommand.isEmpty {
+            rows.append(NSButton(title: "설정 파일 열기", target: self, action: #selector(openConfig)))
+        }
+        let content = stack(rows, .vertical, spacing: 10, align: .leading)
+        let controller = NSViewController()
+        controller.view = plate(content, fill: .windowBackgroundColor, radius: 0, x: 16, y: 14)
+        controller.preferredContentSize = NSSize(width: content.fittingSize.width + 32, height: content.fittingSize.height + 28)
+        return controller
+    }
+
+    func usageTable() -> NSView {
+        let head = ["", "세션 초기화", "주간 초기화", "오늘 토큰", "30일 토큰"].map { label($0, size: 11, color: .secondaryLabelColor) }
+        let grid = NSGridView(views: [head] + providers.map { provider in
+            [label(provider.label, weight: .semibold), label(resetText(provider.session)), label(resetText(provider.weekly)),
+             label(tokenText(provider.tokens?.today)), label(tokenText(provider.tokens?.last30d))]
+        })
+        grid.columnSpacing = 18
+        grid.rowSpacing = 8
+        for column in 3...4 { grid.column(at: column).xPlacement = .trailing }
+        return grid
+    }
+
+    func note(_ text: String) -> NSTextField {
+        let field = NSTextField(wrappingLabelWithString: text)
+        field.font = .systemFont(ofSize: 12)
+        field.isSelectable = false
+        field.preferredMaxLayoutWidth = 300
+        field.widthAnchor.constraint(equalToConstant: 300).isActive = true
+        return field
+    }
+
+    // MARK: 메뉴
+
+    @objc func reloadConfig() {
+        do {
+            let loaded = try Config.load(from: configURL)
+            if loaded.usageCommand != config.usageCommand { (providers, updatedAt, usageError) = ([], nil, nil) }
+            (config, configError) = (loaded, nil)
+        } catch {
+            configError = "\(configURL.path)\n\(error)"
+        }
+        refreshApps()
+        showUsage()
+        refreshUsage()
+    }
+
+    @objc func openConfig() { NSWorkspace.shared.open(configURL) }
+    @objc func quit() { NSApp.terminate(nil) }
+}
+
+@MainActor extension AppDelegate: NSPopoverDelegate {
+    func popoverDidClose(_ notification: Notification) {
+        if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
+        clickMonitor = nil
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.setActivationPolicy(.accessory)
+app.delegate = delegate
+app.run()
