@@ -119,6 +119,20 @@ check("평소에는 실행", runs())
 check("실행 중이면 건너뜀", !runs(running: true))
 check("설정 오류·usage 블록 없음·명령 없음이면 실행 안 함", !runs(configBroken: true) && !runs(shown: [.apps]) && !runs([]))
 
+// 공급자 걸러내기 (hiddenProviders)
+let allProviders = ["claude", "codex", "gemini"].map {
+    Provider(provider: $0, label: $0.capitalized, available: true, session: nil, weekly: nil, tokens: nil)
+}
+check("끈 공급자 제외, 새 공급자는 기본 표시", visibleProviders(allProviders, hidden: ["codex"]).map(\.provider) == ["claude", "gemini"])
+check("옛 설정(빈 hidden)은 전부 표시", visibleProviders(allProviders, hidden: []).map(\.provider) == ["claude", "codex", "gemini"])
+check("전부 끄면 빈 목록 + 작은 안내",
+      visibleProviders(allProviders, hidden: ["claude", "codex", "gemini"]).isEmpty
+      && usageNotice(configBroken: false, commandEmpty: false, totalProviders: 3, visibleProviders: 0, updated: true, failed: false) == "표시할 에이전트 없음"
+      && usageNotice(configBroken: false, commandEmpty: false, totalProviders: 3, visibleProviders: 1, updated: true, failed: false) == nil)
+check("토글 시 목록에 없는 기존 id 유지",
+      togglingHiddenProvider("codex", in: ["stale"]) == ["stale", "codex"]
+      && togglingHiddenProvider("codex", in: ["stale", "codex"]) == ["stale"])
+
 // 공급자 아이콘
 func icon(_ id: String, _ label: String = "x", icons: [String: String] = [:], installed: Bool = true) -> IconSource {
     iconSource(for: Provider(provider: id, label: label, available: true, session: nil, weekly: nil, tokens: nil),
@@ -145,18 +159,21 @@ check("없으면 기본값으로 만듦", try Config.load(from: file) == Config(
 check("만든 파일을 다시 읽음", try Config.load(from: file) == Config())
 try Data(#"{"usageCommand":["/bin/x","--json"],"icons":{"a":"/a.png"},"unknown":1}"#.utf8).write(to: file)
 let partial = try Config.load(from: file)
-check("빠진 키는 기본값", partial.blocks == Config().blocks && partial.usageCommand == ["/bin/x", "--json"] && partial.icons == ["a": "/a.png"])
+check("빠진 키는 기본값", partial.blocks == Config().blocks && partial.usageCommand == ["/bin/x", "--json"] && partial.icons == ["a": "/a.png"]
+    && partial.replaceSystemDock == false && partial.hiddenProviders.isEmpty)
 try Data(#"{"blocks":"#.utf8).write(to: file)
 check("깨진 파일은 오류, 덮어쓰지 않음", try message { _ = try Config.load(from: file) } != nil
     && Data(contentsOf: file) == Data(#"{"blocks":"#.utf8))
-try Data(#"{"blocks":[{"type":"usage"},{"type":"apps","title":"일","apps":["a"],"color":1},{"type":"running"},{"type":"trash"}],"replaceSystemDock":true}"#.utf8).write(to: file)
+try Data(#"{"blocks":[{"type":"usage"},{"type":"apps","title":"일","apps":["a"],"color":1},{"type":"running"},{"type":"trash"}],"replaceSystemDock":true,"hiddenProviders":["codex","old"]}"#.utf8).write(to: file)
 let loadedRich = try Config.load(from: file)
-check("blocks·replaceSystemDock 해석", loadedRich.blocks == [Block(type: .usage), Block(type: .apps, title: "일", apps: ["a"]), Block(type: .running), Block(type: .trash)]
-    && loadedRich.replaceSystemDock == true)
+check("blocks·replaceSystemDock·hiddenProviders 해석", loadedRich.blocks == [Block(type: .usage), Block(type: .apps, title: "일", apps: ["a"]), Block(type: .running), Block(type: .trash)]
+    && loadedRich.replaceSystemDock == true && loadedRich.hiddenProviders == ["codex", "old"])
 var toggled = Config()
 toggled.replaceSystemDock = true
+toggled.hiddenProviders = ["gemini"]
 try toggled.save(to: file)
-check("설정 저장 뒤 다시 읽기", try Config.load(from: file).replaceSystemDock == true)
+let reloadedToggled = try Config.load(from: file)
+check("설정 저장 뒤 다시 읽기", reloadedToggled.replaceSystemDock == true && reloadedToggled.hiddenProviders == ["gemini"])
 let restoreFile = folder.appendingPathComponent("DockLab/dock-restore.json")
 let firstSaved = DockDefaults(autohide: false, autohideDelay: nil)
 check("복구 파일 첫 저장", try saveDockRestore(firstSaved, to: restoreFile) == true && loadDockRestore(from: restoreFile) == firstSaved)

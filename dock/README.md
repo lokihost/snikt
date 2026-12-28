@@ -34,7 +34,8 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
   ],
   "usageCommand": ["/opt/homebrew/bin/baton", "usage", "--json"],
   "icons": {"cursor": "~/Pictures/my-icon.png"},
-  "replaceSystemDock": false
+  "replaceSystemDock": false,
+  "hiddenProviders": []
 }
 ```
 
@@ -44,6 +45,7 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
 | `usageCommand` | 사용량 JSON 을 출력하는 명령. 첫 값은 절대경로이고 나머지는 인자입니다. |
 | `icons` | 공급자(`provider` 값)별 아이콘 파일. 선택 사항입니다. |
 | `replaceSystemDock` | `true` 면 원래 Dock 을 숨기고 화면 맨 아래(원래 Dock 자리)에 놓습니다. 기본값 `false`. |
+| `hiddenProviders` | 사용량 영역과 팝오버에서 숨길 공급자(`provider` 값) 목록. 기본값 `[]` (새 공급자는 기본 표시). |
 
 블록 종류:
 
@@ -100,6 +102,8 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
 - 값이 없으면 `—` 로 표시합니다. 갱신에 실패하면 이전 값을 흐리게 두고 팝오버에 이유를 적습니다.
 
 블록을 클릭하면 초기화 시각, 오늘·30일 토큰, 마지막 갱신 시각이 나옵니다.
+
+사용량 블록이나 그 팝오버를 오른쪽 클릭하면 현재 `usageCommand` 가 돌려준 에이전트(공급자) 목록이 체크 표시로 나오며, 눌러서 바로 켜고 끌 수 있습니다. 선택은 `hiddenProviders` 에 저장되고, 전부 꺼도 블록은 "표시할 에이전트 없음" 안내를 남겨 다시 켤 수 있습니다.
 
 공급자 아이콘은 `icons` 에 적은 파일, 이 Mac 에 설치된 그 공급자의 앱 아이콘, 첫 글자 배지 순으로 고릅니다. 앱 아이콘을 찾는 공급자는 `claude`, `codex`, `gemini` 입니다. 회사 로고 파일은 저장소에 없습니다.
 

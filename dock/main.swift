@@ -152,7 +152,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     let usageButton = BarButton(title: "", target: nil, action: nil)
     let bar = stack([], .horizontal, spacing: 10, align: .centerY)
     let menu = NSMenu()
-    let replaceDockItem = NSMenuItem(title: "원래 Dock 숨기기", action: #selector(toggleReplaceSystemDock), keyEquivalent: "")
+    let usageMenu = NSMenu()
     var shown: [ShownBlock] = []
     let iconWidths = NSHashTable<NSLayoutConstraint>.weakObjects()  // 블록을 버리면 같이 사라진다
     let popover = NSPopover()
@@ -168,10 +168,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         configURL = dir.appending(path: "config.json")
         dockController = SystemDockController(restoreURL: dir.appending(path: "dock-restore.json"))
         super.init()
+        installSignalHandlers()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        installSignalHandlers()
         buildPanel()
         reloadConfig()
 
@@ -202,15 +202,14 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         usageButton.target = self
         usageButton.action = #selector(togglePopover)
 
-        replaceDockItem.target = self
-        menu.addItem(replaceDockItem)
-        menu.addItem(.separator())
-        for (title, action) in [("사용량 지금 갱신", #selector(refreshUsage)), ("설정 파일 열기", #selector(openConfig)),
-                                ("설정 다시 읽기", #selector(reloadConfig)), ("DockLab 종료", #selector(quit))] {
-            menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
-        }
+        menu.autoenablesItems = false
+        usageMenu.autoenablesItems = false
+        menu.delegate = self
+        usageMenu.delegate = self
+        menuNeedsUpdate(menu)
+        menuNeedsUpdate(usageMenu)
         bar.menu = menu
-        usageButton.menu = menu  // 손쉬운 사용의 '메뉴 보기'는 버튼 자신의 메뉴만 연다
+        usageButton.menu = usageMenu  // 손쉬운 사용의 '메뉴 보기'는 버튼 자신의 메뉴만 연다
 
         panel.contentView = bar
         panel.isOpaque = false
@@ -300,6 +299,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         glass.cornerRadius = 18
         glass.contentView = plate(row, fill: .windowBackgroundColor.withAlphaComponent(0.65), radius: 18, x: 12, y: 0)
         glass.heightAnchor.constraint(equalToConstant: 64).isActive = true
+        if block.type == .usage { glass.menu = usageMenu }
         return glass
     }
 
@@ -403,13 +403,18 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
     }
 
+    var shownProviders: [Provider] {
+        visibleProviders(providers, hidden: config.hiddenProviders)
+    }
+
     func showUsage() {
+        let visible = shownProviders
         let content: NSStackView
         if let message = usageMessage {
             content = stack([label("AI 사용량", size: 11, weight: .semibold), label(message, size: 11, color: .secondaryLabelColor)],
                             .vertical, spacing: 3, align: .leading)
         } else {
-            content = stack(providers.map(providerView), .horizontal, spacing: 16, align: .top)
+            content = stack(visible.map(providerView), .horizontal, spacing: 16, align: .top)
             content.alphaValue = usageError == nil ? 1 : 0.4
         }
         usageButton.subviews.forEach { $0.removeFromSuperview() }
@@ -421,7 +426,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             content.topAnchor.constraint(equalTo: usageButton.topAnchor),
             content.bottomAnchor.constraint(equalTo: usageButton.bottomAnchor),
         ])
-        let summary = usageMessage ?? providers.map { provider in
+        let summary = usageMessage ?? visible.map { provider in
             let values = provider.meters.map { "\($0.name) \(percentText($0.leftPct)) 남음" }
             return "\(provider.label) \(values.isEmpty ? "값 없음" : values.joined(separator: " "))"
         }.joined(separator: ", ")
@@ -432,11 +437,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     /// 공급자 대신 보일 안내. nil 이면 공급자를 그린다.
     var usageMessage: String? {
-        if configError != nil { return "설정 파일 오류" }
-        if config.usageCommand.isEmpty { return "usageCommand 를 설정하세요" }
-        if !providers.isEmpty { return nil }
-        if usageError != nil { return "— 읽지 못함" }
-        return updatedAt == nil ? "— 읽는 중" : "— 표시할 공급자 없음"
+        usageNotice(configBroken: configError != nil, commandEmpty: config.usageCommand.isEmpty,
+                    totalProviders: providers.count, visibleProviders: shownProviders.count,
+                    updated: updatedAt != nil, failed: usageError != nil)
     }
 
     func providerView(_ provider: Provider) -> NSView {
@@ -513,7 +516,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             rows.append(label("AI 사용량 명령이 없습니다", weight: .semibold))
             rows.append(note("설정 파일의 usageCommand 에 JSON 을 출력하는 명령을 절대경로로 적고, 막대를 오른쪽 클릭해 ‘설정 다시 읽기’를 고르세요."))
         } else {
-            if !providers.isEmpty { rows.append(usageTable()) }
+            let visible = shownProviders
+            if !visible.isEmpty {
+                rows.append(usageTable(visible))
+            } else if !providers.isEmpty {
+                rows.append(label("표시할 에이전트 없음", color: .secondaryLabelColor))
+            }
             rows.append(label("마지막 갱신 \(timeText(updatedAt))", size: 11, color: .secondaryLabelColor))
             if let usageError {
                 rows.append(note("갱신 실패: \(usageError)"))
@@ -526,14 +534,16 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         let content = stack(rows, .vertical, spacing: 10, align: .leading)
         let controller = NSViewController()
-        controller.view = plate(content, fill: .windowBackgroundColor, radius: 0, x: 16, y: 14)
+        let view = plate(content, fill: .windowBackgroundColor, radius: 0, x: 16, y: 14)
+        view.menu = usageMenu
+        controller.view = view
         controller.preferredContentSize = NSSize(width: content.fittingSize.width + 32, height: content.fittingSize.height + 28)
         return controller
     }
 
-    func usageTable() -> NSView {
+    func usageTable(_ visible: [Provider]) -> NSView {
         let head = ["", "세션 초기화", "주간 초기화", "오늘 토큰", "30일 토큰"].map { label($0, size: 11, color: .secondaryLabelColor) }
-        let grid = NSGridView(views: [head] + providers.map { provider in
+        let grid = NSGridView(views: [head] + visible.map { provider in
             [label(provider.label, weight: .semibold), label(resetText(provider.session)), label(resetText(provider.weekly)),
              label(tokenText(provider.tokens?.today)), label(tokenText(provider.tokens?.last30d))]
         })
@@ -554,11 +564,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     // MARK: 메뉴
 
-    func updateMenuState() {
-        replaceDockItem.state = config.replaceSystemDock ? .on : .off
-        replaceDockItem.isEnabled = configError == nil
-    }
-
     func syncSystemDock() {
         guard configError == nil else { return }
         switch dockSyncAction(replaceSystemDock: config.replaceSystemDock, hasRestoreFile: dockController.hasRestoreFile) {
@@ -573,6 +578,20 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         case .restore:
             dockController.restoreIfNeeded()
         }
+    }
+
+    @objc func toggleProvider(_ sender: NSMenuItem) {
+        guard configError == nil, let id = sender.representedObject as? String else { return }
+        var updated = config
+        updated.hiddenProviders = togglingHiddenProvider(id, in: config.hiddenProviders)
+        do {
+            try updated.save(to: configURL)
+            config = updated
+        } catch {
+            NSLog("설정 저장 실패: %@", error.localizedDescription)
+            return
+        }
+        showUsage()
     }
 
     @objc func toggleReplaceSystemDock() {
@@ -606,7 +625,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 NSLog("설정 저장 실패: %@", error.localizedDescription)
             }
         }
-        updateMenuState()
         layoutBar()
     }
 
@@ -618,7 +636,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         } catch {
             configError = "\(configURL.path)\n\(error)"
         }
-        updateMenuState()
         syncSystemDock()
         refreshApps()
         showUsage()
@@ -627,6 +644,34 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     @objc func openConfig() { NSWorkspace.shared.open(configURL) }
     @objc func quit() { NSApp.terminate(nil) }
+}
+
+@MainActor extension AppDelegate: NSMenuDelegate {
+    func menuNeedsUpdate(_ targetMenu: NSMenu) {
+        targetMenu.removeAllItems()
+        if targetMenu === usageMenu && !providers.isEmpty {
+            let hidden = Set(config.hiddenProviders)
+            for provider in providers {
+                let item = NSMenuItem(title: provider.label, action: #selector(toggleProvider), keyEquivalent: "")
+                item.target = self
+                item.representedObject = provider.provider
+                item.state = hidden.contains(provider.provider) ? .off : .on
+                item.isEnabled = configError == nil
+                targetMenu.addItem(item)
+            }
+            targetMenu.addItem(.separator())
+        }
+        let replaceItem = NSMenuItem(title: "원래 Dock 숨기기", action: #selector(toggleReplaceSystemDock), keyEquivalent: "")
+        replaceItem.target = self
+        replaceItem.state = config.replaceSystemDock ? .on : .off
+        replaceItem.isEnabled = configError == nil
+        targetMenu.addItem(replaceItem)
+        targetMenu.addItem(.separator())
+        for (title, action) in [("사용량 지금 갱신", #selector(refreshUsage)), ("설정 파일 열기", #selector(openConfig)),
+                                ("설정 다시 읽기", #selector(reloadConfig)), ("DockLab 종료", #selector(quit))] {
+            targetMenu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
+        }
+    }
 }
 
 @MainActor extension AppDelegate: NSPopoverDelegate {
