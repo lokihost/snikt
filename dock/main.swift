@@ -708,10 +708,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
         let workspace = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification,
-                     NSWorkspace.didActivateApplicationNotification, NSWorkspace.didDeactivateApplicationNotification,
+                     NSWorkspace.didDeactivateApplicationNotification,
                      NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification] {
             workspace.addObserver(self, selector: #selector(appsChanged), name: name, object: nil)
         }
+        workspace.addObserver(self, selector: #selector(appActivated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         workspace.addObserver(self, selector: #selector(appTerminated(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(layoutBar),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
@@ -842,6 +843,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             applyIconMetrics(effective)
         }
 
+        let magPad: CGFloat = (config.appearance.magnification && !currentMotion.reduceMotion)
+            ? (effective * 0.25).rounded(.up)
+            : 0
+        bar.edgeInsets = NSEdgeInsets(top: magPad, left: magPad, bottom: magPad, right: magPad)
+
         let size = bar.fittingSize
         let visibleOrigin = barOrigin(size: size, screen: screen.frame, visible: screen.visibleFrame,
                                       dock: readSystemDock(), replaceSystemDock: config.replaceSystemDock,
@@ -877,6 +883,15 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     // MARK: 앱
+
+    @objc func appActivated(_ notification: Notification) {
+        if appDrawer.isOpen,
+           let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+           app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            appDrawer.close(animate: true)
+        }
+        appsChanged()
+    }
 
     @objc func appTerminated(_ notification: Notification) {
         if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
@@ -992,7 +1007,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let tiles = ids.map { id in
             tile(AppEntry(id: id, running: false), app: nil, pinnedBlockIndex: nil, position: position)
         }
-        let row = stack(tiles, position.isVertical ? .vertical : .horizontal, spacing: 6, align: .centerY)
+        let row = stack(tiles, position.isVertical ? .vertical : .horizontal, spacing: 6,
+                        align: position.isVertical ? .centerX : .centerY)
         recentPlate = BlockPlateView(content: row, isVertical: position.isVertical, isEmptyApps: false, opacity: config.appearance.opacity)
     }
 
@@ -1029,7 +1045,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             button.heightAnchor.constraint(equalTo: button.widthAnchor).isActive = true
             return makeTileContainer(button: button, running: false, position: position)
         }
-        let row = stack(tiles, position.isVertical ? .vertical : .horizontal, spacing: 6, align: .centerY)
+        let row = stack(tiles, position.isVertical ? .vertical : .horizontal, spacing: 6,
+                        align: position.isVertical ? .centerX : .centerY)
         stacksPlate = BlockPlateView(content: row, isVertical: position.isVertical, isEmptyApps: false, opacity: config.appearance.opacity)
     }
 
@@ -1753,6 +1770,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     @objc func openTrash() {
         hideNameBalloon()
+        if appDrawer.isOpen { appDrawer.close(animate: true) }
         if let finderURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.finder") {
             NSWorkspace.shared.open([trashURL], withApplicationAt: finderURL, configuration: NSWorkspace.OpenConfiguration()) { _, error in
                 if let error { NSLog("휴지통을 열지 못함: %@", error.localizedDescription) }

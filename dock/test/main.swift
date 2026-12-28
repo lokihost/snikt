@@ -616,8 +616,8 @@ check("펼친 판 5열 배치, 화면 높이 60%(480pt) 초과 시 스크롤 전
       compactLayout.columns == 5 && compactLayout.rows == 2 && !compactLayout.isScrollable && compactLayout.frame.height < 480
       && hugeLayout.columns == 5 && hugeLayout.rows == 9 && hugeLayout.isScrollable && hugeLayout.frame.height == 480
       && visibleWithMenuAndBottomDock.contains(hugeLayout.frame)
-      && folderOpenAnimationDuration(reduceMotion: false) == 0.18
-      && folderOpenAnimationDuration(reduceMotion: true) == 0)
+      && DockMotion(reduceMotion: false).popupOpenDuration == 0.18
+      && DockMotion(reduceMotion: true).popupOpenDuration == 0)
 
 let motionOn = DockMotion(reduceMotion: false)
 let motionOff = DockMotion(reduceMotion: true)

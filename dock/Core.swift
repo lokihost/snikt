@@ -1072,10 +1072,6 @@ struct FolderPanelLayout: Equatable {
     let frame: CGRect
 }
 
-func folderOpenAnimationDuration(reduceMotion: Bool) -> TimeInterval {
-    DockMotion(reduceMotion: reduceMotion).popupOpenDuration
-}
-
 func inwardBounceVector(for position: DockPosition, amplitude: CGFloat, isFlipped: Bool = false) -> CGVector {
     switch position {
     case .bottom: CGVector(dx: 0, dy: isFlipped ? -amplitude : amplitude)
