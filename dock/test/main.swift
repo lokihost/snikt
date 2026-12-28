@@ -620,11 +620,13 @@ check("펼친 판 5열 배치, 화면 높이 60%(480pt) 초과 시 스크롤 전
 
 let motionOn = DockMotion(reduceMotion: false)
 let motionOff = DockMotion(reduceMotion: true)
-check("Dock 모션: 동작 줄이기 시 모든 전환·튕김·개폐 애니메이션 생략 및 4방향 안쪽 튕김 벡터",
+check("Dock 모션: 동작 줄이기 시 모든 전환·튕김·개폐·서랍 애니메이션 생략 및 4방향 안쪽 튕김 벡터",
       motionOn.isEnabled && !motionOff.isEnabled
       && motionOff.dragShiftDuration == 0 && motionOff.popupOpenDuration == 0 && motionOff.popupCloseDuration == 0
       && motionOff.coldLaunchBounceDuration == 0 && motionOff.runningBounceDuration == 0
       && motionOff.positionExitDuration == 0 && motionOff.positionEnterDuration == 0 && motionOff.sizeTransitionDuration == 0
+      && motionOff.drawerOpenCloseDuration == 0 && motionOff.drawerPageSlideDuration == 0 && motionOff.drawerDragShiftDuration == 0
+      && motionOn.drawerOpenCloseDuration == 0.20 && motionOn.drawerPageSlideDuration > 0 && motionOn.drawerDragShiftDuration > 0
       && motionOn.dragShiftDuration > 0 && motionOn.popupOpenDuration > motionOn.popupCloseDuration
       && motionOn.coldLaunchBounceDuration > motionOn.runningBounceDuration
       && inwardBounceVector(for: .bottom, amplitude: 12, isFlipped: false) == CGVector(dx: 0, dy: 12)

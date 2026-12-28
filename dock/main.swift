@@ -733,8 +733,24 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         editBlocks { pinApp(bundleID, into: $0) }
     }
 
+    func findBarButtonForApp(_ bundleID: String) -> BarButton? {
+        for view in bar.arrangedSubviews.dropFirst(1) {
+            guard let plate = view as? BlockPlateView else { continue }
+            for tile in plate.contentStack.arrangedSubviews {
+                if let btn = tileButton(for: tile), btn.appID == bundleID {
+                    return btn
+                }
+            }
+        }
+        return nil
+    }
+
     func launchAppFromDrawer(bundleID: String, url: URL) {
+        let wasRunning = isAppCurrentlyRunning(bundleID)
         appDrawer.close(animate: true)
+        if let barBtn = findBarButtonForApp(bundleID) ?? drawerBarButton {
+            playLaunchBounce(on: barBtn, alreadyRunning: wasRunning)
+        }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
             if let error { NSLog("앱을 열지 못함: %@", error.localizedDescription) }
         }
@@ -2952,18 +2968,48 @@ final class DrawerSearchIconView: NSView {
         rebuildPages(keepCurrentPage: false)
         installMonitors()
 
-        panel.alphaValue = 1
-        panel.setFrame(screenRect, display: true)
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(field)
+        let duration = animate ? delegate.currentMotion.drawerOpenCloseDuration : 0
+        panel.setFrame(screenRect, display: false)
+        if duration > 0 {
+            panel.alphaValue = 0
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(field)
+            if let layer = viewport.layer {
+                let scaleAnim = CABasicAnimation(keyPath: "transform")
+                scaleAnim.fromValue = Self.centeredScale(in: viewport.bounds, factor: 0.94)
+                scaleAnim.toValue = CATransform3DIdentity
+                scaleAnim.duration = duration
+                scaleAnim.timingFunction = delegate.uiEaseOut
+                layer.add(scaleAnim, forKey: "drawerZoomIn")
+            }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = duration
+                ctx.timingFunction = delegate.uiEaseOut
+                panel.animator().alphaValue = 1
+            }
+        } else {
+            panel.alphaValue = 1
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(field)
+        }
+    }
+
+    static func centeredScale(in bounds: CGRect, factor: CGFloat) -> CATransform3D {
+        var t = CATransform3DIdentity
+        t = CATransform3DTranslate(t, bounds.midX, bounds.midY, 0)
+        t = CATransform3DScale(t, factor, factor, 1)
+        t = CATransform3DTranslate(t, -bounds.midX, -bounds.midY, 0)
+        return t
     }
 
     func close(animate: Bool) {
         commitDrawerFolderTitleIfEditing()
-        closeDrawerFolderOverlay()
+        closeDrawerFolderOverlay(animate: false)
         removeMonitors()
         guard let closing = window else { return }
+        let closingViewport = viewportView
         window = nil
         rootView = nil
         viewportView = nil
@@ -2973,7 +3019,32 @@ final class DrawerSearchIconView: NSView {
         dotsContainer = nil
         pageTileButtons = []
         highlightedTileButton = nil
-        closing.orderOut(nil)
+
+        let duration = animate ? delegate.currentMotion.drawerOpenCloseDuration : 0
+        guard duration > 0, closing.isVisible else {
+            closing.orderOut(nil)
+            return
+        }
+        closing.ignoresMouseEvents = true
+        if let vp = closingViewport, let layer = vp.layer {
+            let targetTransform = Self.centeredScale(in: vp.bounds, factor: 0.95)
+            let scaleAnim = CABasicAnimation(keyPath: "transform")
+            scaleAnim.fromValue = CATransform3DIdentity
+            scaleAnim.toValue = targetTransform
+            scaleAnim.duration = duration
+            scaleAnim.timingFunction = delegate.uiEaseOut
+            layer.transform = targetTransform
+            layer.add(scaleAnim, forKey: "drawerZoomOut")
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = duration
+            ctx.timingFunction = delegate.uiEaseOut
+            closing.animator().alphaValue = 0
+        }, completionHandler: {
+            Task { @MainActor in
+                closing.orderOut(nil)
+            }
+        })
     }
 
     func installMonitors() {
@@ -2993,7 +3064,7 @@ final class DrawerSearchIconView: NSView {
     func handleEscape() {
         if folderOverlayCard != nil {
             cancelledFolderRename = true
-            closeDrawerFolderOverlay()
+            closeDrawerFolderOverlay(animate: true)
             if let field = searchField { window?.makeFirstResponder(field) }
             return
         }
@@ -3004,7 +3075,7 @@ final class DrawerSearchIconView: NSView {
         if let card = folderOverlayCard {
             if !card.frame.contains(flippedPoint) {
                 commitDrawerFolderTitleIfEditing()
-                closeDrawerFolderOverlay()
+                closeDrawerFolderOverlay(animate: true)
             }
             return
         }
@@ -3100,20 +3171,29 @@ final class DrawerSearchIconView: NSView {
     }
 
     @objc func pageDotClicked(_ sender: NSButton) {
-        setPage(sender.tag)
+        setPage(sender.tag, animated: true)
     }
 
     func stepPage(by delta: Int) {
         guard folderOverlayCard == nil else { return }
-        setPage(currentPage + delta)
+        setPage(currentPage + delta, animated: true)
     }
 
-    func setPage(_ next: Int) {
+    func setPage(_ next: Int, animated: Bool = true) {
         guard let viewport = viewportView, let strip = pagesStripView, let surface = rootView else { return }
         let clamped = min(max(0, next), max(0, pageCount - 1))
         currentPage = clamped
         let targetX = -CGFloat(clamped) * viewport.bounds.width
-        strip.frame.origin.x = targetX
+        let duration = animated ? delegate.currentMotion.drawerPageSlideDuration : 0
+        if duration > 0 {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = duration
+                ctx.timingFunction = delegate.uiEaseOut
+                strip.animator().setFrameOrigin(NSPoint(x: targetX, y: 0))
+            }
+        } else {
+            strip.frame.origin.x = targetX
+        }
         rebuildPageDots(surfaceSize: surface.bounds.size)
     }
 
@@ -3381,21 +3461,35 @@ final class DrawerSearchIconView: NSView {
         mapping.insert(moved, at: min(max(0, destIndex), items.count - 1))
 
         let buttons = pageTileButtons[currentPage]
-        for (newSlot, origGlobalIdx) in mapping[pageStart..<pageEnd].enumerated() {
-            if let btn = buttons.first(where: { $0.tag == origGlobalIdx }),
-               let tile = btn.tileView {
-                tile.frame = drawerCellFrame(slotIndex: newSlot, metrics: gridMetrics)
+        let duration = delegate.currentMotion.drawerDragShiftDuration
+        if duration > 0 {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = duration
+                ctx.timingFunction = delegate.uiEaseOut
+                for (newSlot, origGlobalIdx) in mapping[pageStart..<pageEnd].enumerated() {
+                    if let btn = buttons.first(where: { $0.tag == origGlobalIdx }),
+                       let tile = btn.tileView {
+                        tile.animator().frame = drawerCellFrame(slotIndex: newSlot, metrics: gridMetrics)
+                    }
+                }
+            }
+        } else {
+            for (newSlot, origGlobalIdx) in mapping[pageStart..<pageEnd].enumerated() {
+                if let btn = buttons.first(where: { $0.tag == origGlobalIdx }),
+                   let tile = btn.tileView {
+                    tile.frame = drawerCellFrame(slotIndex: newSlot, metrics: gridMetrics)
+                }
             }
         }
     }
 
     // MARK: 서랍 안 폴더 펼침·이름 편집·빼기
 
-    func openDrawerFolderOverlay(at globalIndex: Int) {
+    func openDrawerFolderOverlay(at globalIndex: Int, animate: Bool = true) {
         guard let surface = rootView,
               items.indices.contains(globalIndex),
               case .folder(let folder) = items[globalIndex] else { return }
-        closeDrawerFolderOverlay()
+        closeDrawerFolderOverlay(animate: false)
         openFolderGlobalIndex = globalIndex
 
         let cols = min(5, max(2, folder.apps.count))
@@ -3496,16 +3590,60 @@ final class DrawerSearchIconView: NSView {
         folderOverlayCard = card
         folderTitleButton = titleBtn
         folderTitleEditor = editor
+
+        let duration = animate ? delegate.currentMotion.popupOpenDuration : 0
+        if duration > 0 {
+            card.alphaValue = 0
+            if let layer = card.layer {
+                let anim = CABasicAnimation(keyPath: "transform")
+                anim.fromValue = Self.centeredScale(in: card.bounds, factor: 0.94)
+                anim.toValue = CATransform3DIdentity
+                anim.duration = duration
+                anim.timingFunction = delegate.uiEaseOut
+                layer.add(anim, forKey: "folderCardIn")
+            }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = duration
+                ctx.timingFunction = delegate.uiEaseOut
+                card.animator().alphaValue = 1
+            }
+        }
     }
 
-    func closeDrawerFolderOverlay() {
-        folderOverlayCard?.removeFromSuperview()
+    func closeDrawerFolderOverlay(animate: Bool = false) {
+        let closingCard = folderOverlayCard
         folderOverlayCard = nil
         folderTitleButton = nil
         folderTitleEditor = nil
         openFolderGlobalIndex = nil
         isEditingFolderTitle = false
         cancelledFolderRename = false
+
+        guard let closingCard else { return }
+        let duration = animate ? delegate.currentMotion.popupCloseDuration : 0
+        guard duration > 0 else {
+            closingCard.removeFromSuperview()
+            return
+        }
+        if let layer = closingCard.layer {
+            let target = Self.centeredScale(in: closingCard.bounds, factor: 0.95)
+            let anim = CABasicAnimation(keyPath: "transform")
+            anim.fromValue = CATransform3DIdentity
+            anim.toValue = target
+            anim.duration = duration
+            anim.timingFunction = delegate.uiEaseOut
+            layer.transform = target
+            layer.add(anim, forKey: "folderCardOut")
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = duration
+            ctx.timingFunction = delegate.uiEaseOut
+            closingCard.animator().alphaValue = 0
+        }, completionHandler: {
+            Task { @MainActor in
+                closingCard.removeFromSuperview()
+            }
+        })
     }
 
     @objc func beginEditingDrawerFolderTitle() {
@@ -3589,7 +3727,7 @@ final class DrawerSearchIconView: NSView {
         if dragOutsideCard {
             let next = extractAppFromDrawerFolder(appID: button.appID, folderIndex: folderIndex, in: items)
             saveLayoutIfPossible(next)
-            closeDrawerFolderOverlay()
+            closeDrawerFolderOverlay(animate: true)
             rebuildPages(keepCurrentPage: true)
         }
     }
@@ -3598,7 +3736,7 @@ final class DrawerSearchIconView: NSView {
 
     func controlTextDidChange(_ obj: Notification) {
         guard (obj.object as? NSTextField) === searchField else { return }
-        closeDrawerFolderOverlay()
+        closeDrawerFolderOverlay(animate: false)
         searchQuery = searchField?.stringValue ?? ""
         rebuildPages(keepCurrentPage: false)
     }
@@ -3683,9 +3821,9 @@ final class DrawerSearchIconView: NSView {
         let next = extractAppFromDrawerFolder(appID: id, folderIndex: folderIdx, in: items)
         saveLayoutIfPossible(next)
         if items.indices.contains(folderIdx), case .folder = items[folderIdx] {
-            openDrawerFolderOverlay(at: folderIdx)
+            openDrawerFolderOverlay(at: folderIdx, animate: false)
         } else {
-            closeDrawerFolderOverlay()
+            closeDrawerFolderOverlay(animate: true)
         }
         rebuildPages(keepCurrentPage: true)
     }

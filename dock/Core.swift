@@ -800,6 +800,9 @@ struct DockMotion: Equatable, Sendable {
     var positionExitDuration: TimeInterval { reduceMotion ? 0 : 0.09 }
     var positionEnterDuration: TimeInterval { reduceMotion ? 0 : 0.18 }
     var sizeTransitionDuration: TimeInterval { reduceMotion ? 0 : 0.16 }
+    var drawerOpenCloseDuration: TimeInterval { reduceMotion ? 0 : 0.20 }
+    var drawerPageSlideDuration: TimeInterval { reduceMotion ? 0 : 0.24 }
+    var drawerDragShiftDuration: TimeInterval { reduceMotion ? 0 : 0.16 }
 }
 
 struct FolderPanelLayout: Equatable {
