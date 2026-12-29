@@ -3139,11 +3139,11 @@ do {
     let strippedMainLines = stripComments09(mainSrc[...]).split(separator: "\n", omittingEmptySubsequences: false)
     let strippedCoreLines = stripComments09(coreSrc[...]).split(separator: "\n", omittingEmptySubsequences: false)
     let unexpectedMainDockLab = strippedMainLines.filter { line in
-        line.contains("\"DockLab")
+        line.contains("DockLab")
             && !line.contains("appending(path: \"DockLab\")")
             && !line.contains("edgeSensorPanel.title = \"DockLabEdgeSensor\"")
     }
-    let unexpectedCoreDockLab = strippedCoreLines.filter { $0.contains("\"DockLab") }
+    let unexpectedCoreDockLab = strippedCoreLines.filter { $0.contains("DockLab") }
     check("0.10.0 Snikt 보이는 문구: 창·메뉴가 Snikt 이고 사용자 표시 문자열에 DockLab 이 남지 않음",
           mainSrc.contains("panel.title = \"Snikt\"")
           && mainSrc.contains("win.title = \"Snikt 설정\"")
