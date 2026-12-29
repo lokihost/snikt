@@ -981,8 +981,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     let autoHideTimers = AutoHideTimerCoordinator()
     var smartHideOverlaps = false
     var isAccessibilityTrusted: () -> Bool = { AXIsProcessTrusted() }
-    var requestAccessibilityPrompt: () -> Void = {
-        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    var requestAccessibilityPrompt: () -> Bool = {
+        AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
     }
     var openAccessibilitySystemSettings: () -> Void = {
         NSWorkspace.shared.open(accessibilitySystemSettingsURL)
@@ -1099,12 +1099,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         testPointerFilePath = env["DOCKLAB_TEST_POINTER_FILE"].flatMap { $0.isEmpty ? nil : $0 }
         let isolatedSupport = !(env["DOCKLAB_SUPPORT_DIR"] ?? "").isEmpty
         if isolatedSupport {
-            if let rawTrust = env["DOCKLAB_TEST_AX_TRUSTED"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !rawTrust.isEmpty {
-                let trusted = (rawTrust == "1" || rawTrust.lowercased() == "true")
-                isAccessibilityTrusted = { trusted }
-            }
-            requestAccessibilityPrompt = {}
+            let rawTrust = env["DOCKLAB_TEST_AX_TRUSTED"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let trusted = (rawTrust == "1" || rawTrust.lowercased() == "true")
+            isAccessibilityTrusted = { trusted }
+            requestAccessibilityPrompt = { trusted }
             openAccessibilitySystemSettings = {}
         }
         super.init()
@@ -1146,7 +1144,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let isolatedSupport = !(ProcessInfo.processInfo.environment["DOCKLAB_SUPPORT_DIR"] ?? "").isEmpty
         guard !isolatedSupport else { return }
         requestAccessibilityPermissionOnceIfNeeded(
-            isTrusted: isAccessibilityTrusted,
             hasPrompted: Self.readPersistedAccessibilityPromptFlag,
             markPrompted: { Self.writePersistedAccessibilityPromptFlag(true) },
             requestPrompt: requestAccessibilityPrompt

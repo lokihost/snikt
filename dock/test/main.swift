@@ -2938,48 +2938,85 @@ do {
               && shownAtEdgeAndTimerRestarted)
     }
 
-    // 21. 0.9.2 손쉬운 사용 권한 요청: 주입 함수로 미허용일 때 한 번만 요청(실제 시스템 창·실제 defaults 미접촉)
+    // 21. 0.9.2 손쉬운 사용 권한 요청: 묻지 않는 조회 없이 hasPrompted 선확인 → 요청 반환값 판정 → 미허용만 기록
     let axSuiteName = "lab.docklab.test.accessibility.\(UUID().uuidString)"
     let axDefaults = UserDefaults(suiteName: axSuiteName)!
     defer { axDefaults.removePersistentDomain(forName: axSuiteName) }
     var fakeTrusted = true
     var promptCallCount = 0
+    var queryCallCount = 0
+    var axEvents: [String] = []
 
+    func trackedHasPrompted() -> Bool {
+        axEvents.append("hasPrompted")
+        return readPersistedAccessibilityPrompted(defaults: axDefaults)
+    }
+    func trackedMarkPrompted() {
+        axEvents.append("markPrompted")
+        savePersistedAccessibilityPrompted(true, defaults: axDefaults)
+    }
+    func trackedRequestPrompt() -> Bool {
+        promptCallCount += 1
+        axEvents.append("requestPrompt")
+        return fakeTrusted
+    }
+    func trackedNonPromptQuery() -> Bool {
+        queryCallCount += 1
+        axEvents.append("isTrustedQuery")
+        return fakeTrusted
+    }
+    _ = trackedNonPromptQuery // 시작 요청 경로는 이 함수를 부르지 않아야 함(queryCallCount == 0)
+
+    // (1) 미기록 + 허용 → 요청 1회 · 조회 0회 · 기록 안 됨
     let askedWhenTrusted = requestAccessibilityPermissionOnceIfNeeded(
-        defaults: axDefaults,
-        isTrusted: { fakeTrusted },
-        requestPrompt: { promptCallCount += 1 }
+        hasPrompted: trackedHasPrompted,
+        markPrompted: trackedMarkPrompted,
+        requestPrompt: trackedRequestPrompt
     )
-    let untouchedWhenTrusted = !readPersistedAccessibilityPrompted(defaults: axDefaults) && promptCallCount == 0
+    let caseUnrecordedTrustedOK = !askedWhenTrusted
+        && promptCallCount == 1
+        && queryCallCount == 0
+        && !readPersistedAccessibilityPrompted(defaults: axDefaults)
+        && axEvents == ["hasPrompted", "requestPrompt"]
 
+    // (2) 미기록 + 미허용 → 요청 1회 · 조회 0회 · 기록됨 (순서: hasPrompted → requestPrompt → markPrompted)
+    axEvents.removeAll()
+    promptCallCount = 0
     fakeTrusted = false
     let askedFirstUntrusted = requestAccessibilityPermissionOnceIfNeeded(
-        defaults: axDefaults,
-        isTrusted: { fakeTrusted },
-        requestPrompt: { promptCallCount += 1 }
+        hasPrompted: trackedHasPrompted,
+        markPrompted: trackedMarkPrompted,
+        requestPrompt: trackedRequestPrompt
     )
-    let persistedAfterFirst = readPersistedAccessibilityPrompted(defaults: axDefaults) && promptCallCount == 1
+    let caseUnrecordedUntrustedOK = askedFirstUntrusted
+        && promptCallCount == 1
+        && queryCallCount == 0
+        && readPersistedAccessibilityPrompted(defaults: axDefaults)
+        && axEvents == ["hasPrompted", "requestPrompt", "markPrompted"]
 
-    let askedSecondUntrusted = requestAccessibilityPermissionOnceIfNeeded(
-        defaults: axDefaults,
-        isTrusted: { fakeTrusted },
-        requestPrompt: { promptCallCount += 1 }
+    // (3) 기록됨 → 요청 0회 · 조회 0회 (defaults 오버로드 포함)
+    axEvents.removeAll()
+    promptCallCount = 0
+    let askedWhenRecorded1 = requestAccessibilityPermissionOnceIfNeeded(
+        hasPrompted: trackedHasPrompted,
+        markPrompted: trackedMarkPrompted,
+        requestPrompt: trackedRequestPrompt
     )
-    let askedThirdUntrusted = requestAccessibilityPermissionOnceIfNeeded(
+    let askedWhenRecorded2 = requestAccessibilityPermissionOnceIfNeeded(
         defaults: axDefaults,
-        isTrusted: { fakeTrusted },
-        requestPrompt: { promptCallCount += 1 }
+        requestPrompt: trackedRequestPrompt
     )
-    check("0.9.2 손쉬운 사용 권한 요청: 허용 시 0회·미허용 첫 시작 1회 요청 후 defaults 기록·재실행 시 되묻지 않음",
-          !askedWhenTrusted
-          && untouchedWhenTrusted
-          && askedFirstUntrusted
-          && persistedAfterFirst
-          && !askedSecondUntrusted
-          && !askedThirdUntrusted
-          && promptCallCount == 1)
+    let caseRecordedOK = !askedWhenRecorded1
+        && !askedWhenRecorded2
+        && promptCallCount == 0
+        && queryCallCount == 0
+        && axEvents == ["hasPrompted"]
+
+    check("0.9.2 손쉬운 사용 권한 요청: 선조회 0회 · 미기록+허용(요청1·미기록) · 미기록+미허용(요청1·기록) · 기록됨(요청0·조회0)",
+          caseUnrecordedTrustedOK && caseUnrecordedUntrustedOK && caseRecordedOK)
 
     // 22. 0.9.2 호출부 회귀 잠금: 두 화면 동일 enum 문구 · 되숨김 타이머 연결 · 권한 요청/설정 열기/앞으로 올 때 갱신
+    let appInitBody = extractBody09("override init()")
     let makeHideMenuBody = extractBody09("private func makeHideModeMenuItem()")
     let settingsInitBody = extractBody09("init(delegate: AppDelegate)")
     let setBarHiddenBody = extractBody09("func setBarAutoHidden(")
@@ -2998,8 +3035,12 @@ do {
 
     let promptIdxInLaunch = appFinishLaunchBody.range(of: "promptAccessibilityOnLaunchIfNeeded()")?.lowerBound
     let minWinIdxInLaunch = appFinishLaunchBody.range(of: "refreshMinimizedWindows()\n        refreshAppResources()")?.lowerBound
+    let launchSyncTimerIdx = appFinishLaunchBody.range(of: "syncSmartHideTimer()")?.lowerBound
+    let launchEvalAutoHideIdx = appFinishLaunchBody.range(of: "evaluateAutoHide(at: currentPointerLocation())")?.lowerBound
+    let syncTimerInPosTransIdx = applyLoadBody.range(of: "self.syncSmartHideTimer()")?.lowerBound
+    let syncTimerInReloadElseIdx = applyLoadBody.range(of: "\n                    syncSmartHideTimer()")?.lowerBound
 
-    check("0.9.2 회귀 잠금 10: 두 화면 단일 enum 문구·되숨김 타이머·손쉬운 사용 1회 요청/화면 열기/포그라운드 갱신 호출부 연결",
+    check("0.9.2 회귀 잠금 10: 두 화면 단일 enum 문구·되숨김 타이머(시작·설정 다시 읽기 두 분기 포함)·손쉬운 사용 선조회 없는 1회 요청/격리 기본값/화면 열기/포그라운드 갱신 연결",
           makeHideMenuBody.contains("NSMenuItem(title: DockHideMode.settingTitle,")
           && makeHideMenuBody.contains("NSMenu(title: DockHideMode.settingTitle)")
           && makeHideMenuBody.contains("title: mode.label,")
@@ -3020,10 +3061,16 @@ do {
           && syncSmartTimerBody.contains("self?.pollAutoHideTick()")
           && changeHideMenuBody.contains("syncSmartHideTimer()")
           && applyHideSettingsBody.contains("syncSmartHideTimer()")
+          && launchSyncTimerIdx != nil && launchEvalAutoHideIdx != nil && launchSyncTimerIdx! < launchEvalAutoHideIdx!
+          && posIfIdx != nil && syncTimerInPosTransIdx != nil && syncTimerInReloadElseIdx != nil
+          && posIfIdx! < syncTimerInPosTransIdx! && syncTimerInPosTransIdx! < syncTimerInReloadElseIdx!
           && promptIdxInLaunch != nil && minWinIdxInLaunch != nil && promptIdxInLaunch! < minWinIdxInLaunch!
           && appFinishLaunchBody.contains("NSApplication.didBecomeActiveNotification")
+          && appInitBody.contains("let rawTrust = env[\"DOCKLAB_TEST_AX_TRUSTED\"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? \"\"")
+          && appInitBody.contains("isAccessibilityTrusted = { trusted }")
           && promptLaunchBody.contains("requestAccessibilityPermissionOnceIfNeeded(")
-          && promptLaunchBody.contains("isTrusted: isAccessibilityTrusted")
+          && !promptLaunchBody.contains("isAccessibilityTrusted")
+          && !promptLaunchBody.contains("AXIsProcessTrusted")
           && promptLaunchBody.contains("hasPrompted: Self.readPersistedAccessibilityPromptFlag")
           && promptLaunchBody.contains("markPrompted: { Self.writePersistedAccessibilityPromptFlag(true) }")
           && promptLaunchBody.contains("requestPrompt: requestAccessibilityPrompt")

@@ -2846,28 +2846,27 @@ func savePersistedAccessibilityPrompted(_ prompted: Bool, defaults: UserDefaults
     defaults.set(prompted, forKey: accessibilityPromptedDefaultsKey)
 }
 
-/// 손쉬운 사용 권한이 없을 때 아직 요청한 적이 없으면 한 번만 시스템 요청을 호출하고 기록한다.
+/// 아직 권한을 요청한 기록이 없을 때만 요청 함수(`AXIsProcessTrustedWithOptions`)를 한 번 호출하고,
+/// 반환값이 미허용(`false`)일 때만 요청 기록을 남긴다. 묻지 않는 조회(`AXIsProcessTrusted`)는 호출하지 않는다.
 @discardableResult
 func requestAccessibilityPermissionOnceIfNeeded(
-    isTrusted: () -> Bool,
     hasPrompted: () -> Bool,
     markPrompted: () -> Void,
-    requestPrompt: () -> Void
+    requestPrompt: () -> Bool
 ) -> Bool {
-    guard !isTrusted(), !hasPrompted() else { return false }
+    guard !hasPrompted() else { return false }
+    let trusted = requestPrompt()
+    guard !trusted else { return false }
     markPrompted()
-    requestPrompt()
     return true
 }
 
 @discardableResult
 func requestAccessibilityPermissionOnceIfNeeded(
     defaults: UserDefaults,
-    isTrusted: () -> Bool,
-    requestPrompt: () -> Void
+    requestPrompt: () -> Bool
 ) -> Bool {
     requestAccessibilityPermissionOnceIfNeeded(
-        isTrusted: isTrusted,
         hasPrompted: { readPersistedAccessibilityPrompted(defaults: defaults) },
         markPrompted: { savePersistedAccessibilityPrompted(true, defaults: defaults) },
         requestPrompt: requestPrompt
