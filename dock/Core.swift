@@ -137,6 +137,18 @@ enum DockPosition: String, Codable, CaseIterable, Equatable, Sendable {
     var isVertical: Bool { self == .left || self == .right }
 }
 
+enum DockHideMode: String, Codable, CaseIterable, Equatable, Sendable {
+    case never, smart, always
+
+    var label: String {
+        switch self {
+        case .never: "항상 보임"
+        case .smart: "스마트"
+        case .always: "항상 가림"
+        }
+    }
+}
+
 struct Appearance: Codable, Equatable, Sendable {
     static let defaultIconSize: CGFloat = 44
     static let minIconSize: CGFloat = 32
@@ -149,8 +161,16 @@ struct Appearance: Codable, Equatable, Sendable {
     var iconSize: CGFloat
     var opacity: Double
     var position: DockPosition
-    var autoHide: Bool
+    var hideMode: DockHideMode
+    var autoHide: Bool {
+        get { hideMode == .always }
+        set { hideMode = newValue ? .always : .never }
+    }
     var magnification: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case iconSize, opacity, position, autoHide, hideMode, magnification
+    }
 
     static func clampIconSize(_ value: CGFloat) -> CGFloat {
         min(maxIconSize, max(minIconSize, value))
@@ -175,11 +195,12 @@ struct Appearance: Codable, Equatable, Sendable {
          opacity: Double = Self.defaultOpacity,
          position: DockPosition = .bottom,
          autoHide: Bool = false,
+         hideMode: DockHideMode? = nil,
          magnification: Bool = false) {
         self.iconSize = Self.clampIconSize(iconSize)
         self.opacity = Self.clampOpacity(opacity)
         self.position = position
-        self.autoHide = autoHide
+        self.hideMode = hideMode ?? (autoHide ? .always : .never)
         self.magnification = magnification
     }
 
@@ -202,8 +223,19 @@ struct Appearance: Codable, Equatable, Sendable {
             opacity = Self.defaultOpacity
         }
         position = try c.decodeIfPresent(DockPosition.self, forKey: .position) ?? .bottom
-        autoHide = try c.decodeIfPresent(Bool.self, forKey: .autoHide) ?? false
+        let legacyAutoHide = try c.decodeIfPresent(Bool.self, forKey: .autoHide) ?? false
+        hideMode = try c.decodeIfPresent(DockHideMode.self, forKey: .hideMode) ?? (legacyAutoHide ? .always : .never)
         magnification = try c.decodeIfPresent(Bool.self, forKey: .magnification) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(iconSize, forKey: .iconSize)
+        try c.encode(opacity, forKey: .opacity)
+        try c.encode(position, forKey: .position)
+        try c.encode(autoHide, forKey: .autoHide)
+        try c.encode(hideMode, forKey: .hideMode)
+        try c.encode(magnification, forKey: .magnification)
     }
 }
 
@@ -268,6 +300,7 @@ struct Config: Codable, Equatable {
     var usageCommand: [String] = []
     var icons: [String: String] = [:]  // provider → 아이콘 파일 경로
     var replaceSystemDock = false
+    var startAtLogin = true
     var hiddenProviders: [String] = []
     var appearance = Appearance()
     var stacks: [FolderStack] = []
@@ -280,6 +313,7 @@ struct Config: Codable, Equatable {
         usageCommand = try c.decodeIfPresent([String].self, forKey: .usageCommand) ?? usageCommand
         icons = try c.decodeIfPresent([String: String].self, forKey: .icons) ?? icons
         replaceSystemDock = try c.decodeIfPresent(Bool.self, forKey: .replaceSystemDock) ?? replaceSystemDock
+        startAtLogin = try c.decodeIfPresent(Bool.self, forKey: .startAtLogin) ?? startAtLogin
         hiddenProviders = try c.decodeIfPresent([String].self, forKey: .hiddenProviders) ?? hiddenProviders
         appearance = try c.decodeIfPresent(Appearance.self, forKey: .appearance) ?? appearance
         stacks = try c.decodeIfPresent([FolderStack].self, forKey: .stacks) ?? stacks
@@ -287,6 +321,7 @@ struct Config: Codable, Equatable {
 
     enum Patch {
         case replaceSystemDock(Bool)
+        case startAtLogin(Bool)
         case hiddenProviders(([String]) -> [String])
         case blocks(([Block]) -> [Block])
         case appearance((Appearance) -> Appearance)
@@ -446,6 +481,9 @@ struct Config: Codable, Equatable {
         case .replaceSystemDock(let value):
             disk.replaceSystemDock = value
             raw["replaceSystemDock"] = value
+        case .startAtLogin(let value):
+            disk.startAtLogin = value
+            raw["startAtLogin"] = value
         case .hiddenProviders(let transform):
             let next = transform(disk.hiddenProviders)
             disk.hiddenProviders = next
@@ -463,13 +501,14 @@ struct Config: Codable, Equatable {
         case .appearance(let transform):
             let rawNext = transform(disk.appearance)
             let next = Appearance(iconSize: rawNext.iconSize, opacity: rawNext.opacity, position: rawNext.position,
-                                  autoHide: rawNext.autoHide, magnification: rawNext.magnification)
+                                  hideMode: rawNext.hideMode, magnification: rawNext.magnification)
             disk.appearance = next
             var rawAppearance = (raw["appearance"] as? [String: Any]) ?? [:]
             rawAppearance["iconSize"] = Double(next.iconSize)
             rawAppearance["opacity"] = (next.opacity * 1000).rounded() / 1000
             rawAppearance["position"] = next.position.rawValue
             rawAppearance["autoHide"] = next.autoHide
+            rawAppearance["hideMode"] = next.hideMode.rawValue
             rawAppearance["magnification"] = next.magnification
             raw["appearance"] = rawAppearance
         case .stacks(let transform):
@@ -1293,6 +1332,7 @@ struct DockMotion: Equatable, Sendable {
     var autoHideHideDuration: TimeInterval { reduceMotion ? 0 : autoHideSlideOutDuration }
     var coldLaunchBounceDuration: TimeInterval { reduceMotion ? 0 : 0.52 }
     var runningBounceDuration: TimeInterval { reduceMotion ? 0 : 0.24 }
+    var bounceMagnificationResetDuration: TimeInterval { reduceMotion ? 0 : 0.10 }
     var positionExitDuration: TimeInterval { reduceMotion ? 0 : 0.09 }
     var positionEnterDuration: TimeInterval { reduceMotion ? 0 : 0.18 }
     var sizeTransitionDuration: TimeInterval { reduceMotion ? 0 : 0.16 }
@@ -2220,6 +2260,8 @@ let autoHideTriggerThickness: CGFloat = 2.0
 let autoHideSlideInDuration: TimeInterval = 0.25
 let autoHideSlideOutDuration: TimeInterval = 0.30
 let autoHideLeaveDelay: TimeInterval = 0.40
+let smartHideShowDelay: TimeInterval = 0.20
+let smartHidePollInterval: TimeInterval = 0.60
 
 /// 자동 가리기 활성화 시 포인터가 주 화면 안쪽 가장자리 감지 띠(기본 2pt)에 들어왔는지 판정한다(인접 모니터 배제).
 func isInAutoHideTriggerZone(point: CGPoint, screen: CGRect, position: DockPosition, edgeMargin: CGFloat = autoHideTriggerThickness) -> Bool {
@@ -2251,7 +2293,12 @@ func autoHideEdgeStripFrame(screen: CGRect, position: DockPosition, thickness: C
 }
 
 struct AutoHideContext: Equatable, Sendable {
-    var autoHideEnabled: Bool
+    var hideMode: DockHideMode
+    var autoHideEnabled: Bool {
+        get { hideMode == .always }
+        set { hideMode = newValue ? .always : .never }
+    }
+    var hasOverlappingWindow: Bool = false
     var isCurrentlyHidden: Bool
     var pointer: CGPoint
     var screen: CGRect
@@ -2260,47 +2307,127 @@ struct AutoHideContext: Equatable, Sendable {
     var popupFrames: [CGRect] = []
     var hasOpenPopup: Bool = false
     var isDragging: Bool = false
+
+    init(autoHideEnabled: Bool,
+         isCurrentlyHidden: Bool,
+         pointer: CGPoint,
+         screen: CGRect,
+         position: DockPosition,
+         visibleBarFrame: CGRect,
+         popupFrames: [CGRect] = [],
+         hasOpenPopup: Bool = false,
+         isDragging: Bool = false) {
+        self.hideMode = autoHideEnabled ? .always : .never
+        self.hasOverlappingWindow = false
+        self.isCurrentlyHidden = isCurrentlyHidden
+        self.pointer = pointer
+        self.screen = screen
+        self.position = position
+        self.visibleBarFrame = visibleBarFrame
+        self.popupFrames = popupFrames
+        self.hasOpenPopup = hasOpenPopup
+        self.isDragging = isDragging
+    }
+
+    init(hideMode: DockHideMode,
+         hasOverlappingWindow: Bool = false,
+         isCurrentlyHidden: Bool,
+         pointer: CGPoint,
+         screen: CGRect,
+         position: DockPosition,
+         visibleBarFrame: CGRect,
+         popupFrames: [CGRect] = [],
+         hasOpenPopup: Bool = false,
+         isDragging: Bool = false) {
+        self.hideMode = hideMode
+        self.hasOverlappingWindow = hasOverlappingWindow
+        self.isCurrentlyHidden = isCurrentlyHidden
+        self.pointer = pointer
+        self.screen = screen
+        self.position = position
+        self.visibleBarFrame = visibleBarFrame
+        self.popupFrames = popupFrames
+        self.hasOpenPopup = hasOpenPopup
+        self.isDragging = isDragging
+    }
 }
 
 enum AutoHideDecision: Equatable, Sendable {
     case showImmediately
+    case scheduleShow(delay: TimeInterval)
     case keepShown
     case stayHidden
     case scheduleHide(delay: TimeInterval)
 }
 
-/// 포인터 위치·열린 팝업(우클릭 메뉴·폴더 펼친 판·이름 풍선·스택·사용량·서랍)·끌기 상태를 바탕으로 자동 가리기 동작을 순수하게 판정한다.
-func evaluateAutoHideDecision(_ ctx: AutoHideContext, leaveDelay: TimeInterval = autoHideLeaveDelay) -> AutoHideDecision {
-    guard ctx.autoHideEnabled else {
+/// 포인터 위치·창 겹침·열린 팝업·끌기 상태를 바탕으로 가리기(항상 보임/스마트/항상 가림) 동작을 순수하게 판정한다.
+func evaluateAutoHideDecision(_ ctx: AutoHideContext,
+                              leaveDelay: TimeInterval = autoHideLeaveDelay,
+                              showDelay: TimeInterval = smartHideShowDelay) -> AutoHideDecision {
+    switch ctx.hideMode {
+    case .never:
         return ctx.isCurrentlyHidden ? .showImmediately : .keepShown
+    case .smart:
+        let holdOpen = ctx.isDragging || ctx.hasOpenPopup
+        let inTrigger = isInAutoHideTriggerZone(
+            point: ctx.pointer,
+            screen: ctx.screen,
+            position: ctx.position,
+            edgeMargin: autoHideTriggerThickness
+        )
+        if !ctx.hasOverlappingWindow {
+            if !ctx.isCurrentlyHidden { return .keepShown }
+            return (inTrigger || holdOpen) ? .showImmediately : .scheduleShow(delay: showDelay)
+        }
+        if ctx.isCurrentlyHidden {
+            return (inTrigger || holdOpen) ? .showImmediately : .stayHidden
+        }
+        let inBar = isInAutoHideKeepOpenZone(
+            point: ctx.pointer,
+            visibleBarFrame: ctx.visibleBarFrame,
+            screen: ctx.screen,
+            position: ctx.position,
+            margin: 12
+        )
+        let inPopup = ctx.popupFrames.contains { frame in
+            guard frame.width > 0, frame.height > 0 else { return false }
+            let expanded = frame.insetBy(dx: -6, dy: -6)
+            return ctx.pointer.x >= expanded.minX && ctx.pointer.x <= expanded.maxX
+                && ctx.pointer.y >= expanded.minY && ctx.pointer.y <= expanded.maxY
+        }
+        if holdOpen || inTrigger || inBar || inPopup {
+            return .keepShown
+        }
+        return .scheduleHide(delay: leaveDelay)
+    case .always:
+        let holdOpen = ctx.isDragging || ctx.hasOpenPopup
+        let inTrigger = isInAutoHideTriggerZone(
+            point: ctx.pointer,
+            screen: ctx.screen,
+            position: ctx.position,
+            edgeMargin: autoHideTriggerThickness
+        )
+        if ctx.isCurrentlyHidden {
+            return (inTrigger || holdOpen) ? .showImmediately : .stayHidden
+        }
+        let inBar = isInAutoHideKeepOpenZone(
+            point: ctx.pointer,
+            visibleBarFrame: ctx.visibleBarFrame,
+            screen: ctx.screen,
+            position: ctx.position,
+            margin: 12
+        )
+        let inPopup = ctx.popupFrames.contains { frame in
+            guard frame.width > 0, frame.height > 0 else { return false }
+            let expanded = frame.insetBy(dx: -6, dy: -6)
+            return ctx.pointer.x >= expanded.minX && ctx.pointer.x <= expanded.maxX
+                && ctx.pointer.y >= expanded.minY && ctx.pointer.y <= expanded.maxY
+        }
+        if holdOpen || inTrigger || inBar || inPopup {
+            return .keepShown
+        }
+        return .scheduleHide(delay: leaveDelay)
     }
-    let holdOpen = ctx.isDragging || ctx.hasOpenPopup
-    let inTrigger = isInAutoHideTriggerZone(
-        point: ctx.pointer,
-        screen: ctx.screen,
-        position: ctx.position,
-        edgeMargin: autoHideTriggerThickness
-    )
-    if ctx.isCurrentlyHidden {
-        return (inTrigger || holdOpen) ? .showImmediately : .stayHidden
-    }
-    let inBar = isInAutoHideKeepOpenZone(
-        point: ctx.pointer,
-        visibleBarFrame: ctx.visibleBarFrame,
-        screen: ctx.screen,
-        position: ctx.position,
-        margin: 12
-    )
-    let inPopup = ctx.popupFrames.contains { frame in
-        guard frame.width > 0, frame.height > 0 else { return false }
-        let expanded = frame.insetBy(dx: -6, dy: -6)
-        return ctx.pointer.x >= expanded.minX && ctx.pointer.x <= expanded.maxX
-            && ctx.pointer.y >= expanded.minY && ctx.pointer.y <= expanded.maxY
-    }
-    if holdOpen || inTrigger || inBar || inPopup {
-        return .keepShown
-    }
-    return .scheduleHide(delay: leaveDelay)
 }
 
 /// 자동 가리기에서 막대가 나와 있을 때(등장 애니메이션 중 포함) 열린 상태를 유지할 영역을 계산한다.
@@ -3479,4 +3606,166 @@ func timeText(_ date: Date?, now: Date = Date(), calendar: Calendar = .current) 
 
 func resetText(_ window: Provider.Window?) -> String {
     timeText(window?.resetsAt.map { Date(timeIntervalSince1970: $0 / 1000) })
+}
+
+// MARK: 로그인 시 자동 시작 (SMAppService 판정)
+
+enum StartAtLoginStatus: Equatable, Sendable {
+    case enabled
+    case notRegistered
+    case requiresApproval
+    case notFound
+}
+
+enum StartAtLoginSyncAction: Equatable, Sendable {
+    case noOp
+    case register
+    case unregister
+}
+
+/// `/Applications` 설치본이고 `DOCKLAB_SUPPORT_DIR` 격리 실행이 아닐 때만 로그인 항목을 다룬다.
+func canManageStartAtLogin(bundlePath: String, env: [String: String]) -> Bool {
+    if let support = env["DOCKLAB_SUPPORT_DIR"], !support.isEmpty { return false }
+    let standardized = URL(fileURLWithPath: bundlePath).standardizedFileURL.path
+    return standardized.hasPrefix("/Applications/") && standardized.hasSuffix(".app")
+}
+
+/// 앱 시작 시 로그인 자동 시작 동기화 판정.
+/// - 사용자가 시스템 설정에서 끈 경우(`alreadyAttempted == true` && `.notRegistered`) 다시 켜지 않는다.
+/// - `.requiresApproval` 이면 매 실행마다 다시 묻지 않는다.
+func evaluateStartAtLoginSync(canManage: Bool,
+                              configEnabled: Bool,
+                              status: StartAtLoginStatus,
+                              alreadyAttempted: Bool) -> StartAtLoginSyncAction {
+    guard canManage else { return .noOp }
+    if configEnabled {
+        switch status {
+        case .notRegistered:
+            return alreadyAttempted ? .noOp : .register
+        case .enabled, .requiresApproval, .notFound:
+            return .noOp
+        }
+    } else {
+        return status == .enabled ? .unregister : .noOp
+    }
+}
+
+/// 우클릭 메뉴의 로그인 시 자동 시작 항목 표시(체크는 실제 등록 상태 기준).
+func startAtLoginMenuDisplay(canManage: Bool,
+                             status: StartAtLoginStatus,
+                             lastError: String?,
+                             configError: String? = nil) -> (title: String, checked: Bool, enabled: Bool) {
+    guard canManage else {
+        return ("로그인 시 자동 시작 (/Applications 전용)", false, false)
+    }
+    let checked = (status == .enabled)
+    let enabled = (configError == nil)
+    if status == .requiresApproval {
+        return ("로그인 시 자동 시작 (시스템 설정 승인 필요)", false, enabled)
+    }
+    if let err = lastError, !err.isEmpty {
+        let short = err.count > 36 ? String(err.prefix(36)) + "…" : err
+        return ("로그인 시 자동 시작 (등록 실패: \(short))", checked, enabled)
+    }
+    return ("로그인 시 자동 시작", checked, enabled)
+}
+
+// MARK: 스마트 가리기 창 겹침 판정
+
+struct SmartHideWindowInfo: Equatable, Sendable {
+    let bounds: CGRect       // AppKit 화면 좌표계(주 화면 왼쪽 아래 원점)
+    let layer: Int
+    let ownerPID: pid_t
+    let isMinimized: Bool
+    let isHiddenApp: Bool
+    let isRegularApp: Bool
+    let isOnScreen: Bool
+}
+
+/// Quartz 전역 좌표(주 화면 왼쪽 위 원점, Y 아래 증가)를 AppKit 화면 좌표(왼쪽 아래 원점, Y 위 증가)로 변환한다.
+func quartzRectToAppKit(_ cgRect: CGRect, primaryScreenHeight: CGFloat) -> CGRect {
+    CGRect(
+        x: cgRect.origin.x,
+        y: primaryScreenHeight - cgRect.origin.y - cgRect.size.height,
+        width: cgRect.size.width,
+        height: cgRect.size.height
+    )
+}
+
+/// 주 화면의 현재 공간에서 일반 앱 창이 Dock 자리와 겹치는지(또는 전체 화면인지) 판정한다.
+/// 최소화·숨긴 앱·DockLab 자신·바탕화면 층(layer != 0)·다른 화면 창은 제외한다.
+func smartHideHasOverlappingWindow(windows: [SmartHideWindowInfo],
+                                     dockFrame: CGRect,
+                                     screen: CGRect,
+                                     dockLabPID: pid_t) -> Bool {
+    guard dockFrame.width > 0, dockFrame.height > 0,
+          screen.width > 0, screen.height > 0 else { return false }
+    for w in windows {
+        guard w.ownerPID != dockLabPID else { continue }
+        guard !w.isMinimized, !w.isHiddenApp, w.isRegularApp, w.isOnScreen else { continue }
+        guard w.layer == 0 else { continue }
+        guard w.bounds.width > 0, w.bounds.height > 0 else { continue }
+        guard w.bounds.intersects(screen) else { continue }
+        if w.bounds.intersects(dockFrame) {
+            return true
+        }
+    }
+    return false
+}
+
+// MARK: 다운로드 진행 표시 판정
+
+struct DownloadProgressSample: Equatable, Sendable {
+    let completedUnitCount: Int64
+    let totalUnitCount: Int64
+    let isIndeterminate: Bool
+}
+
+enum DownloadIndicatorState: Equatable, Sendable {
+    case idle
+    case indeterminate
+    case determinate(Double)
+}
+
+func isDownloadsFolderURL(_ url: URL,
+                          downloadsURL: URL = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Downloads")) -> Bool {
+    url.standardizedFileURL.resolvingSymlinksInPath().path
+        == downloadsURL.standardizedFileURL.resolvingSymlinksInPath().path
+}
+
+func isIncompleteDownloadFilename(_ name: String) -> Bool {
+    let lower = name.lowercased()
+    for suffix in [".crdownload", ".download", ".part"] {
+        if lower.hasSuffix(suffix) && lower.count > suffix.count {
+            return true
+        }
+    }
+    return false
+}
+
+/// 여러 다운로드의 진행률을 합쳐 막대 상태를 계산한다.
+/// - 전체 크기를 모르는 항목이 하나라도 있으면 짐작 숫자를 만들지 않고 `.indeterminate`.
+/// - 진행 정보 없이 임시 파일(.crdownload/.download/.part)만 있으면 `.indeterminate`.
+func aggregateDownloadProgress(published: [DownloadProgressSample], tempFileCount: Int) -> DownloadIndicatorState {
+    if published.isEmpty {
+        return tempFileCount > 0 ? .indeterminate : .idle
+    }
+    var completed: Int64 = 0
+    var total: Int64 = 0
+    for sample in published {
+        if sample.isIndeterminate || sample.totalUnitCount <= 0 {
+            return .indeterminate
+        }
+        completed += max(0, min(sample.completedUnitCount, sample.totalUnitCount))
+        total += sample.totalUnitCount
+    }
+    guard total > 0 else { return .indeterminate }
+    let ratio = Double(completed) / Double(total)
+    return .determinate(min(1.0, max(0.0, ratio)))
+}
+
+func shouldBounceOnDownloadTransition(from previous: DownloadIndicatorState,
+                                      to next: DownloadIndicatorState,
+                                      reduceMotion: Bool) -> Bool {
+    previous != .idle && next == .idle && !reduceMotion
 }

@@ -1,6 +1,12 @@
 import AppKit
 import ApplicationServices
 import QuartzCore
+import ServiceManagement
+
+private final class UncheckedBox<T>: @unchecked Sendable {
+    let value: T
+    init(_ value: T) { self.value = value }
+}
 
 struct AXWindowSnapshot: Equatable, Sendable {
     let pid: pid_t
@@ -154,6 +160,63 @@ struct FolderLocation: Equatable {
     }
 }
 
+/// 다운로드 폴더 타일 하단에 띄우는 가는 진행 막대(확정 비율 / 미확정 슬라이드).
+final class DownloadProgressBarView: NSView {
+    private let fillLayer = CALayer()
+    private var state: DownloadIndicatorState = .idle
+    private var reduceMotion = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 2
+        layer?.masksToBounds = true
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.38).cgColor
+        fillLayer.cornerRadius = 2
+        fillLayer.backgroundColor = NSColor.controlAccentColor.cgColor
+        layer?.addSublayer(fillLayer)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func update(state: DownloadIndicatorState, reduceMotion: Bool) {
+        self.state = state
+        self.reduceMotion = reduceMotion
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        let w = bounds.width
+        let h = bounds.height
+        fillLayer.removeAnimation(forKey: "indeterminateSlide")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        fillLayer.backgroundColor = NSColor.controlAccentColor.cgColor
+        switch state {
+        case .idle:
+            fillLayer.frame = .zero
+        case .determinate(let ratio):
+            let clamped = max(0, min(1, ratio))
+            fillLayer.frame = CGRect(x: 0, y: 0, width: max(2, w * CGFloat(clamped)), height: h)
+        case .indeterminate:
+            let segW = max(8, w * 0.38)
+            fillLayer.frame = CGRect(x: 0, y: 0, width: segW, height: h)
+            if !reduceMotion && w > segW {
+                let anim = CABasicAnimation(keyPath: "position.x")
+                anim.fromValue = segW * 0.5
+                anim.toValue = w - segW * 0.5
+                anim.duration = 0.9
+                anim.autoreverses = true
+                anim.repeatCount = .infinity
+                anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                fillLayer.add(anim, forKey: "indeterminateSlide")
+            }
+        }
+        CATransaction.commit()
+    }
+}
+
 /// 비활성 패널에서도 첫 클릭을 바로 받는 버튼. 안에 넣은 글자·게이지가 클릭을 가로채지 않는다.
 final class BarButton: NSButton {
     var appID = ""
@@ -177,6 +240,29 @@ final class BarButton: NSButton {
     private var hoverTrackingArea: NSTrackingArea?
     private var badgeContainer: NSView?
     private var badgeField: NSTextField?
+    private var downloadBar: DownloadProgressBarView?
+
+    func setDownloadProgress(_ state: DownloadIndicatorState, reduceMotion: Bool) {
+        if state == .idle {
+            downloadBar?.update(state: .idle, reduceMotion: reduceMotion)
+            downloadBar?.isHidden = true
+            return
+        }
+        if downloadBar == nil {
+            let bar = DownloadProgressBarView()
+            bar.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(bar)
+            NSLayoutConstraint.activate([
+                bar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+                bar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+                bar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+                bar.heightAnchor.constraint(equalToConstant: 4),
+            ])
+            downloadBar = bar
+        }
+        downloadBar?.isHidden = false
+        downloadBar?.update(state: state, reduceMotion: reduceMotion)
+    }
 
     func setBadgeText(_ text: String?) {
         let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -555,6 +641,17 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var visibleBarFrame: NSRect = .zero
     var openMenus = Set<ObjectIdentifier>()
     var autoHideTimer: Timer?
+    var autoHideShowTimer: Timer?
+    var smartHidePollTimer: Timer?
+    var smartHideOverlaps = false
+    var startAtLoginLastError: String?
+    weak var downloadsStackButton: BarButton?
+    var monitoredDownloadsURL: URL?
+    var downloadProgressSubscriber: Any?
+    var trackedDownloadProgresses: [ObjectIdentifier: (progress: Progress, observations: [NSKeyValueObservation])] = [:]
+    var downloadsDirWatchSource: DispatchSourceFileSystemObject?
+    var downloadIndicatorState: DownloadIndicatorState = .idle
+    var downloadMonitorPermissionDenied = false
     let edgeSensorPanel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     let edgeSensorView = EdgeSensorView()
     var pointerGlobalMonitor: Any?
@@ -689,6 +786,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         workspace.addObserver(self, selector: #selector(appActivated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         workspace.addObserver(self, selector: #selector(appTerminated(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(activeSpaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(layoutBar),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         let timer = Timer.scheduledTimer(timeInterval: 300, target: self, selector: #selector(refreshUsage), userInfo: nil, repeats: true)
@@ -731,6 +829,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 }
             }
         } else {
+            syncSmartHideTimer()
             evaluateAutoHide(at: currentPointerLocation())
         }
     }
@@ -756,6 +855,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        autoHideTimer?.invalidate()
+        autoHideShowTimer?.invalidate()
+        smartHidePollTimer?.invalidate()
+        stopDownloadMonitoring()
         dockController.restoreIfNeeded()
     }
 
@@ -923,7 +1026,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                                       dock: readSystemDock(), replaceSystemDock: config.replaceSystemDock,
                                       position: position)
         visibleBarFrame = NSRect(origin: visibleOrigin, size: size)
-        let origin = (config.appearance.autoHide && isBarAutoHidden)
+        let origin = (config.appearance.hideMode != .never && isBarAutoHidden)
             ? hiddenBarOrigin(visibleOrigin: visibleOrigin, size: size, screen: screen.frame, position: position)
             : visibleOrigin
         let targetFrame = NSRect(origin: origin, size: size)
@@ -968,6 +1071,15 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             appDrawer.close(animate: true)
         }
         appsChanged()
+        if config.appearance.hideMode == .smart {
+            DispatchQueue.main.async { [weak self] in self?.refreshSmartHideOverlapAndEvaluate() }
+        }
+    }
+
+    @objc func activeSpaceChanged() {
+        if config.appearance.hideMode == .smart {
+            refreshSmartHideOverlapAndEvaluate()
+        }
     }
 
     @objc func appLaunched(_ notification: Notification) {
@@ -991,7 +1103,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     @objc func appsChanged() {
         // 종료 알림 시점에는 목록이 아직 안 바뀌었을 수 있어 다음 차례에 읽는다.
-        DispatchQueue.main.async { self.refreshApps() }
+        DispatchQueue.main.async {
+            self.refreshApps()
+            if self.config.appearance.hideMode == .smart {
+                self.refreshSmartHideOverlapAndEvaluate()
+            }
+        }
     }
 
     func refreshApps() {
@@ -1167,7 +1284,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             existing.removeFromSuperview()
             stacksPlate = nil
         }
-        guard !validStacks.isEmpty else { return }
+        downloadsStackButton = nil
+        guard !validStacks.isEmpty else {
+            syncDownloadMonitoring()
+            return
+        }
         let tiles: [NSView] = validStacks.enumerated().map { idx, folderStack in
             let url = folderStack.expandedURL
             let button = BarButton(title: "", target: self, action: #selector(toggleStackPopover(_:)))
@@ -1187,11 +1308,16 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             iconWidths.add(width)
             width.isActive = true
             button.heightAnchor.constraint(equalTo: button.widthAnchor).isActive = true
+            if downloadsStackButton == nil && isDownloadsFolderURL(url) {
+                downloadsStackButton = button
+                button.setDownloadProgress(downloadIndicatorState, reduceMotion: currentMotion.reduceMotion)
+            }
             return makeTileContainer(button: button, running: false, position: position)
         }
         let row = stack(tiles, position.isVertical ? .vertical : .horizontal, spacing: 6,
                         align: position.isVertical ? .centerX : .centerY)
         stacksPlate = BlockPlateView(content: row, isVertical: position.isVertical, opacity: config.appearance.opacity, resourceStyle: resourceStyle)
+        syncDownloadMonitoring()
     }
 
     @objc func toggleStackPopover(_ sender: BarButton) {
@@ -1382,7 +1508,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func syncEdgeSensorPanel() {
-        guard config.appearance.autoHide, isBarAutoHidden, let screen = NSScreen.screens.first else {
+        guard config.appearance.hideMode != .never, isBarAutoHidden, let screen = NSScreen.screens.first else {
             if edgeSensorPanel.isVisible {
                 edgeSensorPanel.orderOut(nil)
             }
@@ -1422,7 +1548,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             || (stackPopover?.isShown ?? false)
             || appDrawer.isOpen
         return AutoHideContext(
-            autoHideEnabled: config.appearance.autoHide,
+            hideMode: config.appearance.hideMode,
+            hasOverlappingWindow: smartHideOverlaps,
             isCurrentlyHidden: isBarAutoHidden,
             pointer: screenPoint,
             screen: screen.frame,
@@ -1488,11 +1615,36 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         case .showImmediately:
             autoHideTimer?.invalidate()
             autoHideTimer = nil
+            autoHideShowTimer?.invalidate()
+            autoHideShowTimer = nil
             if isBarAutoHidden { setBarAutoHidden(false) }
+        case .scheduleShow(let delay):
+            autoHideTimer?.invalidate()
+            autoHideTimer = nil
+            if autoHideShowTimer == nil {
+                let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self, let scr = NSScreen.screens.first else { return }
+                        self.autoHideShowTimer = nil
+                        let next = evaluateAutoHideDecision(self.makeAutoHideContext(at: self.currentPointerLocation(), screen: scr))
+                        if case .scheduleShow = next {
+                            self.setBarAutoHidden(false)
+                        } else if case .showImmediately = next {
+                            self.setBarAutoHidden(false)
+                        }
+                    }
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                autoHideShowTimer = timer
+            }
         case .keepShown, .stayHidden:
             autoHideTimer?.invalidate()
             autoHideTimer = nil
+            autoHideShowTimer?.invalidate()
+            autoHideShowTimer = nil
         case .scheduleHide(let delay):
+            autoHideShowTimer?.invalidate()
+            autoHideShowTimer = nil
             if autoHideTimer == nil {
                 let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
                     Task { @MainActor [weak self] in
@@ -1506,6 +1658,274 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 RunLoop.main.add(timer, forMode: .common)
                 autoHideTimer = timer
             }
+        }
+    }
+
+    func querySmartHideOverlap(screen: NSScreen) -> Bool {
+        let dockRect = visibleBarFrame.size == .zero ? panel.frame : visibleBarFrame
+        guard dockRect.width > 0, dockRect.height > 0 else { return false }
+        guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        var appHiddenByPID: [pid_t: Bool] = [:]
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && !app.isTerminated {
+            appHiddenByPID[app.processIdentifier] = app.isHidden
+        }
+        let primaryHeight = screen.frame.height
+        let windows: [SmartHideWindowInfo] = rawList.compactMap { dict in
+            guard let pidNum = dict[kCGWindowOwnerPID as String] as? NSNumber,
+                  let layerNum = dict[kCGWindowLayer as String] as? NSNumber,
+                  let boundsDict = dict[kCGWindowBounds as String] as? NSDictionary,
+                  let cgRect = CGRect(dictionaryRepresentation: boundsDict) else {
+                return nil
+            }
+            let pid = pid_t(pidNum.int32Value)
+            let isOnScreen = (dict[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? true
+            let isRegular = appHiddenByPID[pid] != nil
+            let isHidden = appHiddenByPID[pid] ?? false
+            return SmartHideWindowInfo(
+                bounds: quartzRectToAppKit(cgRect, primaryScreenHeight: primaryHeight),
+                layer: layerNum.intValue,
+                ownerPID: pid,
+                isMinimized: false,
+                isHiddenApp: isHidden,
+                isRegularApp: isRegular,
+                isOnScreen: isOnScreen
+            )
+        }
+        return smartHideHasOverlappingWindow(
+            windows: windows,
+            dockFrame: dockRect,
+            screen: screen.frame,
+            dockLabPID: ProcessInfo.processInfo.processIdentifier
+        )
+    }
+
+    func refreshSmartHideOverlapAndEvaluate() {
+        guard config.appearance.hideMode == .smart, let screen = NSScreen.screens.first else { return }
+        smartHideOverlaps = querySmartHideOverlap(screen: screen)
+        evaluateAutoHide(at: currentPointerLocation())
+    }
+
+    func syncSmartHideTimer() {
+        guard config.appearance.hideMode == .smart else {
+            smartHidePollTimer?.invalidate()
+            smartHidePollTimer = nil
+            smartHideOverlaps = false
+            return
+        }
+        if smartHidePollTimer == nil {
+            let timer = Timer(timeInterval: smartHidePollInterval, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshSmartHideOverlapAndEvaluate()
+                }
+            }
+            timer.tolerance = 0.15
+            RunLoop.main.add(timer, forMode: .common)
+            smartHidePollTimer = timer
+        }
+        refreshSmartHideOverlapAndEvaluate()
+    }
+
+    // MARK: 로그인 시 자동 시작 (SMAppService.mainApp)
+
+    private var startAtLoginAttemptedKey: String { "docklab.startAtLoginAttempted" }
+
+    var canManageCurrentStartAtLogin: Bool {
+        canManageStartAtLogin(bundlePath: Bundle.main.bundlePath, env: ProcessInfo.processInfo.environment)
+    }
+
+    func currentStartAtLoginStatus() -> StartAtLoginStatus {
+        guard canManageCurrentStartAtLogin else { return .notRegistered }
+        switch SMAppService.mainApp.status {
+        case .enabled: return .enabled
+        case .notRegistered: return .notRegistered
+        case .requiresApproval: return .requiresApproval
+        case .notFound: return .notFound
+        @unknown default: return .notRegistered
+        }
+    }
+
+    func syncStartAtLogin() {
+        let canManage = canManageCurrentStartAtLogin
+        guard canManage else { return }
+        let status = currentStartAtLoginStatus()
+        if status == .enabled || status == .requiresApproval {
+            UserDefaults.standard.set(true, forKey: startAtLoginAttemptedKey)
+        }
+        let attempted = UserDefaults.standard.bool(forKey: startAtLoginAttemptedKey)
+        let action = evaluateStartAtLoginSync(
+            canManage: canManage,
+            configEnabled: config.startAtLogin,
+            status: status,
+            alreadyAttempted: attempted
+        )
+        switch action {
+        case .noOp:
+            break
+        case .register:
+            UserDefaults.standard.set(true, forKey: startAtLoginAttemptedKey)
+            do {
+                try SMAppService.mainApp.register()
+                startAtLoginLastError = nil
+            } catch {
+                startAtLoginLastError = error.localizedDescription
+            }
+        case .unregister:
+            do {
+                try SMAppService.mainApp.unregister()
+                startAtLoginLastError = nil
+            } catch {
+                startAtLoginLastError = error.localizedDescription
+            }
+        }
+    }
+
+    @objc func toggleStartAtLogin() {
+        guard canManageCurrentStartAtLogin else { return }
+        let status = currentStartAtLoginStatus()
+        if status == .requiresApproval {
+            SMAppService.openSystemSettingsLoginItems()
+            return
+        }
+        let snapshot = config
+        let enable = (status != .enabled)
+        UserDefaults.standard.set(true, forKey: startAtLoginAttemptedKey)
+        do {
+            if enable {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            startAtLoginLastError = nil
+            config.startAtLogin = enable
+            do {
+                config = try Config.update(at: configURL, fallback: snapshot, .startAtLogin(enable))
+            } catch {
+                reportError("로그인 자동 시작 설정 저장 실패", error)
+            }
+        } catch {
+            startAtLoginLastError = error.localizedDescription
+        }
+    }
+
+    // MARK: 다운로드 폴더 진행 표시
+
+    func syncDownloadMonitoring() {
+        guard let btn = downloadsStackButton, let url = btn.url, !downloadMonitorPermissionDenied else {
+            stopDownloadMonitoring()
+            return
+        }
+        if monitoredDownloadsURL != url {
+            stopDownloadMonitoring()
+            startDownloadMonitoring(for: url)
+        } else {
+            btn.setDownloadProgress(downloadIndicatorState, reduceMotion: currentMotion.reduceMotion)
+        }
+    }
+
+    func startDownloadMonitoring(for url: URL) {
+        do {
+            _ = try FileManager.default.contentsOfDirectory(atPath: url.path)
+        } catch let err as NSError where err.code == NSFileReadNoPermissionError || err.code == Int(EACCES) || err.code == Int(EPERM) {
+            downloadMonitorPermissionDenied = true
+            downloadIndicatorState = .idle
+            downloadsStackButton?.setDownloadProgress(.idle, reduceMotion: currentMotion.reduceMotion)
+            return
+        } catch {
+            return
+        }
+        monitoredDownloadsURL = url
+        downloadProgressSubscriber = Progress.addSubscriber(forFileURL: url) { [weak self] progress in
+            let box = UncheckedBox(progress)
+            let key = ObjectIdentifier(progress)
+            Task { @MainActor [weak self] in
+                guard let self, self.monitoredDownloadsURL == url else { return }
+                let p = box.value
+                let obs: [NSKeyValueObservation] = [
+                    p.observe(\.completedUnitCount) { [weak self] _, _ in
+                        Task { @MainActor [weak self] in self?.recomputeDownloadProgress() }
+                    },
+                    p.observe(\.totalUnitCount) { [weak self] _, _ in
+                        Task { @MainActor [weak self] in self?.recomputeDownloadProgress() }
+                    },
+                    p.observe(\.isIndeterminate) { [weak self] _, _ in
+                        Task { @MainActor [weak self] in self?.recomputeDownloadProgress() }
+                    },
+                    p.observe(\.fractionCompleted) { [weak self] _, _ in
+                        Task { @MainActor [weak self] in self?.recomputeDownloadProgress() }
+                    },
+                ]
+                self.trackedDownloadProgresses[key] = (progress: p, observations: obs)
+                self.recomputeDownloadProgress()
+            }
+            return { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.trackedDownloadProgresses.removeValue(forKey: key)
+                    self.recomputeDownloadProgress()
+                }
+            }
+        }
+        let fd = open(url.path, O_EVTONLY)
+        if fd >= 0 {
+            let source = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .rename, .delete],
+                queue: .main
+            )
+            source.setEventHandler { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.recomputeDownloadProgress()
+                }
+            }
+            source.setCancelHandler { close(fd) }
+            source.resume()
+            downloadsDirWatchSource = source
+        }
+        recomputeDownloadProgress()
+    }
+
+    func stopDownloadMonitoring() {
+        if let sub = downloadProgressSubscriber {
+            Progress.removeSubscriber(sub)
+            downloadProgressSubscriber = nil
+        }
+        trackedDownloadProgresses.removeAll()
+        downloadsDirWatchSource?.cancel()
+        downloadsDirWatchSource = nil
+        monitoredDownloadsURL = nil
+        downloadIndicatorState = .idle
+        downloadsStackButton?.setDownloadProgress(.idle, reduceMotion: currentMotion.reduceMotion)
+    }
+
+    func recomputeDownloadProgress() {
+        guard let url = monitoredDownloadsURL, !downloadMonitorPermissionDenied else { return }
+        let tempCount: Int
+        do {
+            let names = try FileManager.default.contentsOfDirectory(atPath: url.path)
+            tempCount = names.filter(isIncompleteDownloadFilename).count
+        } catch let err as NSError where err.code == NSFileReadNoPermissionError || err.code == Int(EACCES) || err.code == Int(EPERM) {
+            downloadMonitorPermissionDenied = true
+            stopDownloadMonitoring()
+            return
+        } catch {
+            tempCount = 0
+        }
+        let samples = trackedDownloadProgresses.values.map { entry in
+            DownloadProgressSample(
+                completedUnitCount: entry.progress.completedUnitCount,
+                totalUnitCount: entry.progress.totalUnitCount,
+                isIndeterminate: entry.progress.isIndeterminate
+            )
+        }
+        let next = aggregateDownloadProgress(published: samples, tempFileCount: tempCount)
+        let prev = downloadIndicatorState
+        downloadIndicatorState = next
+        downloadsStackButton?.setDownloadProgress(next, reduceMotion: currentMotion.reduceMotion)
+        if shouldBounceOnDownloadTransition(from: prev, to: next, reduceMotion: currentMotion.reduceMotion),
+           let btn = downloadsStackButton {
+            playLaunchBounce(on: btn, alreadyRunning: true)
         }
     }
 
@@ -1607,12 +2027,15 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         isMagnified = false
     }
 
-    @objc func toggleAutoHide() {
+    @objc func changeHideMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let nextMode = DockHideMode(rawValue: raw),
+              nextMode != config.appearance.hideMode else { return }
         let snapshot = config
-        let nextVal = !config.appearance.autoHide
-        config.appearance.autoHide = nextVal
-        commitAppearance({ var a = $0; a.autoHide = nextVal; return a }, fallback: snapshot)
+        config.appearance.hideMode = nextMode
+        commitAppearance({ var a = $0; a.hideMode = nextMode; return a }, fallback: snapshot)
         openMenus.removeAll()
+        syncSmartHideTimer()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.evaluateAutoHide(at: self.currentPointerLocation())
@@ -3580,8 +4003,14 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     func clearMagnificationOnButton(_ button: BarButton) {
         button.wantsLayer = true
+        let dur = currentMotion.bounceMagnificationResetDuration
         CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        if dur > 0 {
+            CATransaction.setAnimationDuration(dur)
+            CATransaction.setAnimationTimingFunction(uiEaseOut)
+        } else {
+            CATransaction.setDisableActions(true)
+        }
         button.layer?.transform = CATransform3DIdentity
         CATransaction.commit()
     }
@@ -4342,11 +4771,13 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 reportError("설정 병합 저장 실패(메모리에만 적용됨)", migrationError)
             }
             applySyncAction(outcome.syncAction, alertOnFailure: !isStartup)
+            syncStartAtLogin()
             if posChanged {
                 transitionBarPosition(from: oldPosition, to: loaded.appearance.position) {
                     self.refreshApps()
                     self.showUsage()
                     self.applyOpacity()
+                    self.syncSmartHideTimer()
                 }
             } else {
                 refreshApps()
@@ -4354,6 +4785,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 applyOpacity()
                 performLayoutBar(animatedDuration: sizeChanged ? currentMotion.sizeTransitionDuration : 0)
                 if !isStartup {
+                    syncSmartHideTimer()
                     evaluateAutoHide(at: currentPointerLocation())
                 }
             }
@@ -4384,6 +4816,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         openMenus.insert(ObjectIdentifier(targetMenu))
         autoHideTimer?.invalidate()
         autoHideTimer = nil
+        autoHideShowTimer?.invalidate()
+        autoHideShowTimer = nil
     }
 
     func menuDidClose(_ targetMenu: NSMenu) {
@@ -4645,11 +5079,20 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             positionItem.isEnabled = configError == nil
             targetMenu.addItem(positionItem)
 
-            let autoHideItem = NSMenuItem(title: "자동으로 가리기", action: #selector(toggleAutoHide), keyEquivalent: "")
-            autoHideItem.target = self
-            autoHideItem.state = config.appearance.autoHide ? .on : .off
-            autoHideItem.isEnabled = configError == nil
-            targetMenu.addItem(autoHideItem)
+            let hideModeItem = NSMenuItem(title: "가리기", action: nil, keyEquivalent: "")
+            let hideModeMenu = NSMenu(title: "가리기")
+            hideModeMenu.autoenablesItems = false
+            for mode in DockHideMode.allCases {
+                let sub = NSMenuItem(title: mode.label, action: #selector(changeHideMode(_:)), keyEquivalent: "")
+                sub.target = self
+                sub.representedObject = mode.rawValue
+                sub.state = config.appearance.hideMode == mode ? .on : .off
+                sub.isEnabled = configError == nil
+                hideModeMenu.addItem(sub)
+            }
+            hideModeItem.submenu = hideModeMenu
+            hideModeItem.isEnabled = configError == nil
+            targetMenu.addItem(hideModeItem)
 
             let magItem = NSMenuItem(title: "확대", action: #selector(toggleMagnification), keyEquivalent: "")
             magItem.target = self
@@ -4663,12 +5106,33 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             targetMenu.addItem(addStackItem)
             targetMenu.addItem(.separator())
         } else {
-            let autoHideItem = NSMenuItem(title: "자동으로 가리기", action: #selector(toggleAutoHide), keyEquivalent: "")
-            autoHideItem.target = self
-            autoHideItem.state = config.appearance.autoHide ? .on : .off
-            autoHideItem.isEnabled = configError == nil
-            targetMenu.addItem(autoHideItem)
+            let hideModeItem = NSMenuItem(title: "가리기", action: nil, keyEquivalent: "")
+            let hideModeMenu = NSMenu(title: "가리기")
+            hideModeMenu.autoenablesItems = false
+            for mode in DockHideMode.allCases {
+                let sub = NSMenuItem(title: mode.label, action: #selector(changeHideMode(_:)), keyEquivalent: "")
+                sub.target = self
+                sub.representedObject = mode.rawValue
+                sub.state = config.appearance.hideMode == mode ? .on : .off
+                sub.isEnabled = configError == nil
+                hideModeMenu.addItem(sub)
+            }
+            hideModeItem.submenu = hideModeMenu
+            hideModeItem.isEnabled = configError == nil
+            targetMenu.addItem(hideModeItem)
         }
+        let loginDisplay = startAtLoginMenuDisplay(
+            canManage: canManageCurrentStartAtLogin,
+            status: currentStartAtLoginStatus(),
+            lastError: startAtLoginLastError,
+            configError: configError
+        )
+        let loginItem = NSMenuItem(title: loginDisplay.title, action: #selector(toggleStartAtLogin), keyEquivalent: "")
+        loginItem.target = self
+        loginItem.state = loginDisplay.checked ? .on : .off
+        loginItem.isEnabled = loginDisplay.enabled
+        targetMenu.addItem(loginItem)
+
         let replaceItem = NSMenuItem(title: "원래 Dock 숨기기", action: #selector(toggleReplaceSystemDock), keyEquivalent: "")
         replaceItem.target = self
         replaceItem.state = config.replaceSystemDock ? .on : .off

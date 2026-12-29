@@ -1650,6 +1650,214 @@ do {
           && rightHeadroom.left == 22 && rightHeadroom.right == 0
           && magHeadroom.top == 22 && magHeadroom.left == 11 && magHeadroom.right == 11
           && reducedHeadroom.top == 0 && reducedHeadroom.left == 0 && reducedHeadroom.bottom == 0 && reducedHeadroom.right == 0)
+
+    // 0.8 A: 로그인 시 자동 시작 (config 기본값·/Applications+격리 경계·동기화 판정·메뉴 표시)
+    do {
+        let tmp08 = FileManager.default.temporaryDirectory.appending(path: "docklab-08-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp08, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp08) }
+        let loginCfgURL = tmp08.appending(path: "login-config.json")
+        try #"{"blocks": []}"#.write(to: loginCfgURL, atomically: true, encoding: .utf8)
+        let loadedDefault = try Config.load(from: loginCfgURL)
+        let updatedOff = try Config.update(at: loginCfgURL, .startAtLogin(false))
+        let reloadedOff = try Config.load(from: loginCfgURL)
+        check("0.8 A: startAtLogin 기본값 true 및 저장·읽기",
+              loadedDefault.startAtLogin == true
+              && updatedOff.startAtLogin == false
+              && reloadedOff.startAtLogin == false)
+
+        check("0.8 A: /Applications + DOCKLAB_SUPPORT_DIR 격리 경계",
+              canManageStartAtLogin(bundlePath: "/Applications/DockLab.app", env: [:]) == true
+              && canManageStartAtLogin(bundlePath: "/Applications/DockLab.app", env: ["DOCKLAB_SUPPORT_DIR": "/tmp/test"]) == false
+              && canManageStartAtLogin(bundlePath: "/Users/example/build/DockLab.app", env: [:]) == false
+              && canManageStartAtLogin(bundlePath: "/tmp/DockLab.app", env: [:]) == false)
+
+        check("0.8 A: 로그인 자동 시작 동기화 판정(첫 등록·사용자 해제 존중·승인 필요 재요청 금지)",
+              evaluateStartAtLoginSync(canManage: false, configEnabled: true, status: .notRegistered, alreadyAttempted: false) == .noOp
+              && evaluateStartAtLoginSync(canManage: true, configEnabled: true, status: .notRegistered, alreadyAttempted: false) == .register
+              && evaluateStartAtLoginSync(canManage: true, configEnabled: true, status: .notRegistered, alreadyAttempted: true) == .noOp
+              && evaluateStartAtLoginSync(canManage: true, configEnabled: true, status: .requiresApproval, alreadyAttempted: false) == .noOp
+              && evaluateStartAtLoginSync(canManage: true, configEnabled: true, status: .enabled, alreadyAttempted: true) == .noOp
+              && evaluateStartAtLoginSync(canManage: true, configEnabled: false, status: .enabled, alreadyAttempted: true) == .unregister
+              && evaluateStartAtLoginSync(canManage: true, configEnabled: false, status: .notRegistered, alreadyAttempted: true) == .noOp)
+
+        let mDisabled = startAtLoginMenuDisplay(canManage: false, status: .enabled, lastError: nil)
+        let mEnabled = startAtLoginMenuDisplay(canManage: true, status: .enabled, lastError: nil)
+        let mApproval = startAtLoginMenuDisplay(canManage: true, status: .requiresApproval, lastError: nil)
+        let mError = startAtLoginMenuDisplay(canManage: true, status: .notRegistered, lastError: "권한 오류")
+        check("0.8 A: 우클릭 메뉴 표시(실제 등록 상태 체크·승인 필요·오류 사유)",
+              !mDisabled.enabled && !mDisabled.checked && mDisabled.title.contains("/Applications")
+              && mEnabled.enabled && mEnabled.checked && mEnabled.title == "로그인 시 자동 시작"
+              && mApproval.enabled && !mApproval.checked && mApproval.title.contains("승인 필요")
+              && mError.enabled && !mError.checked && mError.title.contains("등록 실패"))
+    } catch {
+        check("0.8 A: 로그인 자동 시작 설정 파일 테스트", false)
+    }
+
+    // 0.8 B: 스마트 가리기 (hideMode 호환·좌표 변환·4방향 겹침/살짝 닿음/제외/전체화면·유지 시간 판정)
+    do {
+        let tmp08b = FileManager.default.temporaryDirectory.appending(path: "docklab-08b-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp08b, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp08b) }
+        let hideCfgURL = tmp08b.appending(path: "hidemode-config.json")
+        try #"{"appearance": {"autoHide": true}}"#.write(to: hideCfgURL, atomically: true, encoding: .utf8)
+        let legacyTrue = try Config.load(from: hideCfgURL)
+        try #"{"appearance": {"autoHide": false}}"#.write(to: hideCfgURL, atomically: true, encoding: .utf8)
+        let legacyFalse = try Config.load(from: hideCfgURL)
+        try #"{"appearance": {"autoHide": true, "hideMode": "smart"}}"#.write(to: hideCfgURL, atomically: true, encoding: .utf8)
+        let explicitSmart = try Config.load(from: hideCfgURL)
+        let updatedAlways = try Config.update(at: hideCfgURL, .appearance({ var a = $0; a.hideMode = .always; return a }))
+        check("0.8 B: hideMode 역호환(autoHide true→always, false→never, hideMode 우선)",
+              legacyTrue.appearance.hideMode == .always && legacyTrue.appearance.autoHide == true
+              && legacyFalse.appearance.hideMode == .never && legacyFalse.appearance.autoHide == false
+              && explicitSmart.appearance.hideMode == .smart
+              && updatedAlways.appearance.hideMode == .always && updatedAlways.appearance.autoHide == true)
+
+        let screen = CGRect(x: 0, y: 0, width: 1920, height: 1200)
+        let dockBottom = CGRect(x: 560, y: 8, width: 800, height: 73)    // y: 8..81
+        let dockTop = CGRect(x: 560, y: 1119, width: 800, height: 73)    // y: 1119..1192
+        let dockLeft = CGRect(x: 8, y: 200, width: 73, height: 800)      // x: 8..81
+        let dockRight = CGRect(x: 1839, y: 200, width: 73, height: 800)  // x: 1839..1912
+        let dockPID: pid_t = 999
+
+        func win(_ rect: CGRect, layer: Int = 0, pid: pid_t = 100, min: Bool = false, hid: Bool = false, reg: Bool = true, on: Bool = true) -> SmartHideWindowInfo {
+            SmartHideWindowInfo(bounds: rect, layer: layer, ownerPID: pid, isMinimized: min, isHiddenApp: hid, isRegularApp: reg, isOnScreen: on)
+        }
+
+        check("0.8 B: Quartz→AppKit 좌표 변환",
+              quartzRectToAppKit(CGRect(x: 100, y: 50, width: 400, height: 300), primaryScreenHeight: 1200)
+              == CGRect(x: 100, y: 850, width: 400, height: 300))
+
+        check("0.8 B: 4방향 겹침·살짝 닿음(1pt)·바깥 경계 미겹침",
+              smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 80, width: 500, height: 400))], dockFrame: dockBottom, screen: screen, dockLabPID: dockPID)
+              && !smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 81, width: 500, height: 400))], dockFrame: dockBottom, screen: screen, dockLabPID: dockPID)
+              && smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 700, width: 500, height: 420))], dockFrame: dockTop, screen: screen, dockLabPID: dockPID)
+              && !smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 700, width: 500, height: 419))], dockFrame: dockTop, screen: screen, dockLabPID: dockPID)
+              && smartHideHasOverlappingWindow(windows: [win(CGRect(x: 80, y: 300, width: 500, height: 400))], dockFrame: dockLeft, screen: screen, dockLabPID: dockPID)
+              && !smartHideHasOverlappingWindow(windows: [win(CGRect(x: 81, y: 300, width: 500, height: 400))], dockFrame: dockLeft, screen: screen, dockLabPID: dockPID)
+              && smartHideHasOverlappingWindow(windows: [win(CGRect(x: 1400, y: 300, width: 440, height: 400))], dockFrame: dockRight, screen: screen, dockLabPID: dockPID)
+              && !smartHideHasOverlappingWindow(windows: [win(CGRect(x: 1400, y: 300, width: 439, height: 400))], dockFrame: dockRight, screen: screen, dockLabPID: dockPID))
+
+        check("0.8 B: 제외 대상(최소화·숨긴 앱·DockLab 자신·바탕화면 층·비정규·다른 화면) 및 전체 화면 창",
+              !smartHideHasOverlappingWindow(windows: [
+                  win(dockBottom, min: true),
+                  win(dockBottom, hid: true),
+                  win(dockBottom, pid: dockPID),
+                  win(screen, layer: -2147483623),
+                  win(screen, layer: 25),
+                  win(dockBottom, reg: false),
+                  win(dockBottom, on: false),
+                  win(CGRect(x: 2000, y: 0, width: 1000, height: 800)),
+              ], dockFrame: dockBottom, screen: screen, dockLabPID: dockPID)
+              && smartHideHasOverlappingWindow(windows: [win(screen)], dockFrame: dockBottom, screen: screen, dockLabPID: dockPID)
+              && smartHideHasOverlappingWindow(windows: [win(screen)], dockFrame: dockTop, screen: screen, dockLabPID: dockPID)
+              && smartHideHasOverlappingWindow(windows: [win(screen)], dockFrame: dockLeft, screen: screen, dockLabPID: dockPID)
+              && smartHideHasOverlappingWindow(windows: [win(screen)], dockFrame: dockRight, screen: screen, dockLabPID: dockPID))
+
+        let smartShownOverlap = AutoHideContext(
+            hideMode: .smart, hasOverlappingWindow: true, isCurrentlyHidden: false,
+            pointer: CGPoint(x: 960, y: 500), screen: screen, position: .bottom, visibleBarFrame: dockBottom
+        )
+        let smartHiddenOverlapEdge = AutoHideContext(
+            hideMode: .smart, hasOverlappingWindow: true, isCurrentlyHidden: true,
+            pointer: CGPoint(x: 960, y: 1), screen: screen, position: .bottom, visibleBarFrame: dockBottom
+        )
+        let smartHiddenOverlapAway = AutoHideContext(
+            hideMode: .smart, hasOverlappingWindow: true, isCurrentlyHidden: true,
+            pointer: CGPoint(x: 960, y: 500), screen: screen, position: .bottom, visibleBarFrame: dockBottom
+        )
+        let smartHiddenClearAway = AutoHideContext(
+            hideMode: .smart, hasOverlappingWindow: false, isCurrentlyHidden: true,
+            pointer: CGPoint(x: 960, y: 500), screen: screen, position: .bottom, visibleBarFrame: dockBottom
+        )
+        let smartShownClearAway = AutoHideContext(
+            hideMode: .smart, hasOverlappingWindow: false, isCurrentlyHidden: false,
+            pointer: CGPoint(x: 960, y: 500), screen: screen, position: .bottom, visibleBarFrame: dockBottom
+        )
+        check("0.8 B: 스마트 가리기 표시/숨김·가장자리 등장·깜박임 방지 유지 시간 판정",
+              evaluateAutoHideDecision(smartShownOverlap) == .scheduleHide(delay: autoHideLeaveDelay)
+              && evaluateAutoHideDecision(smartHiddenOverlapEdge) == .showImmediately
+              && evaluateAutoHideDecision(smartHiddenOverlapAway) == .stayHidden
+              && evaluateAutoHideDecision(smartHiddenClearAway) == .scheduleShow(delay: smartHideShowDelay)
+              && evaluateAutoHideDecision(smartShownClearAway) == .keepShown)
+    } catch {
+        check("0.8 B: 스마트 가리기 설정 테스트", false)
+    }
+
+    // 0.8 C: 다운로드 진행 표시 (폴더 식별·임시 파일·복수 합산·전체 크기 미상 미확정·완료 튐·동작 줄이기)
+    do {
+        let dlURL = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Downloads")
+        let deskURL = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Desktop")
+        check("0.8 C: 다운로드 폴더 판별 및 임시 파일 확장자(.crdownload/.download/.part)",
+              isDownloadsFolderURL(dlURL, downloadsURL: dlURL)
+              && !isDownloadsFolderURL(deskURL, downloadsURL: dlURL)
+              && isIncompleteDownloadFilename("archive.zip.crdownload")
+              && isIncompleteDownloadFilename("movie.mp4.DOWNLOAD")
+              && isIncompleteDownloadFilename("iso.part")
+              && !isIncompleteDownloadFilename(".part")
+              && !isIncompleteDownloadFilename("report.pdf"))
+
+        check("0.8 C: 다운로드 진행률 합산·전체 크기 미상 미확정·임시 파일 fallback",
+              aggregateDownloadProgress(published: [], tempFileCount: 0) == .idle
+              && aggregateDownloadProgress(published: [], tempFileCount: 2) == .indeterminate
+              && aggregateDownloadProgress(published: [DownloadProgressSample(completedUnitCount: 50, totalUnitCount: 100, isIndeterminate: false)], tempFileCount: 0) == .determinate(0.5)
+              && aggregateDownloadProgress(published: [
+                  DownloadProgressSample(completedUnitCount: 20, totalUnitCount: 100, isIndeterminate: false),
+                  DownloadProgressSample(completedUnitCount: 80, totalUnitCount: 300, isIndeterminate: false),
+              ], tempFileCount: 0) == .determinate(0.25)
+              && aggregateDownloadProgress(published: [
+                  DownloadProgressSample(completedUnitCount: 50, totalUnitCount: 100, isIndeterminate: false),
+                  DownloadProgressSample(completedUnitCount: 10, totalUnitCount: -1, isIndeterminate: false),
+              ], tempFileCount: 0) == .indeterminate
+              && aggregateDownloadProgress(published: [
+                  DownloadProgressSample(completedUnitCount: 50, totalUnitCount: 100, isIndeterminate: true),
+              ], tempFileCount: 0) == .indeterminate)
+
+        check("0.8 C: 다운로드 완료 시 1회 튐 판정(동작 줄이기 시 생략)",
+              shouldBounceOnDownloadTransition(from: .determinate(0.95), to: .idle, reduceMotion: false)
+              && shouldBounceOnDownloadTransition(from: .indeterminate, to: .idle, reduceMotion: false)
+              && !shouldBounceOnDownloadTransition(from: .determinate(0.95), to: .idle, reduceMotion: true)
+              && !shouldBounceOnDownloadTransition(from: .idle, to: .determinate(0.2), reduceMotion: false)
+              && !shouldBounceOnDownloadTransition(from: .idle, to: .idle, reduceMotion: false))
+    }
+
+    // 0.8 D: 0.7 리뷰 남은 2건 (튐 시작 확대 1.45→1.0 짧은 애니메이션 + refreshApps 재부착 호출 회귀 잠금)
+    do {
+        check("0.8 D: 튐 시작 확대 해제 짧은 애니메이션 시간(동작 줄이기 시 0)",
+              DockMotion(reduceMotion: false).bounceMagnificationResetDuration == 0.10
+              && DockMotion(reduceMotion: true).bounceMagnificationResetDuration == 0)
+
+        let mainSwiftURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appending(path: "main.swift")
+        let mainSrc = (try? String(contentsOf: mainSwiftURL, encoding: .utf8)) ?? ""
+        let refreshAppsRange = mainSrc.range(of: "func refreshApps() {")
+        let refreshAppsSlice: Substring = {
+            guard let start = refreshAppsRange?.lowerBound else { return "" }
+            let after = mainSrc[start...]
+            if let nextFunc = after.dropFirst(20).range(of: "\n    func ") ?? after.dropFirst(20).range(of: "\n    @objc func ") {
+                return after[..<nextFunc.lowerBound]
+            }
+            return after
+        }()
+        let layoutIdx = refreshAppsSlice.range(of: "layoutBar()")?.lowerBound
+        let reattachIdx = refreshAppsSlice.range(of: "reattachActiveLaunchBouncesIfNeeded()")?.lowerBound
+        let hasReattachAfterLayout = (layoutIdx != nil && reattachIdx != nil && reattachIdx! > layoutIdx!)
+
+        let clearMagRange = mainSrc.range(of: "func clearMagnificationOnButton(")
+        let clearMagSlice: Substring = {
+            guard let start = clearMagRange?.lowerBound else { return "" }
+            let after = mainSrc[start...]
+            if let nextFunc = after.dropFirst(20).range(of: "\n    func ") {
+                return after[..<nextFunc.lowerBound]
+            }
+            return after
+        }()
+        check("0.8 D: refreshApps() 타일 교체 뒤 재부착 호출 회귀 잠금 및 확대 해제 애니메이션 사용",
+              hasReattachAfterLayout
+              && clearMagSlice.contains("bounceMagnificationResetDuration"))
+    }
 }
 
 check("셸을 거치지 않음", try runCommand(["/bin/echo", "$HOME;", "a b"]) == Data("$HOME; a b\n".utf8))

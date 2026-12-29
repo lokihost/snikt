@@ -36,8 +36,9 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
   "usageCommand": ["/opt/homebrew/bin/baton", "usage", "--json"],
   "icons": {"cursor": "~/Pictures/my-icon.png"},
   "replaceSystemDock": false,
+  "startAtLogin": true,
   "hiddenProviders": [],
-  "appearance": {"iconSize": 44, "opacity": 1.0, "position": "bottom", "autoHide": false, "magnification": false},
+  "appearance": {"iconSize": 44, "opacity": 1.0, "position": "bottom", "hideMode": "never", "magnification": false},
   "stacks": [{"path": "~/Downloads", "sortBy": "dateAdded", "viewMode": "grid"}]
 }
 ```
@@ -48,9 +49,10 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
 | `usageCommand` | 사용량 JSON 을 출력하는 명령. 첫 값은 절대경로이고 나머지는 인자입니다. |
 | `icons` | 공급자(`provider` 값)별 아이콘 파일. 선택 사항입니다. |
 | `replaceSystemDock` | `true` 면 원래 Dock 을 숨기고 가장자리 끝까지 사용해 배치합니다(위치를 바꿔도 숨김은 유지). 기본값 `false`. |
+| `startAtLogin` | 로그인할 때 DockLab 을 자동으로 시작할지 여부(`SMAppService.mainApp`). 기본값 `true`. `/Applications` 설치본에서만 등록·해제되며(우클릭 메뉴 체크 표시는 실제 등록 상태 기준), 시스템 설정에서 사용자가 끈 항목은 다시 켜지 않습니다. |
 | `hiddenProviders` | 사용량 영역과 팝오버에서 숨길 공급자(`provider` 값) 목록. 기본값 `[]` (새 공급자는 기본 표시). |
-| `appearance` | 막대 모양. `iconSize`(32~96, 기본 44), `opacity`(0.2~1.0, 배경 유리 판 불투명도, 기본 1.0 — 우클릭 메뉴의 "투명도" 0%~80% 로 조절하며 0% 가 가장 불투명하고 올릴수록 투명해집니다. 아이콘·글자는 항상 불투명), `position`(`bottom`·`top`·`left`·`right`, 기본 `bottom`), `autoHide`(자동으로 가리기 — 가장자리 2pt 진입 시 0.25s 슬라이드 등장, 이탈 0.4s 후 0.3s 슬라이드 퇴장, 기본 `false`), `magnification`(마우스 올릴 때 확대, 기본 `false`). 범위 밖 수는 가까운 끝값으로 맞추고, 모르는 `position` 은 오류로 처리합니다. 막대나 아이콘 우클릭 메뉴에서도 바로 조절할 수 있습니다. |
-| `stacks` | 막대에 둘 폴더 스택 목록(`path`, `sortBy`: `name`·`dateModified`·`dateAdded`·`kind`, `viewMode`: `grid`·`list`). 막대 빈 곳 우클릭 **폴더 스택 추가 (다운로드 등)…** 로 추가하고, 스택 타일 우클릭으로 정렬·보기 방식·제거를 바꿀 수 있습니다. |
+| `appearance` | 막대 모양. `iconSize`(32~96, 기본 44), `opacity`(0.2~1.0, 배경 유리 판 불투명도, 기본 1.0 — 우클릭 메뉴의 "투명도" 0%~80% 로 조절하며 0% 가 가장 불투명하고 올릴수록 투명해집니다. 아이콘·글자는 항상 불투명), `position`(`bottom`·`top`·`left`·`right`, 기본 `bottom`), `hideMode`(`never` 항상 보임 · `smart` 스마트 · `always` 항상 가림. 없으면 기존 `autoHide` 를 `true=always`, `false=never` 로 해석해 보존. 스마트는 주 화면 현재 공간의 일반 앱 창이 막대와 겹칠 때만 숨기고, 숨은 동안 가장자리 2pt 진입 시 0.25s 슬라이드 등장, 이탈 0.4s 후 0.3s 슬라이드 퇴장), `magnification`(마우스 올릴 때 확대, 기본 `false`). 범위 밖 수는 가까운 끝값으로 맞추고, 모르는 `position` 은 오류로 처리합니다. 막대나 아이콘 우클릭 메뉴에서도 바로 조절할 수 있습니다. |
+| `stacks` | 막대에 둘 폴더 스택 목록(`path`, `sortBy`: `name`·`dateModified`·`dateAdded`·`kind`, `viewMode`: `grid`·`list`). 막대 빈 곳 우클릭 **폴더 스택 추가 (다운로드 등)…** 로 추가하고, 스택 타일 우클릭으로 정렬·보기 방식·제거를 바꿀 수 있습니다. 다운로드 폴더(`~/Downloads`) 타일이 있으면 받는 중 하단에 가는 진행 막대를 보여 주고 완료 시 한 번 살짝 튑니다(동작 줄이기 시 생략, 읽기 권한이 없으면 조용히 끔). |
 
 블록 종류:
 
