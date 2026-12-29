@@ -166,8 +166,8 @@ final class BarButton: NSButton {
         return nil
     }
     weak var tileView: NSView?
-    weak var cpuLabel: NSTextField?
-    weak var ramLabel: NSTextField?
+    weak var resourceView: ResourceSlotView?
+    var isRunningAppTile = false
     var axWindow: AXWindowHandle?
     var stackIndex: Int?
     var stackFileURL: URL?
@@ -532,6 +532,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var resourcePollInFlight = false
     var lastResourceSampleUptime: TimeInterval?
     var cachedAppResources: [String: AppResourceUsage] = [:]
+    var resourceStyle: ResourceStyle = .defaultStyle
+    var isHybridRevealingNumbers = false
+    let injectedTestResources: [String: AppResourceUsage]?
+    let injectedRunningAppOrder: [String]
+    let testOnlyInjectedRunning: Bool
     let resourceSlotHeights = NSHashTable<NSLayoutConstraint>.weakObjects()
     var cachedWindowsByPID: [pid_t: [AXWindowSnapshot]] = [:]
     var cachedBadgesByBundleID: [String: String] = [:]
@@ -584,11 +589,42 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         configURL = dir.appending(path: "config.json")
         drawerURL = dir.appending(path: "drawer.json")
         dockController = SystemDockController(restoreURL: dir.appending(path: "dock-restore.json"))
+        let env = ProcessInfo.processInfo.environment
+        if let rawInjected = env["DOCKLAB_TEST_RESOURCES"], !rawInjected.isEmpty {
+            let data: Data? = rawInjected.hasPrefix("/")
+                ? (try? Data(contentsOf: URL(fileURLWithPath: rawInjected)))
+                : Data(rawInjected.utf8)
+            let parsed = data.flatMap(parseInjectedAppResources)
+            injectedTestResources = parsed
+            injectedRunningAppOrder = parsed?.keys.sorted() ?? []
+        } else {
+            injectedTestResources = nil
+            injectedRunningAppOrder = []
+        }
+        testOnlyInjectedRunning = env["DOCKLAB_TEST_ONLY_INJECTED_RUNNING"] == "1"
         super.init()
+        resourceStyle = Self.readActiveResourceStyle()
+        if let injectedTestResources {
+            cachedAppResources = injectedTestResources
+        }
         installSignalHandlers()
     }
 
+    static func readActiveResourceStyle() -> ResourceStyle {
+        let domain = "lab.docklab" as CFString
+        CFPreferencesAppSynchronize(domain)
+        let cfVal = CFPreferencesCopyAppValue("resourceStyle" as CFString, domain) as? String
+        let stdVal = UserDefaults.standard.string(forKey: "resourceStyle")
+        return resolveResourceStyle(
+            envValue: ProcessInfo.processInfo.environment["DOCKLAB_RESOURCE_STYLE"],
+            defaultsValue: stdVal ?? cfVal
+        )
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if ProcessInfo.processInfo.environment["DOCKLAB_FORCE_LIGHT_APPEARANCE"] == "1" {
+            NSApp.appearance = NSAppearance(named: .aqua)
+        }
         buildPanel()
         applyConfigLoad(isStartup: true)
 
@@ -609,14 +645,36 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let resTimer = Timer.scheduledTimer(timeInterval: 3, target: self, selector: #selector(refreshAppResources), userInfo: nil, repeats: true)
         resTimer.tolerance = 0.5
         startWatchingTrash()
-        installPointerMonitors()
+        let lockedHoverEnv = ProcessInfo.processInfo.environment["DOCKLAB_TEST_HOVER_APP_ID"]
+        if lockedHoverEnv == nil {
+            installPointerMonitors()
+        } else {
+            panel.ignoresMouseEvents = true
+        }
         refreshMinimizedWindows()
         refreshAppResources()
         DispatchQueue.main.asyncAfter(deadline: .now() + resourceFollowUpDelay) { [weak self] in
             self?.refreshAppResources()
         }
         panel.orderFrontRegardless()
-        evaluateAutoHide(at: NSEvent.mouseLocation)
+        if let lockedAppID = lockedHoverEnv {
+            if !lockedAppID.isEmpty {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                    self?.applyLockedTestHover(appID: lockedAppID)
+                }
+            }
+        } else {
+            evaluateAutoHide(at: NSEvent.mouseLocation)
+        }
+    }
+
+    func applyLockedTestHover(appID: String) {
+        layoutBar()
+        guard let btn = findBarButtonForApp(appID), btn.window === panel else { return }
+        let rect = panel.convertToScreen(btn.convert(btn.bounds, to: nil))
+        let center = NSPoint(x: rect.midX, y: rect.midY)
+        handlePointerMoved(at: center)
+        showNameBalloon(for: btn)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -655,7 +713,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         panel.contentView = glassContainer
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        let customLevel = ProcessInfo.processInfo.environment["DOCKLAB_TEST_WINDOW_LEVEL"].flatMap(Int.init)
+        panel.level = NSWindow.Level(rawValue: customLevel ?? (NSWindow.Level.floating.rawValue + 1))
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
         panel.allowsToolTipsWhenApplicationIsInactive = true
@@ -681,25 +740,16 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             constraint.constant = max(44, iconW + 8)
         }
         for plate in blockPlates() {
-            plate.applyMetrics(iconSize: iconW, opacity: opacity)
+            plate.applyMetrics(iconSize: iconW, opacity: opacity, resourceStyle: resourceStyle)
         }
-        let slotH = resourceSlotHeight(forIconSize: iconW)
+        let slotH = resourceSlotHeight(forIconSize: iconW, style: resourceStyle)
         for constraint in resourceSlotHeights.allObjects where (constraint.firstItem as? NSView)?.window != nil {
             constraint.constant = slotH
         }
-        let resFontSize = resourceLabelFontSize(forIconSize: iconW)
-        let resFont = NSFont.monospacedDigitSystemFont(ofSize: resFontSize, weight: .medium)
-        let compact = iconW <= 28
         for plate in blockPlates() {
             for view in plate.contentStack.arrangedSubviews {
-                if let btn = tileButton(for: view) {
-                    btn.cpuLabel?.font = resFont
-                    btn.ramLabel?.font = resFont
-                    if let cpuLbl = btn.cpuLabel, let ramLbl = btn.ramLabel, !btn.appID.isEmpty {
-                        let lines = formatAppResourceLines(cachedAppResources[btn.appID], compact: compact)
-                        cpuLbl.stringValue = lines.cpu
-                        ramLbl.stringValue = lines.ram
-                    }
+                if let btn = tileButton(for: view), let resView = btn.resourceView {
+                    resView.apply(iconSize: iconW, style: resourceStyle, usage: cachedAppResources[btn.appID])
                 }
             }
         }
@@ -730,7 +780,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let position = config.appearance.position
         let preferred = config.appearance.iconSize
         bar.orientation = position.isVertical ? .vertical : .horizontal
-        bar.alignment = position.isVertical ? .centerX : .centerY
+        bar.alignment = position.isVertical ? .centerX : .bottom
 
         let activeIcons = iconWidths.allObjects.filter { ($0.firstItem as? NSView)?.window != nil }
         let activeProviderIcons = providerIconWidths.allObjects.filter { ($0.firstItem as? NSView)?.window != nil }
@@ -755,10 +805,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             applyIconMetrics(effective)
         }
 
-        let magPad: CGFloat = (config.appearance.magnification && !currentMotion.reduceMotion)
-            ? (effective * 0.25).rounded(.up)
-            : 0
-        bar.edgeInsets = NSEdgeInsets(top: magPad, left: magPad, bottom: magPad, right: magPad)
+        let hasMagHeadroom = (config.appearance.magnification && !currentMotion.reduceMotion)
+        let magTopPad: CGFloat = hasMagHeadroom ? (effective * 0.48).rounded(.up) : 0
+        let magSidePad: CGFloat = hasMagHeadroom ? (effective * 0.25).rounded(.up) : 0
+        bar.edgeInsets = NSEdgeInsets(top: magTopPad, left: magSidePad, bottom: 0, right: magSidePad)
 
         let size = bar.fittingSize
         let visibleOrigin = barOrigin(size: size, screen: screen.frame, visible: screen.visibleFrame,
@@ -827,9 +877,16 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         var running: [String: NSRunningApplication] = [:]
         var order: [String] = []
-        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && !app.isTerminated {
-            let id = app.bundleIdentifier ?? "pid:\(app.processIdentifier)"
-            if running.updateValue(app, forKey: id) == nil { order.append(id) }
+        if testOnlyInjectedRunning, injectedTestResources != nil {
+            order = injectedRunningAppOrder
+        } else {
+            for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && !app.isTerminated {
+                let id = app.bundleIdentifier ?? "pid:\(app.processIdentifier)"
+                if running.updateValue(app, forKey: id) == nil { order.append(id) }
+            }
+            for id in injectedRunningAppOrder where !order.contains(id) {
+                order.append(id)
+            }
         }
         let position = config.appearance.position
         let orientationChanged = position != renderedPosition
@@ -896,6 +953,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func pollAppResources(force: Bool) {
+        if let injectedTestResources {
+            cachedAppResources = injectedTestResources
+            applyResourcesToVisibleTiles()
+            return
+        }
         guard !isBarAutoHidden, !resourcePollInFlight else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if !force, shouldSkipResourceSample(now: now, lastSample: lastResourceSampleUptime) {
@@ -931,15 +993,16 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func applyResourcesToVisibleTiles() {
-        let compact = currentIconWidth() <= 28
+        let iconW = currentIconWidth()
         for plate in blockPlates() {
             for view in plate.contentStack.arrangedSubviews {
                 guard let btn = tileButton(for: view), !btn.appID.isEmpty,
-                      let cpuLbl = btn.cpuLabel, let ramLbl = btn.ramLabel else { continue }
-                let lines = formatAppResourceLines(cachedAppResources[btn.appID], compact: compact)
-                cpuLbl.stringValue = lines.cpu
-                ramLbl.stringValue = lines.ram
+                      let resView = btn.resourceView else { continue }
+                resView.apply(iconSize: iconW, style: resourceStyle, usage: cachedAppResources[btn.appID])
             }
+        }
+        if let hovered = hoveredBalloonButton, nameBalloonPanel?.isVisible == true {
+            showNameBalloon(for: hovered)
         }
     }
 
@@ -977,7 +1040,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         let row = stack(tiles, position.isVertical ? .vertical : .horizontal, spacing: 6,
                         align: position.isVertical ? .centerX : .centerY)
-        recentPlate = BlockPlateView(content: row, isVertical: position.isVertical, isEmptyApps: false, opacity: config.appearance.opacity)
+        recentPlate = BlockPlateView(content: row, isVertical: position.isVertical, isEmptyApps: false, opacity: config.appearance.opacity, resourceStyle: resourceStyle)
     }
 
     func refreshStacksPlate() {
@@ -1015,7 +1078,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         let row = stack(tiles, position.isVertical ? .vertical : .horizontal, spacing: 6,
                         align: position.isVertical ? .centerX : .centerY)
-        stacksPlate = BlockPlateView(content: row, isVertical: position.isVertical, isEmptyApps: false, opacity: config.appearance.opacity)
+        stacksPlate = BlockPlateView(content: row, isVertical: position.isVertical, isEmptyApps: false, opacity: config.appearance.opacity, resourceStyle: resourceStyle)
     }
 
     @objc func toggleStackPopover(_ sender: BarButton) {
@@ -1219,6 +1282,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         if hidden {
             hideNameBalloon()
             resetMagnification()
+            resetHybridResourceReveal(animated: false)
             let dur = currentMotion.popupCloseDuration
             panel.ignoresMouseEvents = true
             if dur > 0 {
@@ -1298,15 +1362,57 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         evaluateAutoHide(at: screenPoint)
 
         let barRect = visibleBarFrame.size == .zero ? panel.frame : visibleBarFrame
-        if config.appearance.magnification && !currentMotion.reduceMotion && !isDragging && !isExternalDragging && !isBarAutoHidden {
-            if barRect.insetBy(dx: -12, dy: -12).contains(screenPoint) {
-                applyMagnification(at: screenPoint)
-            } else if isMagnified {
-                resetMagnification()
-            }
+        let pointerOverBar = !isDragging && !isExternalDragging && !isBarAutoHidden
+            && barRect.insetBy(dx: -12, dy: -12).contains(screenPoint)
+        if config.appearance.magnification && !currentMotion.reduceMotion && pointerOverBar {
+            applyMagnification(at: screenPoint)
         } else if isMagnified {
             resetMagnification()
         }
+        if resourceStyle == .hybrid && pointerOverBar {
+            updateHybridResourceReveal(at: screenPoint)
+        } else if isHybridRevealingNumbers {
+            resetHybridResourceReveal(animated: !currentMotion.reduceMotion)
+        }
+    }
+
+    func orderedVisibleTileButtons() -> [BarButton] {
+        var result: [BarButton] = []
+        for plate in blockPlates() {
+            for view in plate.contentStack.arrangedSubviews where !view.isHidden {
+                if let btn = tileButton(for: view), btn.window === panel {
+                    result.append(btn)
+                }
+            }
+        }
+        return result
+    }
+
+    func updateHybridResourceReveal(at screenPoint: NSPoint) {
+        let isVertical = config.appearance.position.isVertical
+        let buttons = orderedVisibleTileButtons()
+        let centers: [CGFloat] = buttons.map { btn in
+            let rect = panel.convertToScreen(btn.convert(btn.bounds, to: nil))
+            return isVertical ? rect.midY : rect.midX
+        }
+        let coord = isVertical ? screenPoint.y : screenPoint.x
+        let maxSnap = max(48, currentIconWidth() * 1.15)
+        let revealed = hybridNumberRevealedIndices(pointerCoordinate: coord, tileCenters: centers, maxSnapDistance: maxSnap)
+        let animate = !currentMotion.reduceMotion
+        var anyShowing = false
+        for (idx, btn) in buttons.enumerated() {
+            let show = revealed.contains(idx)
+            btn.resourceView?.setHybridShowingNumber(show, animated: animate)
+            if show && btn.resourceView != nil { anyShowing = true }
+        }
+        isHybridRevealingNumbers = anyShowing || !revealed.isEmpty
+    }
+
+    func resetHybridResourceReveal(animated: Bool) {
+        for btn in orderedVisibleTileButtons() {
+            btn.resourceView?.setHybridShowingNumber(false, animated: animated)
+        }
+        isHybridRevealingNumbers = false
     }
 
     func applyMagnification(at screenPoint: NSPoint) {
@@ -1323,7 +1429,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 let dist = isVertical ? (screenPoint.y - rect.midY) : (screenPoint.x - rect.midX)
                 let scale = magnifiedScale(distance: dist, radius: radius, maxScale: 1.45)
                 let cx = btn.bounds.midX
-                let cy = btn.bounds.midY
+                let cy: CGFloat = 0
                 var t = CATransform3DIdentity
                 t = CATransform3DTranslate(t, cx, cy, 0)
                 t = CATransform3DScale(t, scale, scale, 1)
@@ -1504,7 +1610,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             }
             let row = stack(tiles, position.isVertical ? .vertical : .horizontal, spacing: 6,
                             align: position.isVertical ? .centerX : .centerY)
-            let plate = BlockPlateView(content: row, isVertical: position.isVertical, isEmptyApps: false, opacity: config.appearance.opacity)
+            let plate = BlockPlateView(content: row, isVertical: position.isVertical, isEmptyApps: false, opacity: config.appearance.opacity, resourceStyle: resourceStyle)
             minimizedPlate = plate
             positionAuxiliaryPlates()
         }
@@ -1571,7 +1677,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let tileView = makeTileContainer(button: button, running: false, position: position)
         button.tileView = tileView
         let row = stack([tileView], isVertical ? .vertical : .horizontal, spacing: 6, align: isVertical ? .centerX : .centerY)
-        let plate = BlockPlateView(content: row, isVertical: isVertical, isEmptyApps: false, opacity: config.appearance.opacity)
+        let plate = BlockPlateView(content: row, isVertical: isVertical, isEmptyApps: false, opacity: config.appearance.opacity, resourceStyle: resourceStyle)
         plate.menu = menu
         return plate
     }
@@ -1639,7 +1745,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let row = stack(views, isVertical ? .vertical : .horizontal, spacing: 6, align: isVertical ? .centerX : .centerY)
         let plate = BlockPlateView(content: row, isVertical: isVertical,
                                    isEmptyApps: block.type == .apps && block.items.isEmpty,
-                                   opacity: config.appearance.opacity)
+                                   opacity: config.appearance.opacity,
+                                   resourceStyle: resourceStyle)
         plate.menu = block.type == .usage ? usageMenu : menu
         return plate
     }
@@ -1651,10 +1758,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             position: position,
             iconSize: config.appearance.iconSize,
             showResources: showResources,
-            usage: cachedAppResources[button.appID]
+            usage: cachedAppResources[button.appID],
+            resourceStyle: resourceStyle
         )
-        button.cpuLabel = built.cpuLabel
-        button.ramLabel = built.ramLabel
+        button.resourceView = built.resourceView
+        button.isRunningAppTile = running && showResources
         if let hCon = built.resourceSlotHeightConstraint {
             resourceSlotHeights.add(hCon)
         }
@@ -1767,6 +1875,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     // MARK: 이름 풍선
 
     func handleButtonHover(_ button: BarButton, entered: Bool) {
+        guard ProcessInfo.processInfo.environment["DOCKLAB_TEST_HOVER_APP_ID"] == nil else { return }
         if entered {
             showNameBalloon(for: button)
         } else if hoveredBalloonButton === button {
@@ -1791,7 +1900,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             let p = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             p.isOpaque = false
             p.backgroundColor = .clear
-            p.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
+            p.level = NSWindow.Level(rawValue: panel.level.rawValue + 1)
             p.ignoresMouseEvents = true
             p.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
             p.contentView = plate
@@ -1800,10 +1909,21 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             balloon = p
             textField = lbl
         }
-        textField.stringValue = title
+        textField.stringValue = formatTileBalloonTitle(
+            baseTitle: title,
+            isRunningApp: button.isRunningAppTile,
+            style: resourceStyle,
+            usage: button.appID.isEmpty ? nil : cachedAppResources[button.appID]
+        )
         balloon.contentView?.layoutSubtreeIfNeeded()
         let size = balloon.contentView?.fittingSize ?? CGSize(width: 80, height: 24)
-        let anchorRect = panel.convertToScreen(button.convert(button.bounds, to: nil))
+        let baseView: NSView = (config.appearance.position == .top) ? (button.tileView ?? button) : button
+        var anchorRect = panel.convertToScreen(baseView.convert(baseView.bounds, to: nil))
+        if config.appearance.magnification && !currentMotion.reduceMotion {
+            let grow = button.bounds.width * 0.45
+            anchorRect.size.height += grow
+            anchorRect = anchorRect.insetBy(dx: -grow * 0.5, dy: 0)
+        }
         let origin = nameBalloonOrigin(anchorRect: anchorRect, balloonSize: size, position: config.appearance.position, screen: screen.frame)
         balloon.setFrame(NSRect(origin: origin, size: size), display: true)
         balloon.orderFrontRegardless()
@@ -3842,6 +3962,19 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             if loaded.appearance.position != config.appearance.position {
                 if popover.isShown { popover.performClose(nil) }
                 closeExpandedFolder(animate: false)
+            }
+            let nextResourceStyle = Self.readActiveResourceStyle()
+            if nextResourceStyle != resourceStyle {
+                resourceStyle = nextResourceStyle
+                bar.arrangedSubviews.forEach { $0.removeFromSuperview() }
+                drawerPlate = nil
+                recentPlate = nil
+                recentSignature = []
+                minimizedPlate = nil
+                minimizedSignature = []
+                stacksPlate = nil
+                renderedStacks = []
+                shown = []
             }
             (config, configError, lastError) = (loaded, nil, nil)
             applySyncAction(outcome.syncAction, alertOnFailure: !isStartup)

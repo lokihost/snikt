@@ -1080,15 +1080,26 @@ do {
         300: "/usr/bin/unrelated",
     ]
     check("앱별 CPU·RAM % 계산·표기·귀속(WebKit 책임 PID·중첩 번들 최장 경로·pid -1 중복 방어·최소 수집 간격)",
-          formatResourcePercent(nil) == "-"
-          && formatResourcePercent(0.0) == "<1%"
-          && formatResourcePercent(0.4) == "<1%"
-          && formatResourcePercent(2.4) == "2%"
-          && formatResourcePercent(2.6) == "3%"
-          && formatAppResourceLines(calcNormal) == ("C 2%", "M 5%")
-          && formatAppResourceLines(calcTiny) == ("C <1%", "M <1%")
-          && formatAppResourceLines(calcTiny, compact: true) == ("C<1%", "M<1%")
-          && formatAppResourceLines(nil) == ("C -", "M -")
+          formatResourceNumber(nil) == "-"
+          && formatResourceNumber(0.0) == "0"
+          && formatResourceNumber(0.4) == "0"
+          && formatResourceNumber(2.4) == "2"
+          && formatResourceNumber(2.6) == "3"
+          && formatResourceInlinePair(calcNormal).combined == "2 · 5"
+          && formatResourceInlinePair(calcTiny).combined == "0 · 0"
+          && formatResourceInlinePair(nil).combined == "- · -"
+          && formatTileBalloonTitle(baseTitle: "Safari", isRunningApp: true, style: .gauge, usage: AppResourceUsage(cpuPct: 4.0, ramPct: 19.0)) == "Safari — CPU 4% · 메모리 19%"
+          && formatTileBalloonTitle(baseTitle: "Safari", isRunningApp: true, style: .number, usage: AppResourceUsage(cpuPct: 4.0, ramPct: 19.0)) == "Safari"
+          && formatTileBalloonTitle(baseTitle: "Safari", isRunningApp: false, style: .gauge, usage: AppResourceUsage(cpuPct: 4.0, ramPct: 19.0)) == "Safari"
+          && resourceAlertLevel(for: 19.0) == .normal
+          && resourceAlertLevel(for: 49.4) == .normal
+          && resourceAlertLevel(for: 50.0) == .warning
+          && resourceAlertLevel(for: 79.4) == .warning
+          && resourceAlertLevel(for: 80.0) == .critical
+          && resolveResourceStyle(envValue: nil, defaultsValue: nil) == .gauge
+          && resolveResourceStyle(envValue: nil, defaultsValue: "number") == .number
+          && resolveResourceStyle(envValue: "hybrid", defaultsValue: "number") == .hybrid
+          && resolveResourceStyle(envValue: "invalid", defaultsValue: nil) == .gauge
           && matchProcessToApp(pid: 100, path: "", appRoots: roots, parentMap: parentMap, pathMap: pathMap) == "com.google.Chrome"
           && matchProcessToApp(pid: 101, path: pathMap[101]!, appRoots: roots, parentMap: parentMap, pathMap: pathMap) == "com.google.Chrome"
           && matchProcessToApp(pid: 103, path: pathMap[103]!, appRoots: roots, parentMap: parentMap, pathMap: pathMap) == "com.google.Chrome"
@@ -1100,64 +1111,93 @@ do {
           && shouldSkipResourceSample(now: 12.0, lastSample: 10.0) == false
           && shouldSkipResourceSample(now: 10.0, lastSample: nil) == false)
 
-    // 리뷰 5 must 1·must 2·should 4 회귀 시험:
-    // 앱 공용 buildTileContainerView(네 위치 × 24pt/32pt/44pt) — 예외 없음, 24pt/32pt 폭 이하, 가로 배치 실행·미실행 아이콘 높이·판 높이 일치
+    // 0.6 시안 3종(gauge·number·hybrid) × 네 위치 × 24/32/44pt 검증:
+    // 바탕 상자(NSBox) 없음, 자리 높이 구버전(24pt) 미만, SF Rounded+monospacedDigit, 가로 기준선·판 높이 일치
     var allTileContainersOK = true
     var alignmentOK = true
-    for pos in DockPosition.allCases {
-        for sz in [CGFloat(24), CGFloat(32), CGFloat(44)] {
-            let btnRun = NSButton(title: "", target: nil, action: nil)
-            btnRun.translatesAutoresizingMaskIntoConstraints = false
-            btnRun.widthAnchor.constraint(equalToConstant: sz).isActive = true
-            btnRun.heightAnchor.constraint(equalToConstant: sz).isActive = true
-            let builtRun = buildTileContainerView(
-                button: btnRun,
-                running: true,
-                position: pos,
-                iconSize: sz,
-                showResources: true,
-                usage: AppResourceUsage(cpuPct: 0.4, ramPct: 12.0)
-            )
-            builtRun.container.layoutSubtreeIfNeeded()
-            let expectedCPU = sz <= 28 ? "C<1%" : "C <1%"
-            let expectedRAM = sz <= 28 ? "M12%" : "M 12%"
-            if builtRun.cpuLabel?.stringValue != expectedCPU || builtRun.ramLabel?.stringValue != expectedRAM
-                || builtRun.container.fittingSize.width > sz + 0.5 {
-                allTileContainersOK = false
-            }
+    var noBackdropBoxOK = true
+    let testRoundedFont = resourceRoundedMonospacedFont(ofSize: 9, weight: .medium)
+    let w11 = ("11" as NSString).size(withAttributes: [.font: testRoundedFont]).width
+    let w88 = ("88" as NSString).size(withAttributes: [.font: testRoundedFont]).width
+    let fontOK = abs(w11 - w88) < 0.01 && testRoundedFont.fontName.lowercased().contains("rounded")
 
-            if !pos.isVertical {
-                let btnStop = NSButton(title: "", target: nil, action: nil)
-                btnStop.translatesAutoresizingMaskIntoConstraints = false
-                btnStop.widthAnchor.constraint(equalToConstant: sz).isActive = true
-                btnStop.heightAnchor.constraint(equalToConstant: sz).isActive = true
-                let builtStop = buildTileContainerView(
-                    button: btnStop,
-                    running: false,
+    for style in ResourceStyle.allCases {
+        for pos in DockPosition.allCases {
+            for sz in [CGFloat(24), CGFloat(32), CGFloat(44)] {
+                let slotH = resourceSlotHeight(forIconSize: sz, style: style)
+                if slotH >= 24 { allTileContainersOK = false }
+                let btnRun = NSButton(title: "", target: nil, action: nil)
+                btnRun.translatesAutoresizingMaskIntoConstraints = false
+                btnRun.widthAnchor.constraint(equalToConstant: sz).isActive = true
+                btnRun.heightAnchor.constraint(equalToConstant: sz).isActive = true
+                let builtRun = buildTileContainerView(
+                    button: btnRun,
+                    running: true,
                     position: pos,
                     iconSize: sz,
-                    showResources: false,
-                    usage: nil
+                    showResources: true,
+                    usage: AppResourceUsage(cpuPct: 0.4, ramPct: 19.0),
+                    resourceStyle: style
                 )
-                builtStop.container.layoutSubtreeIfNeeded()
-                let rowRun = NSStackView(views: [builtRun.container])
-                let rowStop = NSStackView(views: [builtStop.container])
-                let plateRun = BlockPlateView(content: rowRun, isVertical: false, isEmptyApps: false, opacity: 0.2)
-                let plateStop = BlockPlateView(content: rowStop, isVertical: false, isEmptyApps: false, opacity: 0.2)
-                plateRun.applyMetrics(iconSize: sz, opacity: 0.2)
-                plateStop.applyMetrics(iconSize: sz, opacity: 0.2)
-                plateRun.layoutSubtreeIfNeeded()
-                plateStop.layoutSubtreeIfNeeded()
-                if abs(builtRun.container.fittingSize.height - builtStop.container.fittingSize.height) > 0.5
-                    || abs(plateRun.fittingSize.height - plateStop.fittingSize.height) > 0.5 {
-                    alignmentOK = false
+                builtRun.container.layoutSubtreeIfNeeded()
+                guard let resView = builtRun.resourceView else {
+                    allTileContainersOK = false
+                    continue
+                }
+                if resView.numberView.summaryText != "0 · 19"
+                    || abs(resView.gaugeView.barWidth - resourceGaugeWidth(forIconSize: sz)) > 0.01
+                    || builtRun.container.fittingSize.width > sz + 0.5 {
+                    allTileContainersOK = false
+                }
+                if resView.subviews.contains(where: { $0 is NSBox }) {
+                    noBackdropBoxOK = false
+                }
+
+                if !pos.isVertical {
+                    let btnStop = NSButton(title: "", target: nil, action: nil)
+                    btnStop.translatesAutoresizingMaskIntoConstraints = false
+                    btnStop.widthAnchor.constraint(equalToConstant: sz).isActive = true
+                    btnStop.heightAnchor.constraint(equalToConstant: sz).isActive = true
+                    let builtStop = buildTileContainerView(
+                        button: btnStop,
+                        running: false,
+                        position: pos,
+                        iconSize: sz,
+                        showResources: false,
+                        usage: nil,
+                        resourceStyle: style
+                    )
+                    builtStop.container.layoutSubtreeIfNeeded()
+                    let rowRun = NSStackView(views: [builtRun.container])
+                    let rowStop = NSStackView(views: [builtStop.container])
+                    let plateRun = BlockPlateView(content: rowRun, isVertical: false, isEmptyApps: false, opacity: 0.2, resourceStyle: style)
+                    let plateStop = BlockPlateView(content: rowStop, isVertical: false, isEmptyApps: false, opacity: 0.2, resourceStyle: style)
+                    plateRun.applyMetrics(iconSize: sz, opacity: 0.2, resourceStyle: style)
+                    plateStop.applyMetrics(iconSize: sz, opacity: 0.2, resourceStyle: style)
+                    plateRun.layoutSubtreeIfNeeded()
+                    plateStop.layoutSubtreeIfNeeded()
+                    if abs(builtRun.container.fittingSize.height - builtStop.container.fittingSize.height) > 0.5
+                        || abs(plateRun.fittingSize.height - plateStop.fittingSize.height) > 0.5 {
+                        alignmentOK = false
+                    }
                 }
             }
         }
     }
-    check("리뷰 5 must 1·should 4: 앱 공용 buildTileContainerView(네 위치 × 24/32/44pt) 예외 없음 및 폭 내 수납",
-          allTileContainersOK)
-    check("리뷰 5 must 2: 가로 배치 실행 중·미실행 타일 높이 및 판 높이 완전 일치",
+    let hybridSlot = ResourceSlotView(iconSize: 44, style: .hybrid, usage: AppResourceUsage(cpuPct: 4, ramPct: 19))
+    let hybridIdleOK = hybridSlot.gaugeView.alphaValue == 1 && hybridSlot.numberView.alphaValue == 0
+    hybridSlot.setHybridShowingNumber(true, animated: false)
+    let hybridHoverOK = hybridSlot.gaugeView.alphaValue == 0 && hybridSlot.numberView.alphaValue == 1
+    let revealedMid = hybridNumberRevealedIndices(pointerCoordinate: 200, tileCenters: [100, 150, 200, 250, 300], maxSnapDistance: 50)
+    let revealedFar = hybridNumberRevealedIndices(pointerCoordinate: 420, tileCenters: [100, 150, 200, 250, 300], maxSnapDistance: 50)
+    let parsedInjected = parseInjectedAppResources(Data(#"{"com.apple.Safari":{"cpu":4,"ram":19}}"#.utf8))
+
+    check("0.6 CPU·RAM 시안 3종(gauge/number/hybrid): 바탕 상자 없음, SF Rounded+monospacedDigit, 24/32/44pt 폭 수납, hybrid 양옆 전환",
+          allTileContainersOK && noBackdropBoxOK && fontOK
+          && hybridIdleOK && hybridHoverOK
+          && revealedMid == [1, 2, 3] && revealedFar.isEmpty
+          && parsedInjected?["com.apple.Safari"] == AppResourceUsage(cpuPct: 4, ramPct: 19))
+    check("리뷰 5 must 2: 시안 3종 모두 가로 배치 실행 중·미실행 타일 높이 및 판 높이 완전 일치",
           alignmentOK)
 
     // 0.6 가리기 회귀 시험 (가): 앱 타일 보조키 클릭(기본·⌘·⌥ 활성 앱 가리기·⌥ 비활성 앱 전환 후 이전 앱 가리기·⌥⌘ 기타 가리기)

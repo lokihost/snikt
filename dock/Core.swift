@@ -1995,9 +1995,40 @@ func makeRunningMarkView(visible: Bool) -> NSBox {
 
 // MARK: 실행 중 앱별 CPU·RAM 점유율 (libproc)
 
+enum ResourceStyle: String, Codable, CaseIterable, Equatable, Sendable {
+    case gauge
+    case number
+    case hybrid
+
+    static let defaultStyle: ResourceStyle = .gauge
+
+    static func parse(_ raw: String?) -> ResourceStyle? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else { return nil }
+        return ResourceStyle(rawValue: trimmed)
+    }
+}
+
+func resolveResourceStyle(envValue: String?, defaultsValue: String?) -> ResourceStyle {
+    ResourceStyle.parse(envValue) ?? ResourceStyle.parse(defaultsValue) ?? .defaultStyle
+}
+
 struct AppResourceUsage: Equatable, Sendable {
     let cpuPct: Double?
     let ramPct: Double?
+}
+
+/// 시험용 주입 JSON(`{"com.apple.Safari":{"cpu":4,"ram":19}}`)을 해석한다.
+func parseInjectedAppResources(_ data: Data) -> [String: AppResourceUsage]? {
+    guard let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+    var out: [String: AppResourceUsage] = [:]
+    for (bundleID, entry) in raw {
+        guard !bundleID.isEmpty, let dict = entry as? [String: Any] else { continue }
+        let cpu = (dict["cpu"] as? NSNumber)?.doubleValue
+        let ram = (dict["ram"] as? NSNumber)?.doubleValue
+        out[bundleID] = AppResourceUsage(cpuPct: cpu, ramPct: ram)
+    }
+    return out
 }
 
 struct RunningAppProcessRoot: Equatable, Sendable {
@@ -2006,36 +2037,136 @@ struct RunningAppProcessRoot: Equatable, Sendable {
     let bundlePathPrefix: String
 }
 
-/// CPU/RAM % 표기 규칙: nil 이면 "-", 1% 미만은 "<1%", 1% 이상은 반올림 정수 "%".
-func formatResourcePercent(_ pct: Double?) -> String {
+enum ResourceAlertLevel: Equatable, Sendable {
+    case normal
+    case warning   // 50% 이상 (주황)
+    case critical  // 80% 이상 (빨강)
+}
+
+func resourceAlertLevel(for pct: Double?) -> ResourceAlertLevel {
+    guard let pct, pct.isFinite, pct >= 0 else { return .normal }
+    let rounded = pct.rounded()
+    if rounded >= 80.0 { return .critical }
+    if rounded >= 50.0 { return .warning }
+    return .normal
+}
+
+/// 바탕 상자 없이 유리 판(밝은·어두운 배경 모두, opacity 0.2 포함) 위에서 3:1 이상 대비를 내는 색·얇은 그림자.
+enum ResourceVisualStyle {
+    static var normalColor: NSColor { NSColor(srgbRed: 0.50, green: 0.525, blue: 0.575, alpha: 0.97) }
+    static var warningColor: NSColor { NSColor(srgbRed: 0.87, green: 0.43, blue: 0.04, alpha: 0.98) }
+    static var criticalColor: NSColor { NSColor(srgbRed: 0.88, green: 0.19, blue: 0.19, alpha: 0.98) }
+    static var trackColor: NSColor { NSColor(srgbRed: 0.52, green: 0.54, blue: 0.58, alpha: 0.32) }
+
+    static func color(for pct: Double?) -> NSColor {
+        switch resourceAlertLevel(for: pct) {
+        case .normal: normalColor
+        case .warning: warningColor
+        case .critical: criticalColor
+        }
+    }
+
+    static func makeThinShadow() -> NSShadow {
+        let s = NSShadow()
+        s.shadowOffset = NSSize(width: 0, height: -0.5)
+        s.shadowBlurRadius = 0.9
+        s.shadowColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.30)
+        return s
+    }
+}
+
+/// SF Rounded + 고정폭 숫자(monospacedDigit) 글꼴을 만든다.
+func resourceRoundedMonospacedFont(ofSize size: CGFloat, weight: NSFont.Weight = .medium) -> NSFont {
+    let base = NSFont.systemFont(ofSize: size, weight: weight)
+    let roundedDesc = base.fontDescriptor.withDesign(.rounded) ?? base.fontDescriptor
+    let monoDesc = roundedDesc.addingAttributes([
+        .featureSettings: [[
+            NSFontDescriptor.FeatureKey.typeIdentifier: kNumberSpacingType,
+            NSFontDescriptor.FeatureKey.selectorIdentifier: kMonospacedNumbersSelector,
+        ]]
+    ])
+    return NSFont(descriptor: monoDesc, size: size) ?? NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
+}
+
+/// CPU/RAM 정수 표기(시안 B·풍선): nil 이면 "-", 1% 미만은 "0", 1% 이상은 반올림 정수(최대 100).
+func formatResourceNumber(_ pct: Double?) -> String {
     guard let pct, pct.isFinite, pct >= 0 else { return "-" }
-    if pct < 1.0 { return "<1%" }
-    return "\(min(100, Int(pct.rounded())))%"
+    if pct < 1.0 { return "0" }
+    return "\(min(100, Int(pct.rounded())))"
 }
 
-func formatAppResourceLines(_ usage: AppResourceUsage?, compact: Bool = false) -> (cpu: String, ram: String) {
-    let sep = compact ? "" : " "
-    return ("C\(sep)\(formatResourcePercent(usage?.cpuPct))", "M\(sep)\(formatResourcePercent(usage?.ramPct))")
+func formatResourceInlinePair(_ usage: AppResourceUsage?) -> (cpu: String, ram: String, combined: String) {
+    let c = formatResourceNumber(usage?.cpuPct)
+    let r = formatResourceNumber(usage?.ramPct)
+    return (c, r, "\(c) · \(r)")
 }
 
-/// 아이콘 크기에 맞춰 C/M 두 줄 글자 크기를 조절한다(24pt 자동 축소에서도 % 가 잘리지 않게).
+/// 시안 A(gauge)에서는 실행 중 앱 이름 풍선에 `Safari — CPU 4% · 메모리 19%` 형식으로 정확한 % 를 함께 보여 준다.
+func formatTileBalloonTitle(baseTitle: String, isRunningApp: Bool, style: ResourceStyle, usage: AppResourceUsage?) -> String {
+    guard style == .gauge, isRunningApp, let usage, (usage.cpuPct != nil || usage.ramPct != nil) else {
+        return baseTitle
+    }
+    let cpuText = usage.cpuPct == nil ? "-" : "\(formatResourceNumber(usage.cpuPct))%"
+    let ramText = usage.ramPct == nil ? "-" : "\(formatResourceNumber(usage.ramPct))%"
+    return "\(baseTitle) — CPU \(cpuText) · 메모리 \(ramText)"
+}
+
+/// 아이콘 크기에 맞춰 한 줄 숫자 글자 크기를 정한다(기본 44pt 기준 9pt, 축소 시 비례 축소).
 func resourceLabelFontSize(forIconSize iconSize: CGFloat) -> CGFloat {
     if iconSize <= 28 { return 6.0 }
     if iconSize <= 34 { return 7.0 }
-    return 8.5
+    return 9.0
 }
 
-/// 가로 배치에서 모든 타일(실행 중/미실행/서랍/휴지통/폴더)이 같은 기준선·판 높이를 쓰도록 C/M 자리 높이를 계산한다.
-func resourceSlotHeight(forIconSize iconSize: CGFloat) -> CGFloat {
-    let lineH = ceil(resourceLabelFontSize(forIconSize: iconSize) * 1.25)
-    return lineH * 2 + 2
+/// 한 줄 숫자 앞 SF Symbol(`cpu`·`memorychip`) 크기(기본 44pt 기준 7pt).
+func resourceSymbolPointSize(forIconSize iconSize: CGFloat) -> CGFloat {
+    if iconSize <= 28 { return 4.5 }
+    if iconSize <= 34 { return 5.5 }
+    return 7.0
 }
 
-/// 가로 배치 막대 판의 공통 높이(아이콘 + 원 + C/M 자리 + 상하 여백).
-func uniformHorizontalPlateHeight(forIconSize iconSize: CGFloat) -> CGFloat {
-    iconSize + 2 + 5 + 2 + resourceSlotHeight(forIconSize: iconSize) + 12
+/// 시안 A·C 의 미니 게이지 폭(아이콘 폭의 60%).
+func resourceGaugeWidth(forIconSize iconSize: CGFloat) -> CGFloat {
+    max(12, (iconSize * 0.60).rounded())
 }
 
+/// 가로 배치에서 모든 타일(실행 중/미실행/서랍/휴지통/폴더)이 같은 기준선·판 높이를 쓰도록 시안별 한 줄 이하 자리 높이를 계산한다.
+func resourceSlotHeight(forIconSize iconSize: CGFloat, style: ResourceStyle = .defaultStyle) -> CGFloat {
+    switch style {
+    case .gauge:
+        return 8.0  // 상하 1pt 여유 + 2pt CPU 막대 + 2pt 간격 + 2pt RAM 막대
+    case .number, .hybrid:
+        if iconSize <= 28 { return 9.0 }
+        if iconSize <= 34 { return 10.0 }
+        return 12.0
+    }
+}
+
+/// 가로 배치 막대 판의 공통 높이(아이콘 + 원 + 시안별 리소스 자리 + 상하 여백).
+func uniformHorizontalPlateHeight(forIconSize iconSize: CGFloat, style: ResourceStyle = .defaultStyle) -> CGFloat {
+    iconSize + 2 + 5 + 2 + resourceSlotHeight(forIconSize: iconSize, style: style) + 12
+}
+
+/// 시안 C(hybrid)에서 숫자로 페이드 전환할 타일 순번 집합(포인터에 가장 가까운 타일 + 양옆 1칸씩)을 계산한다.
+func hybridNumberRevealedIndices(pointerCoordinate: CGFloat, tileCenters: [CGFloat], maxSnapDistance: CGFloat) -> Set<Int> {
+    guard !tileCenters.isEmpty, maxSnapDistance > 0 else { return [] }
+    var bestIndex: Int?
+    var bestDist = CGFloat.greatestFiniteMagnitude
+    for (idx, center) in tileCenters.enumerated() {
+        let d = abs(pointerCoordinate - center)
+        if d < bestDist {
+            bestDist = d
+            bestIndex = idx
+        }
+    }
+    guard let bestIndex, bestDist <= maxSnapDistance else { return [] }
+    var result: Set<Int> = [bestIndex]
+    if bestIndex > 0 { result.insert(bestIndex - 1) }
+    if bestIndex + 1 < tileCenters.count { result.insert(bestIndex + 1) }
+    return result
+}
+
+let hybridCrossfadeDuration: TimeInterval = 0.15
 let resourceMinSampleInterval: TimeInterval = 1.5
 let resourceFollowUpDelay: TimeInterval = 1.6
 
@@ -2045,7 +2176,239 @@ func shouldSkipResourceSample(now: TimeInterval, lastSample: TimeInterval?, minI
     return (now - lastSample) < minInterval
 }
 
-/// 아이콘 + 5pt 원형 실행 표시 + (실행 중 앱일 때) C/M % 알약을 한 타일 컨테이너로 조립한다.
+/// 시안 A·C 공용 미니 게이지(두께 2pt 캡슐 2개, 위 CPU·아래 메모리, 간격 2pt, 폭 = 아이콘 폭의 60%).
+@MainActor
+final class ResourceGaugeView: NSView {
+    var iconSize: CGFloat = Appearance.defaultIconSize { didSet { if oldValue != iconSize { needsDisplay = true } } }
+    var usage: AppResourceUsage? { didSet { if oldValue != usage { needsDisplay = true } } }
+
+    override var isFlipped: Bool { true }
+
+    var barWidth: CGFloat { resourceGaugeWidth(forIconSize: iconSize) }
+
+    func fillWidth(for pct: Double?) -> CGFloat {
+        guard let pct, pct.isFinite, pct >= 0.5 else { return 0 }
+        let clamped = min(100.0, max(0.0, pct))
+        return min(barWidth, max(2.0, barWidth * CGFloat(clamped) / 100.0))
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let w = barWidth
+        let h: CGFloat = 2.0
+        let gap: CGFloat = 2.0
+        let totalH = h * 2 + gap
+        let x0 = ((bounds.width - w) / 2.0).rounded()
+        let y0 = ((bounds.height - totalH) / 2.0).rounded()
+
+        let cpuRect = NSRect(x: x0, y: y0, width: w, height: h)
+        let ramRect = NSRect(x: x0, y: y0 + h + gap, width: w, height: h)
+
+        ResourceVisualStyle.trackColor.setFill()
+        NSBezierPath(roundedRect: cpuRect, xRadius: 1, yRadius: 1).fill()
+        NSBezierPath(roundedRect: ramRect, xRadius: 1, yRadius: 1).fill()
+
+        NSGraphicsContext.saveGraphicsState()
+        ResourceVisualStyle.makeThinShadow().set()
+        let cpuFill = fillWidth(for: usage?.cpuPct)
+        if cpuFill > 0 {
+            ResourceVisualStyle.color(for: usage?.cpuPct).setFill()
+            NSBezierPath(roundedRect: NSRect(x: x0, y: y0, width: cpuFill, height: h), xRadius: 1, yRadius: 1).fill()
+        }
+        let ramFill = fillWidth(for: usage?.ramPct)
+        if ramFill > 0 {
+            ResourceVisualStyle.color(for: usage?.ramPct).setFill()
+            NSBezierPath(roundedRect: NSRect(x: x0, y: y0 + h + gap, width: ramFill, height: h), xRadius: 1, yRadius: 1).fill()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+    }
+}
+
+/// 시안 B·C 공용 한 줄 숫자(`[cpu 7pt] 4 · [memorychip 7pt] 19`, SF Rounded monospacedDigit 9pt, 바탕 없음).
+@MainActor
+final class ResourceNumberView: NSView {
+    var iconSize: CGFloat = Appearance.defaultIconSize { didSet { if oldValue != iconSize { needsDisplay = true } } }
+    var usage: AppResourceUsage? { didSet { if oldValue != usage { needsDisplay = true } } }
+
+    var summaryText: String { formatResourceInlinePair(usage).combined }
+
+    private func makeTintedSymbol(_ name: String, pointSize: CGFloat, color: NSColor) -> NSImage? {
+        let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium, scale: .small)
+        guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg) else {
+            return nil
+        }
+        let size = base.size
+        return NSImage(size: size, flipped: false) { rect in
+            base.draw(in: rect)
+            color.setFill()
+            rect.fill(using: .sourceAtop)
+            return true
+        }
+    }
+
+    func measuredContentWidth() -> CGFloat {
+        let fontSize = resourceLabelFontSize(forIconSize: iconSize)
+        let symSize = resourceSymbolPointSize(forIconSize: iconSize)
+        let font = resourceRoundedMonospacedFont(ofSize: fontSize, weight: .medium)
+        let pair = formatResourceInlinePair(usage)
+        let symGap: CGFloat = iconSize <= 28 ? 0.4 : 0.7
+        let dotGap: CGFloat = iconSize <= 28 ? 0.7 : 1.0
+        let cfg = NSImage.SymbolConfiguration(pointSize: symSize, weight: .medium, scale: .small)
+        let cpuSymW = NSImage(systemSymbolName: "cpu", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)?.size.width ?? symSize
+        let ramSymW = NSImage(systemSymbolName: "memorychip", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)?.size.width ?? symSize
+        let cpuW = (pair.cpu as NSString).size(withAttributes: [.font: font]).width
+        let dotW = ("·" as NSString).size(withAttributes: [.font: font]).width
+        let ramW = (pair.ram as NSString).size(withAttributes: [.font: font]).width
+        return cpuSymW + symGap + cpuW + dotGap + dotW + dotGap + ramSymW + symGap + ramW
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let fontSize = resourceLabelFontSize(forIconSize: iconSize)
+        let symSize = resourceSymbolPointSize(forIconSize: iconSize)
+        let pair = formatResourceInlinePair(usage)
+        let cpuLevel = resourceAlertLevel(for: usage?.cpuPct)
+        let ramLevel = resourceAlertLevel(for: usage?.ramPct)
+        let cpuFont = resourceRoundedMonospacedFont(ofSize: fontSize, weight: cpuLevel == .normal ? .medium : .semibold)
+        let ramFont = resourceRoundedMonospacedFont(ofSize: fontSize, weight: ramLevel == .normal ? .medium : .semibold)
+        let sepFont = resourceRoundedMonospacedFont(ofSize: fontSize, weight: .medium)
+
+        let cpuColor = ResourceVisualStyle.color(for: usage?.cpuPct)
+        let ramColor = ResourceVisualStyle.color(for: usage?.ramPct)
+        let sepColor = ResourceVisualStyle.normalColor
+
+        let cpuSym = makeTintedSymbol("cpu", pointSize: symSize, color: cpuColor)
+        let ramSym = makeTintedSymbol("memorychip", pointSize: symSize, color: ramColor)
+
+        let cpuAttrs: [NSAttributedString.Key: Any] = [.font: cpuFont, .foregroundColor: cpuColor]
+        let ramAttrs: [NSAttributedString.Key: Any] = [.font: ramFont, .foregroundColor: ramColor]
+        let sepAttrs: [NSAttributedString.Key: Any] = [.font: sepFont, .foregroundColor: sepColor]
+
+        let cpuSize = (pair.cpu as NSString).size(withAttributes: cpuAttrs)
+        let sepSize = ("·" as NSString).size(withAttributes: sepAttrs)
+        let ramSize = (pair.ram as NSString).size(withAttributes: ramAttrs)
+        let cpuSymSize = cpuSym?.size ?? NSSize(width: symSize, height: symSize)
+        let ramSymSize = ramSym?.size ?? NSSize(width: symSize, height: symSize)
+
+        let symGap: CGFloat = iconSize <= 28 ? 0.4 : 0.7
+        let dotGap: CGFloat = iconSize <= 28 ? 0.7 : 1.0
+        let totalW = cpuSymSize.width + symGap + cpuSize.width + dotGap + sepSize.width + dotGap + ramSymSize.width + symGap + ramSize.width
+
+        var x = (bounds.width - totalW) / 2.0
+        let textY = ((bounds.height - cpuSize.height) / 2.0).rounded()
+        let capMidY = textY - cpuFont.descender + cpuFont.capHeight / 2.0
+
+        NSGraphicsContext.saveGraphicsState()
+        ResourceVisualStyle.makeThinShadow().set()
+
+        if let cpuSym {
+            let symY = (capMidY - cpuSymSize.height / 2.0).rounded()
+            cpuSym.draw(in: NSRect(x: x, y: symY, width: cpuSymSize.width, height: cpuSymSize.height))
+        }
+        x += cpuSymSize.width + symGap
+        (pair.cpu as NSString).draw(at: NSPoint(x: x, y: textY), withAttributes: cpuAttrs)
+        x += cpuSize.width + dotGap
+        ("·" as NSString).draw(at: NSPoint(x: x, y: textY), withAttributes: sepAttrs)
+        x += sepSize.width + dotGap
+        if let ramSym {
+            let symY = (capMidY - ramSymSize.height / 2.0).rounded()
+            ramSym.draw(in: NSRect(x: x, y: symY, width: ramSymSize.width, height: ramSymSize.height))
+        }
+        x += ramSymSize.width + symGap
+        (pair.ram as NSString).draw(at: NSPoint(x: x, y: textY), withAttributes: ramAttrs)
+
+        NSGraphicsContext.restoreGraphicsState()
+    }
+}
+
+/// 시안 A(gauge)·B(number)·C(hybrid)를 한 자리에서 전환·표시하는 리소스 슬롯 뷰(바탕 상자 없음).
+@MainActor
+final class ResourceSlotView: NSView {
+    let gaugeView = ResourceGaugeView()
+    let numberView = ResourceNumberView()
+    private(set) var style: ResourceStyle
+    private(set) var iconSize: CGFloat
+    private(set) var usage: AppResourceUsage?
+    private(set) var isHybridShowingNumber = false
+
+    init(iconSize: CGFloat, style: ResourceStyle, usage: AppResourceUsage?) {
+        self.iconSize = iconSize
+        self.style = style
+        self.usage = usage
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        clipsToBounds = false
+        setAccessibilityElement(false)
+
+        for sub in [gaugeView, numberView] {
+            sub.translatesAutoresizingMaskIntoConstraints = false
+            sub.wantsLayer = true
+            sub.clipsToBounds = false
+            addSubview(sub)
+            NSLayoutConstraint.activate([
+                sub.leadingAnchor.constraint(equalTo: leadingAnchor),
+                sub.trailingAnchor.constraint(equalTo: trailingAnchor),
+                sub.topAnchor.constraint(equalTo: topAnchor),
+                sub.bottomAnchor.constraint(equalTo: bottomAnchor),
+            ])
+        }
+        apply(iconSize: iconSize, style: style, usage: usage)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func apply(iconSize: CGFloat, style: ResourceStyle, usage: AppResourceUsage?) {
+        let styleChanged = self.style != style
+        self.iconSize = iconSize
+        self.style = style
+        self.usage = usage
+        gaugeView.iconSize = iconSize
+        gaugeView.usage = usage
+        numberView.iconSize = iconSize
+        numberView.usage = usage
+        if styleChanged {
+            isHybridShowingNumber = false
+        }
+        switch style {
+        case .gauge:
+            gaugeView.isHidden = false
+            gaugeView.alphaValue = 1
+            numberView.isHidden = true
+            numberView.alphaValue = 0
+        case .number:
+            gaugeView.isHidden = true
+            gaugeView.alphaValue = 0
+            numberView.isHidden = false
+            numberView.alphaValue = 1
+        case .hybrid:
+            gaugeView.isHidden = false
+            numberView.isHidden = false
+            gaugeView.alphaValue = isHybridShowingNumber ? 0 : 1
+            numberView.alphaValue = isHybridShowingNumber ? 1 : 0
+        }
+    }
+
+    func setHybridShowingNumber(_ show: Bool, animated: Bool, duration: TimeInterval = hybridCrossfadeDuration) {
+        guard style == .hybrid, isHybridShowingNumber != show else { return }
+        isHybridShowingNumber = show
+        let targetGaugeAlpha: CGFloat = show ? 0 : 1
+        let targetNumberAlpha: CGFloat = show ? 1 : 0
+        if animated && duration > 0 {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = duration
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+                gaugeView.animator().alphaValue = targetGaugeAlpha
+                numberView.animator().alphaValue = targetNumberAlpha
+            }
+        } else {
+            gaugeView.alphaValue = targetGaugeAlpha
+            numberView.alphaValue = targetNumberAlpha
+        }
+    }
+}
+
+/// 아이콘 + 5pt 원형 실행 표시 + (실행 중 앱일 때) 시안 A/B/C 리소스 슬롯을 한 타일 컨테이너로 조립한다.
 /// 가로 배치에서는 미실행·서랍·휴지통·폴더 타일에도 같은 높이의 빈 자리를 두어 모든 아이콘 중심선을 한 줄로 맞춘다.
 @MainActor
 func buildTileContainerView(
@@ -2054,43 +2417,23 @@ func buildTileContainerView(
     position: DockPosition,
     iconSize: CGFloat,
     showResources: Bool,
-    usage: AppResourceUsage?
-) -> (container: NSStackView, cpuLabel: NSTextField?, ramLabel: NSTextField?, resourceSlotHeightConstraint: NSLayoutConstraint?) {
+    usage: AppResourceUsage?,
+    resourceStyle: ResourceStyle = .defaultStyle
+) -> (container: NSStackView, resourceView: ResourceSlotView?, resourceSlotHeightConstraint: NSLayoutConstraint?) {
     button.wantsLayer = true
     let mark = makeRunningMarkView(visible: running)
     var parts: [NSView] = [button, mark]
-    var backedRef: NSView?
-    var cpuLbl: NSTextField?
-    var ramLbl: NSTextField?
+    var slotRef: ResourceSlotView?
     var slotHConstraint: NSLayoutConstraint?
 
-    let slotH = resourceSlotHeight(forIconSize: iconSize)
+    let slotH = resourceSlotHeight(forIconSize: iconSize, style: resourceStyle)
     if showResources && running {
-        let fontSize = resourceLabelFontSize(forIconSize: iconSize)
-        let lines = formatAppResourceLines(usage, compact: iconSize <= 28)
-        let font = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .medium)
-        let c = NSTextField(labelWithString: lines.cpu)
-        c.font = font
-        c.textColor = BarContrastStyle.primaryTextColor
-        c.alignment = .center
-        let r = NSTextField(labelWithString: lines.ram)
-        r.font = font
-        r.textColor = BarContrastStyle.secondaryTextColor
-        r.alignment = .center
-        cpuLbl = c
-        ramLbl = r
-
-        let metricsStack = NSStackView(views: [c, r])
-        metricsStack.orientation = .vertical
-        metricsStack.spacing = 0
-        metricsStack.alignment = .centerX
-        let padX: CGFloat = iconSize <= 28 ? 1 : 2
-        let backed = wrapWithContrastBacking(metricsStack, cornerRadius: 5, x: padX, y: 1)
-        let hCon = backed.heightAnchor.constraint(equalToConstant: slotH)
+        let slot = ResourceSlotView(iconSize: iconSize, style: resourceStyle, usage: usage)
+        let hCon = slot.heightAnchor.constraint(equalToConstant: slotH)
         hCon.isActive = true
         slotHConstraint = hCon
-        backedRef = backed
-        parts.append(backed)
+        slotRef = slot
+        parts.append(slot)
     } else if !position.isVertical {
         let spacer = NSView()
         spacer.translatesAutoresizingMaskIntoConstraints = false
@@ -2107,10 +2450,10 @@ func buildTileContainerView(
     container.alignment = .centerX
     container.wantsLayer = true
     container.clipsToBounds = false
-    if let backedRef {
-        backedRef.widthAnchor.constraint(lessThanOrEqualTo: button.widthAnchor).isActive = true
+    if let slotRef {
+        slotRef.widthAnchor.constraint(equalTo: button.widthAnchor).isActive = true
     }
-    return (container, cpuLbl, ramLbl, slotHConstraint)
+    return (container, slotRef, slotHConstraint)
 }
 
 /// 전체 코어 대비 CPU % 와 물리 메모리 대비 RAM(phys_footprint) % 를 계산한다.
@@ -2410,7 +2753,7 @@ final class BlockPlateView: NSView {
     private var minLengthConstraint: NSLayoutConstraint?
     let isEmptyApps: Bool
 
-    init(content: NSStackView, isVertical: Bool, isEmptyApps: Bool, opacity: Double) {
+    init(content: NSStackView, isVertical: Bool, isEmptyApps: Bool, opacity: Double, resourceStyle: ResourceStyle = .defaultStyle) {
         self.contentStack = content
         self.isVertical = isVertical
         self.isEmptyApps = isEmptyApps
@@ -2447,7 +2790,7 @@ final class BlockPlateView: NSView {
 
         let thickness = isVertical
             ? widthAnchor.constraint(greaterThanOrEqualToConstant: 64)
-            : heightAnchor.constraint(equalToConstant: uniformHorizontalPlateHeight(forIconSize: Appearance.defaultIconSize))
+            : heightAnchor.constraint(equalToConstant: uniformHorizontalPlateHeight(forIconSize: Appearance.defaultIconSize, style: resourceStyle))
         thickness.isActive = true
         thicknessConstraint = thickness
 
@@ -2461,8 +2804,8 @@ final class BlockPlateView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    func applyMetrics(iconSize: CGFloat, opacity: Double) {
-        let thickness = isVertical ? (iconSize + 20) : uniformHorizontalPlateHeight(forIconSize: iconSize)
+    func applyMetrics(iconSize: CGFloat, opacity: Double, resourceStyle: ResourceStyle = .defaultStyle) {
+        let thickness = isVertical ? (iconSize + 20) : uniformHorizontalPlateHeight(forIconSize: iconSize, style: resourceStyle)
         thicknessConstraint?.constant = thickness
         minLengthConstraint?.constant = iconSize + 24
         glass.cornerRadius = min(32, max(14, ((iconSize + 20) * 0.3125).rounded()))
