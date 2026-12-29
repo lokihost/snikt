@@ -1026,21 +1026,67 @@ do {
           && Appearance.opacity(fromTransparencyPercent: 100) == 0.2
           && Appearance.opacity(fromTransparencyPercent: -10) == 1.0)
 
-    // 0.5 대비 회귀 시험: 실행 표시 점과 글자 바탕이 어두운 scrim + 흰 전경으로 배경·모드 무관 대비를 확보
+    // 0.5 대비·실행 표시 원형(5x5pt) 회귀 시험
     let visibleMark = makeRunningMarkView(visible: true, isVertical: false)
+    let visibleMarkV = makeRunningMarkView(visible: true, isVertical: true)
     let hiddenMark = makeRunningMarkView(visible: false, isVertical: false)
-    let innerDot = visibleMark.contentView?.subviews.first as? NSBox
+    visibleMark.layoutSubtreeIfNeeded()
+    visibleMarkV.layoutSubtreeIfNeeded()
     let sampleText = NSTextField(labelWithString: "Claude 84%")
     sampleText.textColor = BarContrastStyle.primaryTextColor
     let backedBox = wrapWithContrastBacking(sampleText)
     let scrimAlpha = BarContrastStyle.scrimColor.usingColorSpace(.sRGB)?.alphaComponent ?? 0
     let fgLum = BarContrastStyle.primaryTextColor.usingColorSpace(.sRGB)?.brightnessComponent ?? 0
-    check("실행 표시·사용량 글자 대비: 최소 어두운 바탕(scrim alpha >= 0.65) + 흰 전경(>= 0.95) 적용",
-          visibleMark.fillColor == BarContrastStyle.scrimColor
-          && innerDot?.fillColor == BarContrastStyle.runningDotColor
-          && hiddenMark.fillColor == .clear && (hiddenMark.contentView?.subviews.isEmpty ?? true)
+    check("실행 표시 5pt 원형 및 대비(최소 어두운 바탕 + 흰 전경)",
+          visibleMark.fittingSize == CGSize(width: 5, height: 5)
+          && visibleMarkV.fittingSize == CGSize(width: 5, height: 5)
+          && visibleMark.cornerRadius == 2.5
+          && visibleMark.fillColor == BarContrastStyle.runningDotColor
+          && visibleMark.borderColor == BarContrastStyle.scrimColor
+          && visibleMark.borderWidth == 1.0
+          && hiddenMark.fillColor == .clear && hiddenMark.borderWidth == 0
           && backedBox.fillColor == BarContrastStyle.scrimColor
           && scrimAlpha >= 0.65 && fgLum >= 0.95)
+
+    // 0.5 앱별 CPU·RAM % 계산(합산·분모)·도우미 귀속·표기 규칙 검증
+    let calcNormal = computeAppResourcePercents(
+        deltaCPUNs: 480_000_000, // 0.48s CPU across helpers
+        elapsedNs: 3_000_000_000, // 3.0s elapsed
+        coreCount: 8,             // 8 cores -> 0.48 / 24 = 2.0%
+        totalFootprintBytes: 858_993_459, // ~5% of 16GiB
+        physicalMemoryBytes: 17_179_869_184
+    )
+    let calcTiny = computeAppResourcePercents(
+        deltaCPUNs: 10_000_000,
+        elapsedNs: 3_000_000_000,
+        coreCount: 8,
+        totalFootprintBytes: 50_000_000,
+        physicalMemoryBytes: 17_179_869_184
+    )
+    let roots = [
+        RunningAppProcessRoot(appID: "com.google.Chrome", mainPID: 100, bundlePathPrefix: "/Applications/Google Chrome.app"),
+        RunningAppProcessRoot(appID: "com.apple.Safari", mainPID: 200, bundlePathPrefix: "/Applications/Safari.app"),
+    ]
+    let parentMap: [Int32: Int32] = [101: 1, 102: 100, 103: 102, 300: 1]
+    let pathMap: [Int32: String] = [
+        101: "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper",
+        102: "/usr/bin/helper-child",
+        103: "/usr/bin/grandchild",
+        300: "/usr/bin/unrelated",
+    ]
+    check("앱별 CPU·RAM % 계산·표기 규칙(nil='-', <1%='<1%', 정수 반올림) 및 도우미/자식 프로세스 귀속",
+          formatResourcePercent(nil) == "-"
+          && formatResourcePercent(0.0) == "<1%"
+          && formatResourcePercent(0.4) == "<1%"
+          && formatResourcePercent(2.4) == "2%"
+          && formatResourcePercent(2.6) == "3%"
+          && formatAppResourceLines(calcNormal) == ("C 2%", "M 5%")
+          && formatAppResourceLines(calcTiny) == ("C <1%", "M <1%")
+          && formatAppResourceLines(nil) == ("C -", "M -")
+          && matchProcessToApp(pid: 100, path: "", appRoots: roots, parentMap: parentMap, pathMap: pathMap) == "com.google.Chrome"
+          && matchProcessToApp(pid: 101, path: pathMap[101]!, appRoots: roots, parentMap: parentMap, pathMap: pathMap) == "com.google.Chrome"
+          && matchProcessToApp(pid: 103, path: pathMap[103]!, appRoots: roots, parentMap: parentMap, pathMap: pathMap) == "com.google.Chrome"
+          && matchProcessToApp(pid: 300, path: pathMap[300]!, appRoots: roots, parentMap: parentMap, pathMap: pathMap) == nil)
 }
 
 check("셸을 거치지 않음", try runCommand(["/bin/echo", "$HOME;", "a b"]) == Data("$HOME; a b\n".utf8))

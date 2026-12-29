@@ -166,6 +166,8 @@ final class BarButton: NSButton {
         return nil
     }
     weak var tileView: NSView?
+    weak var cpuLabel: NSTextField?
+    weak var ramLabel: NSTextField?
     var axWindow: AXWindowHandle?
     var stackIndex: Int?
     var stackFileURL: URL?
@@ -523,6 +525,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var knownLoginItemPaths: Set<String>?
     let axQueue = DispatchQueue(label: "lab.docklab.ax", qos: .utility)
     var axPollInFlight = false
+    let resourceQueue = DispatchQueue(label: "lab.docklab.resource", qos: .utility)
+    let resourceSampler = ProcessResourceSampler()
+    var resourcePollInFlight = false
+    var cachedAppResources: [String: AppResourceUsage] = [:]
     var cachedWindowsByPID: [pid_t: [AXWindowSnapshot]] = [:]
     var cachedBadgesByBundleID: [String: String] = [:]
     var cachedBadgesByTitle: [String: String] = [:]
@@ -596,9 +602,15 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         timer.tolerance = 15
         let minTimer = Timer.scheduledTimer(timeInterval: 4, target: self, selector: #selector(refreshMinimizedWindows), userInfo: nil, repeats: true)
         minTimer.tolerance = 1
+        let resTimer = Timer.scheduledTimer(timeInterval: 3, target: self, selector: #selector(refreshAppResources), userInfo: nil, repeats: true)
+        resTimer.tolerance = 0.5
         startWatchingTrash()
         installPointerMonitors()
         refreshMinimizedWindows()
+        refreshAppResources()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.refreshAppResources()
+        }
         panel.orderFrontRegardless()
     }
 
@@ -665,6 +677,16 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         for plate in blockPlates() {
             plate.applyMetrics(iconSize: iconW, opacity: opacity)
+        }
+        let resFontSize = resourceLabelFontSize(forIconSize: iconW)
+        let resFont = NSFont.monospacedDigitSystemFont(ofSize: resFontSize, weight: .medium)
+        for plate in blockPlates() {
+            for view in plate.contentStack.arrangedSubviews {
+                if let btn = tileButton(for: view) {
+                    btn.cpuLabel?.font = resFont
+                    btn.ramLabel?.font = resFont
+                }
+            }
         }
     }
 
@@ -848,6 +870,51 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         layoutBar()
         refreshOpenFolderIfNeeded()
         refreshMinimizedWindows()
+        refreshAppResources()
+    }
+
+    // MARK: 실행 중 앱별 CPU·RAM % (libproc, 백그라운드 3초 갱신)
+
+    @objc func refreshAppResources() {
+        guard !isBarAutoHidden, !resourcePollInFlight else { return }
+        var seen: Set<String> = []
+        let roots: [RunningAppProcessRoot] = NSWorkspace.shared.runningApplications.compactMap { app in
+            guard app.activationPolicy == .regular && !app.isTerminated else { return nil }
+            let id = app.bundleIdentifier ?? "pid:\(app.processIdentifier)"
+            guard seen.insert(id).inserted else { return nil }
+            let prefix = app.bundleURL?.path ?? ""
+            return RunningAppProcessRoot(appID: id, mainPID: app.processIdentifier, bundlePathPrefix: prefix)
+        }
+        guard !roots.isEmpty else {
+            if !cachedAppResources.isEmpty {
+                cachedAppResources = [:]
+                applyResourcesToVisibleTiles()
+            }
+            return
+        }
+        resourcePollInFlight = true
+        let sampler = resourceSampler
+        resourceQueue.async { [weak self] in
+            let next = sampler.sample(appRoots: roots)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.resourcePollInFlight = false
+                self.cachedAppResources = next
+                self.applyResourcesToVisibleTiles()
+            }
+        }
+    }
+
+    func applyResourcesToVisibleTiles() {
+        for plate in blockPlates() {
+            for view in plate.contentStack.arrangedSubviews {
+                guard let btn = tileButton(for: view), !btn.appID.isEmpty,
+                      let cpuLbl = btn.cpuLabel, let ramLbl = btn.ramLabel else { continue }
+                let lines = formatAppResourceLines(cachedAppResources[btn.appID])
+                cpuLbl.stringValue = lines.cpu
+                ramLbl.stringValue = lines.ram
+            }
+        }
     }
 
     func positionAuxiliaryPlates() {
@@ -1533,19 +1600,24 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         return plate
     }
 
-    func makeTileContainer(button: BarButton, running: Bool, position: DockPosition) -> NSStackView {
+    func makeTileContainer(button: BarButton, running: Bool, position: DockPosition, showResources: Bool = false) -> NSStackView {
         button.wantsLayer = true
         let mark = makeRunningMarkView(visible: running, isVertical: position.isVertical)
-        let container: NSStackView = switch position {
-        case .bottom:
-            stack([button, mark], .vertical, spacing: 3, align: .centerX)
-        case .top:
-            stack([mark, button], .vertical, spacing: 3, align: .centerX)
-        case .left:
-            stack([mark, button], .horizontal, spacing: 3, align: .centerY)
-        case .right:
-            stack([button, mark], .horizontal, spacing: 3, align: .centerY)
+        var parts: [NSView] = [button, mark]
+        if showResources && running {
+            let fontSize = resourceLabelFontSize(forIconSize: config.appearance.iconSize)
+            let lines = formatAppResourceLines(cachedAppResources[button.appID])
+            let cpuLbl = label(lines.cpu, size: fontSize, weight: .medium, color: BarContrastStyle.primaryTextColor)
+            let ramLbl = label(lines.ram, size: fontSize, weight: .medium, color: BarContrastStyle.secondaryTextColor)
+            cpuLbl.alignment = .center
+            ramLbl.alignment = .center
+            button.cpuLabel = cpuLbl
+            button.ramLabel = ramLbl
+            let metricsStack = stack([cpuLbl, ramLbl], .vertical, spacing: 0, align: .centerX)
+            let backed = wrapWithContrastBacking(metricsStack, cornerRadius: 5, x: 3, y: 1)
+            parts.append(backed)
         }
+        let container = stack(parts, .vertical, spacing: 2, align: .centerX)
         container.wantsLayer = true
         container.clipsToBounds = false
         return container
@@ -1783,7 +1855,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         width.isActive = true
         button.heightAnchor.constraint(equalTo: button.widthAnchor).isActive = true
 
-        let container = makeTileContainer(button: button, running: entry.running, position: position)
+        let container = makeTileContainer(button: button, running: entry.running, position: position, showResources: entry.running)
         button.tileView = container
         return container
     }
