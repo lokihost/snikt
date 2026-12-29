@@ -2226,7 +2226,7 @@ enum ResourceStyle: String, Codable, CaseIterable, Equatable, Sendable {
     case number
     case hybrid
 
-    static let defaultStyle: ResourceStyle = .gauge
+    static let defaultStyle: ResourceStyle = .number
 
     static func parse(_ raw: String?) -> ResourceStyle? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),

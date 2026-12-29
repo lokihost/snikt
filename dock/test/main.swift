@@ -1109,10 +1109,15 @@ do {
           && resourceAlertLevel(for: 50.0) == .warning
           && resourceAlertLevel(for: 79.4) == .warning
           && resourceAlertLevel(for: 80.0) == .critical
-          && resolveResourceStyle(envValue: nil, defaultsValue: nil) == .gauge
+          && ResourceStyle.defaultStyle == .number
+          && resolveResourceStyle(envValue: nil, defaultsValue: nil) == .number
+          && resolveResourceStyle(envValue: nil, defaultsValue: "") == .number
+          && resolveResourceStyle(envValue: nil, defaultsValue: "unknown") == .number
+          && resolveResourceStyle(envValue: "invalid", defaultsValue: nil) == .number
+          && resolveResourceStyle(envValue: "invalid", defaultsValue: "unknown") == .number
+          && resolveResourceStyle(envValue: nil, defaultsValue: "gauge") == .gauge
           && resolveResourceStyle(envValue: nil, defaultsValue: "number") == .number
           && resolveResourceStyle(envValue: "hybrid", defaultsValue: "number") == .hybrid
-          && resolveResourceStyle(envValue: "invalid", defaultsValue: nil) == .gauge
           && matchProcessToApp(pid: 100, path: "", appRoots: roots, parentMap: parentMap, pathMap: pathMap) == "com.google.Chrome"
           && matchProcessToApp(pid: 101, path: pathMap[101]!, appRoots: roots, parentMap: parentMap, pathMap: pathMap) == "com.google.Chrome"
           && matchProcessToApp(pid: 103, path: pathMap[103]!, appRoots: roots, parentMap: parentMap, pathMap: pathMap) == "com.google.Chrome"
