@@ -3635,6 +3635,22 @@ enum StartAtLoginSyncAction: Equatable, Sendable {
     case unregister
 }
 
+let startAtLoginAttemptedDefaultsKey = "docklab.startAtLoginAttempted"
+let startAtLoginErrorDefaultsKey = "docklab.startAtLoginLastError"
+
+func loadPersistedStartAtLoginError(defaults: UserDefaults) -> String? {
+    guard let msg = defaults.string(forKey: startAtLoginErrorDefaultsKey), !msg.isEmpty else { return nil }
+    return msg
+}
+
+func savePersistedStartAtLoginError(_ message: String?, defaults: UserDefaults) {
+    if let message, !message.isEmpty {
+        defaults.set(message, forKey: startAtLoginErrorDefaultsKey)
+    } else {
+        defaults.removeObject(forKey: startAtLoginErrorDefaultsKey)
+    }
+}
+
 /// `/Applications` 설치본이고 `DOCKLAB_SUPPORT_DIR` 격리 실행이 아닐 때만 로그인 항목을 다룬다.
 func canManageStartAtLogin(bundlePath: String, env: [String: String]) -> Bool {
     if let support = env["DOCKLAB_SUPPORT_DIR"], !support.isEmpty { return false }
@@ -3791,6 +3807,25 @@ func shouldBounceOnDownloadTransition(from previous: DownloadIndicatorState,
                                       reduceMotion: Bool,
                                       wasCancelled: Bool = false) -> Bool {
     previous != .idle && next == .idle && !reduceMotion && !wasCancelled
+}
+
+/// 복수 다운로드 중 마지막에 끝난 항목의 취소 여부를 기록하고, 전체 `.idle` 전환 때 꺼내 초기화한다.
+struct DownloadCancelTracker: Equatable, Sendable {
+    private(set) var lastFinishedWasCancelled = false
+
+    mutating func recordItemFinished(wasCancelled: Bool) {
+        lastFinishedWasCancelled = wasCancelled
+    }
+
+    mutating func consumeCancelledForTransition(to next: DownloadIndicatorState) -> Bool {
+        guard next == .idle else { return false }
+        defer { lastFinishedWasCancelled = false }
+        return lastFinishedWasCancelled
+    }
+
+    mutating func reset() {
+        lastFinishedWasCancelled = false
+    }
 }
 
 /// 미확정 진행 막대 애니메이션을 유지할 수 있는지 판정(상태·크기·동작 줄이기 설정이 같고 이미 돌고 있으면 재시작하지 않는다).

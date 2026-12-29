@@ -1817,6 +1817,25 @@ do {
               && mApproval.enabled && !mApproval.checked && mApproval.title.contains("승인 필요")
               && mError.enabled && !mError.checked && mError.title.contains("등록 실패")
               && mErrorNotFound.enabled && !mErrorNotFound.checked && mErrorNotFound.title.contains("등록 실패"))
+
+        let suiteName = "lab.docklab.test.startAtLogin.\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+        let initiallyNil = loadPersistedStartAtLoginError(defaults: isolatedDefaults) == nil
+        savePersistedStartAtLoginError("SMAppService 등록 거부", defaults: isolatedDefaults)
+        let reloaded = loadPersistedStartAtLoginError(defaults: isolatedDefaults)
+        let displayReloaded = startAtLoginMenuDisplay(canManage: true, status: .notFound, lastError: reloaded)
+        savePersistedStartAtLoginError("", defaults: isolatedDefaults)
+        let clearedEmpty = loadPersistedStartAtLoginError(defaults: isolatedDefaults) == nil
+        savePersistedStartAtLoginError("다시 실패", defaults: isolatedDefaults)
+        savePersistedStartAtLoginError(nil, defaults: isolatedDefaults)
+        let clearedNil = loadPersistedStartAtLoginError(defaults: isolatedDefaults) == nil
+        check("0.8 A: 등록 실패 사유 UserDefaults 영속 저장·재조회·초기화",
+              initiallyNil
+              && reloaded == "SMAppService 등록 거부"
+              && displayReloaded.title.contains("SMAppService 등록 거부")
+              && clearedEmpty
+              && clearedNil)
     } catch {
         check("0.8 A: 로그인 자동 시작 설정 파일 테스트", false)
     }
@@ -1957,6 +1976,27 @@ do {
               && !shouldBounceOnDownloadTransition(from: .idle, to: .determinate(0.2), reduceMotion: false)
               && !shouldBounceOnDownloadTransition(from: .idle, to: .idle, reduceMotion: false))
 
+        var tracker = DownloadCancelTracker()
+        // A 취소 뒤 B 아직 진행 중 → B 정상 완료 → 1회 튐
+        tracker.recordItemFinished(wasCancelled: true)
+        let midCancel = tracker.consumeCancelledForTransition(to: .determinate(0.6))
+        tracker.recordItemFinished(wasCancelled: false)
+        let finalCancelAfterNormal = tracker.consumeCancelledForTransition(to: .idle)
+        let bounceWhenSecondCompletes = shouldBounceOnDownloadTransition(from: .determinate(0.95), to: .idle, reduceMotion: false, wasCancelled: finalCancelAfterNormal)
+        // A 정상 완료 뒤 B 취소 → 안 튐
+        tracker.recordItemFinished(wasCancelled: false)
+        _ = tracker.consumeCancelledForTransition(to: .determinate(0.4))
+        tracker.recordItemFinished(wasCancelled: true)
+        // 임시 파일이 잠깐 남아 .indeterminate 를 거쳐 .idle 로 가도 취소 기억 유지
+        _ = tracker.consumeCancelledForTransition(to: .indeterminate)
+        let finalCancelWhenLastCancelled = tracker.consumeCancelledForTransition(to: .idle)
+        let noBounceWhenLastCancelled = !shouldBounceOnDownloadTransition(from: .indeterminate, to: .idle, reduceMotion: false, wasCancelled: finalCancelWhenLastCancelled)
+        // 소비 뒤 다음 다운로드는 초기화 상태
+        let resetAfterIdle = !tracker.consumeCancelledForTransition(to: .idle)
+        check("0.8 C: 복수 다운로드 중 일부 취소 시 마지막 완료 항목 기준으로만 튐 생략",
+              !midCancel && !finalCancelAfterNormal && bounceWhenSecondCompletes
+              && finalCancelWhenLastCancelled && noBounceWhenLastCancelled && resetAfterIdle)
+
         // 리뷰 1 should 2 회귀: 미확정 진행 막대 갱신 반복 시 동일 상태·크기면 애니메이션 유지
         let barBounds = CGRect(x: 0, y: 0, width: 36, height: 4)
         check("0.8 C: 미확정 진행 막대 애니메이션 유지 판정(상태·크기 동일 시 재시작 안 함)",
@@ -2009,37 +2049,55 @@ do {
             .deletingLastPathComponent()
             .appending(path: "main.swift")
         let mainSrc = (try? String(contentsOf: mainSwiftURL, encoding: .utf8)) ?? ""
-        let refreshAppsRange = mainSrc.range(of: "func refreshApps() {")
-        let refreshAppsCode: String = {
-            guard let start = refreshAppsRange?.lowerBound else { return "" }
+
+        func extractMethodBody(_ signaturePrefix: String) -> String {
+            guard let start = mainSrc.range(of: signaturePrefix)?.lowerBound else { return "" }
             let after = mainSrc[start...]
-            let slice: Substring
-            if let nextFunc = after.dropFirst(20).range(of: "\n    func ") ?? after.dropFirst(20).range(of: "\n    @objc func ") {
-                slice = after[..<nextFunc.lowerBound]
-            } else {
-                slice = after
-            }
-            return stripLineComments(slice)
-        }()
+            let tail = after.dropFirst(signaturePrefix.count)
+            let markers = ["\n    func ", "\n    @objc func ", "\n    private var ", "\n    var ", "\n}"]
+            let end = markers.compactMap { tail.range(of: $0)?.lowerBound }.min() ?? after.endIndex
+            return stripLineComments(after[..<end])
+        }
+
+        let refreshAppsCode = extractMethodBody("func refreshApps() {")
         let layoutIdx = refreshAppsCode.range(of: "layoutBar()")?.lowerBound
         let reattachIdx = refreshAppsCode.range(of: "reattachActiveLaunchBouncesIfNeeded()")?.lowerBound
         let hasReattachAfterLayout = (layoutIdx != nil && reattachIdx != nil && reattachIdx! > layoutIdx!)
 
-        let clearMagRange = mainSrc.range(of: "func clearMagnificationOnButton(")
-        let clearMagCode: String = {
-            guard let start = clearMagRange?.lowerBound else { return "" }
-            let after = mainSrc[start...]
-            let slice: Substring
-            if let nextFunc = after.dropFirst(20).range(of: "\n    func ") {
-                slice = after[..<nextFunc.lowerBound]
-            } else {
-                slice = after
-            }
-            return stripLineComments(slice)
-        }()
+        let clearMagCode = extractMethodBody("func clearMagnificationOnButton(")
         check("0.8 D: refreshApps() 타일 교체 뒤 재부착 호출 회귀 잠금(주석 제외) 및 확대 해제 호출",
               hasReattachAfterLayout
               && clearMagCode.contains("applyMagnificationReset("))
+
+        // 0.8 리뷰 2 should 1: 네 호출부 각각 되돌리면 실패하는 회귀 검사
+        let bounceCycleCode = extractMethodBody("func runColdLaunchBounceCycle(")
+        let clearInCycleIdx = bounceCycleCode.range(of: "clearMagnificationOnButton(button)")?.lowerBound
+        let keyframeInCycleIdx = bounceCycleCode.range(of: "addBounceKeyframe(")?.lowerBound
+        check("0.8 회귀 잠금 1: 튐 주기(runColdLaunchBounceCycle)에서 키프레임 전 clearMagnificationOnButton 호출",
+              clearInCycleIdx != nil && keyframeInCycleIdx != nil && clearInCycleIdx! < keyframeInCycleIdx!)
+
+        let smartHideQueryCode = extractMethodBody("func querySmartHideOverlap(")
+        let smartRectIdx = smartHideQueryCode.range(of: "let dockRect = smartHideDockRect(")?.lowerBound
+        let smartOverlapIdx = smartHideQueryCode.range(of: "dockFrame: dockRect")?.lowerBound
+        check("0.8 회귀 잠금 2: querySmartHideOverlap() 에서 smartHideDockRect 결과를 겹침 판정에 전달",
+              smartRectIdx != nil && smartOverlapIdx != nil && smartRectIdx! < smartOverlapIdx!)
+
+        let setLoginErrCode = extractMethodBody("func setStartAtLoginError(")
+        let syncLoginCode = extractMethodBody("func syncStartAtLogin() {")
+        let toggleLoginCode = extractMethodBody("@objc func toggleStartAtLogin() {")
+        check("0.8 회귀 잠금 3: 로그인 자동 시작 실패 사유 저장·재로드 호출부 연결",
+              setLoginErrCode.contains("savePersistedStartAtLoginError(")
+              && syncLoginCode.contains("loadPersistedStartAtLoginError(")
+              && syncLoginCode.contains("setStartAtLoginError(error.localizedDescription)")
+              && toggleLoginCode.contains("setStartAtLoginError(error.localizedDescription)"))
+
+        let startDlCode = extractMethodBody("func startDownloadMonitoring(")
+        let recomputeDlCode = extractMethodBody("func recomputeDownloadProgress(")
+        let consumeCancelIdx = recomputeDlCode.range(of: "let cancelled = downloadCancelTracker.consumeCancelledForTransition(to: next)")?.lowerBound
+        let passCancelIdx = recomputeDlCode.range(of: "wasCancelled: cancelled")?.lowerBound
+        check("0.8 회귀 잠금 4: 다운로드 취소 기록 및 shouldBounceOnDownloadTransition 취소 여부 전달",
+              startDlCode.contains("downloadCancelTracker.recordItemFinished(wasCancelled: removed.progress.isCancelled)")
+              && consumeCancelIdx != nil && passCancelIdx != nil && consumeCancelIdx! < passCancelIdx!)
     }
 }
 

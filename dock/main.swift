@@ -672,7 +672,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var downloadIndicatorState: DownloadIndicatorState = .idle
     var downloadMonitorPermissionDenied = false
     var cachedDownloadsTempFileCount = 0
-    var sawCancelledDownload = false
+    var downloadCancelTracker = DownloadCancelTracker()
     let edgeSensorPanel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     let edgeSensorView = EdgeSensorView()
     var pointerGlobalMonitor: Any?
@@ -1751,20 +1751,16 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     // MARK: 로그인 시 자동 시작 (SMAppService.mainApp)
 
-    private var startAtLoginAttemptedKey: String { "docklab.startAtLoginAttempted" }
-    private var startAtLoginErrorKey: String { "docklab.startAtLoginLastError" }
+    private var startAtLoginAttemptedKey: String { startAtLoginAttemptedDefaultsKey }
 
     var canManageCurrentStartAtLogin: Bool {
         canManageStartAtLogin(bundlePath: Bundle.main.bundlePath, env: ProcessInfo.processInfo.environment)
     }
 
     func setStartAtLoginError(_ message: String?) {
-        startAtLoginLastError = message
-        if let message, !message.isEmpty {
-            UserDefaults.standard.set(message, forKey: startAtLoginErrorKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: startAtLoginErrorKey)
-        }
+        let normalized = (message?.isEmpty == true) ? nil : message
+        startAtLoginLastError = normalized
+        savePersistedStartAtLoginError(normalized, defaults: .standard)
     }
 
     func currentStartAtLoginStatus() -> StartAtLoginStatus {
@@ -1782,7 +1778,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let canManage = canManageCurrentStartAtLogin
         guard canManage else { return }
         if startAtLoginLastError == nil {
-            startAtLoginLastError = UserDefaults.standard.string(forKey: startAtLoginErrorKey)
+            startAtLoginLastError = loadPersistedStartAtLoginError(defaults: .standard)
         }
         let status = currentStartAtLoginStatus()
         if status == .enabled {
@@ -1901,9 +1897,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             return { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    if let removed = self.trackedDownloadProgresses.removeValue(forKey: key),
-                       removed.progress.isCancelled {
-                        self.sawCancelledDownload = true
+                    if let removed = self.trackedDownloadProgresses.removeValue(forKey: key) {
+                        self.downloadCancelTracker.recordItemFinished(wasCancelled: removed.progress.isCancelled)
                     }
                     self.recomputeDownloadProgress(rescanTempFiles: false)
                 }
@@ -1938,7 +1933,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         downloadsDirWatchSource = nil
         monitoredDownloadsURL = nil
         cachedDownloadsTempFileCount = 0
-        sawCancelledDownload = false
+        downloadCancelTracker.reset()
         downloadIndicatorState = .idle
         downloadsStackButton?.setDownloadProgress(.idle, reduceMotion: currentMotion.reduceMotion)
     }
@@ -1968,8 +1963,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let prev = downloadIndicatorState
         downloadIndicatorState = next
         downloadsStackButton?.setDownloadProgress(next, reduceMotion: currentMotion.reduceMotion)
-        let cancelled = (next == .idle) ? sawCancelledDownload : false
-        if next == .idle { sawCancelledDownload = false }
+        let cancelled = downloadCancelTracker.consumeCancelledForTransition(to: next)
         if shouldBounceOnDownloadTransition(from: prev, to: next, reduceMotion: currentMotion.reduceMotion, wasCancelled: cancelled),
            let btn = downloadsStackButton {
             playLaunchBounce(on: btn, alreadyRunning: true)
