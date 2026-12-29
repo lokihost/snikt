@@ -1319,30 +1319,40 @@ enum LaunchBounceStep: Equatable, Sendable {
     case stopImmediately
 }
 
-/// 안 켜진 앱 실행 튐 반복 판정: 실패·동작 줄이기면 즉시 중단, 상한(8초) 또는 최소 1회 후 실행 완료면 중단.
+/// 안 켜진 앱 실행 튐 반복 판정:
+/// - 동작 줄이기이거나 대상 타일이 완전히 사라졌으면(고정 해제 등) 즉시 중단.
+/// - 상한(8초) 또는 최소 1회 후 실행 완료면 중단.
+/// - 블록 교체로 기존 버튼이 바뀌었더라도 대체 타일이 있으면(hasTargetTile == true) 이어서 튄다.
 func nextLaunchBounceStep(completedCycles: Int,
                           elapsed: TimeInterval,
                           isFinishedLaunching: Bool,
-                          didFail: Bool,
+                          hasTargetTile: Bool = true,
                           reduceMotion: Bool = false,
                           maxDuration: TimeInterval = launchBounceMaxDuration) -> LaunchBounceStep {
-    if didFail || reduceMotion { return .stopImmediately }
+    if reduceMotion || !hasTargetTile { return .stopImmediately }
     if elapsed >= maxDuration { return .stopAfterCurrentCycle }
     if completedCycles >= 1 && isFinishedLaunching { return .stopAfterCurrentCycle }
     return .keepBouncing
 }
 
-/// Dock 위치별 화면 안쪽 여유 공간(실행 튐·확대가 패널 밖으로 잘리지 않도록 확보).
+/// 튀는 중인 타일은 패널 밖 잘림을 막기 위해 확대를 1.0배로 푼다.
+func effectiveMagnificationScale(baseScale: CGFloat, isBouncing: Bool) -> CGFloat {
+    isBouncing ? 1.0 : baseScale
+}
+
+/// Dock 위치별 패널 여유 공간(실행 튐·확대가 패널 밖으로 잘리지 않도록 확보).
+/// 상단 배치에서 확대가 켜진 경우 위쪽 확대분(0.48배)도 유지한다.
 func barHeadroomInsets(iconSize: CGFloat,
                        position: DockPosition,
                        magnification: Bool,
                        reduceMotion: Bool) -> NSEdgeInsets {
     guard !reduceMotion else { return NSEdgeInsetsZero }
     let inward = (iconSize * launchBounceHeightRatio).rounded(.up)
+    let magTop: CGFloat = magnification ? (iconSize * 0.48).rounded(.up) : 0
     let side: CGFloat = magnification ? (iconSize * 0.25).rounded(.up) : 0
     return switch position {
     case .bottom: NSEdgeInsets(top: inward, left: side, bottom: 0, right: side)
-    case .top: NSEdgeInsets(top: 0, left: side, bottom: inward, right: side)
+    case .top: NSEdgeInsets(top: magTop, left: side, bottom: inward, right: side)
     case .left: NSEdgeInsets(top: side, left: 0, bottom: side, right: inward)
     case .right: NSEdgeInsets(top: side, left: inward, bottom: side, right: 0)
     }
@@ -1723,7 +1733,7 @@ func drawerPageStripOriginX(currentPage: Int, pageCount: Int, pageWidth: CGFloat
     return -CGFloat(clamped) * pageWidth + drawerRubberBandOffset(dragOffset, currentPage: clamped, pageCount: pageCount, damping: damping)
 }
 
-/// 마우스 끌기 종료 시 거리·속도로 다음/이전/제자리 쪽을 결정한다(한 번에 최대 1쪽).
+/// 마우스 끌기 종료 시 거리·속도로 다음/이전/제자리 쪽을 결정한다(한 번에 최대 1쪽, 반대 방향 빠른 되튕김은 제자리).
 func drawerPageTurnTarget(currentPage: Int,
                           pageCount: Int,
                           translationX: CGFloat,
@@ -1734,13 +1744,24 @@ func drawerPageTurnTarget(currentPage: Int,
     guard pageCount > 1 else { return 0 }
     let distThreshold = min(140, max(60, pageWidth * 0.18))
     let velThreshold: CGFloat = 320
-    if translationX <= -distThreshold || (velocityX <= -velThreshold && translationX < -12) {
+    if translationX <= -distThreshold {
+        return velocityX >= velThreshold ? clamped : min(lastPage, clamped + 1)
+    }
+    if translationX >= distThreshold {
+        return velocityX <= -velThreshold ? clamped : max(0, clamped - 1)
+    }
+    if velocityX <= -velThreshold && translationX < -12 {
         return min(lastPage, clamped + 1)
     }
-    if translationX >= distThreshold || (velocityX >= velThreshold && translationX > 12) {
+    if velocityX >= velThreshold && translationX > 12 {
         return max(0, clamped - 1)
     }
     return clamped
+}
+
+enum DrawerScrollAxis: Equatable, Sendable {
+    case horizontal
+    case vertical
 }
 
 /// 가로·세로 스크롤 중 주된 축의 변화량을 고른다.
@@ -1748,24 +1769,41 @@ func drawerDominantScrollDelta(deltaX: CGFloat, deltaY: CGFloat) -> CGFloat {
     abs(deltaX) >= abs(deltaY) ? deltaX : deltaY
 }
 
-/// 트랙패드 두 손가락 스크롤 제스처 종료 시 쪽 판정(관성 이벤트 무시, 가로·세로 모두 인정, 1회 최대 1쪽).
+/// 제스처 초반에 주된 축을 한 번 정하고 끝날 때까지 유지한다.
+func lockedDrawerScrollAxis(current: DrawerScrollAxis?, deltaX: CGFloat, deltaY: CGFloat) -> DrawerScrollAxis? {
+    if let current { return current }
+    guard deltaX != 0 || deltaY != 0 else { return nil }
+    return abs(deltaX) >= abs(deltaY) ? .horizontal : .vertical
+}
+
+/// 잠긴 축 기준의 스크롤 변화량.
+func drawerScrollDelta(for axis: DrawerScrollAxis?, deltaX: CGFloat, deltaY: CGFloat) -> CGFloat {
+    switch axis {
+    case .horizontal: deltaX
+    case .vertical: deltaY
+    case nil: drawerDominantScrollDelta(deltaX: deltaX, deltaY: deltaY)
+    }
+}
+
+/// 트랙패드 두 손가락 스크롤 제스처 종료 시 쪽 판정(관성 이벤트 무시, 잠긴 축 유지, 1회 최대 1쪽).
 func drawerScrollTurnTarget(currentPage: Int,
                             pageCount: Int,
                             totalDeltaX: CGFloat,
                             totalDeltaY: CGFloat,
                             pageWidth: CGFloat,
-                            isMomentum: Bool) -> Int {
+                            isMomentum: Bool,
+                            lockedAxis: DrawerScrollAxis? = nil) -> Int {
     let lastPage = max(0, pageCount - 1)
     let clamped = min(max(0, currentPage), lastPage)
     guard !isMomentum, pageCount > 1 else { return clamped }
-    let primary = drawerDominantScrollDelta(deltaX: totalDeltaX, deltaY: totalDeltaY)
+    let primary = drawerScrollDelta(for: lockedAxis, deltaX: totalDeltaX, deltaY: totalDeltaY)
     let threshold = min(90, max(36, pageWidth * 0.08))
     if primary < -threshold { return min(lastPage, clamped + 1) }
     if primary > threshold { return max(0, clamped - 1) }
     return clamped
 }
 
-/// 마우스 휠(비연속 스크롤) 1회 입력의 쪽 이동량(-1, 0, +1).
+/// 마우스 휠(비연속 스크롤) 1회 입력의 쪽 이동량(-1, 0, +1). 비정밀 휠은 0이 아니면 1칸으로 본다.
 func drawerDiscreteWheelStep(deltaX: CGFloat,
                              deltaY: CGFloat,
                              hasPreciseDeltas: Bool,
@@ -1774,9 +1812,13 @@ func drawerDiscreteWheelStep(deltaX: CGFloat,
                              cooldown: TimeInterval = 0.25) -> Int {
     guard !isMomentum, elapsedSinceLastTurn >= cooldown else { return 0 }
     let primary = drawerDominantScrollDelta(deltaX: deltaX, deltaY: deltaY)
-    let minDelta: CGFloat = hasPreciseDeltas ? 12 : 0.5
-    if primary <= -minDelta { return 1 }
-    if primary >= minDelta { return -1 }
+    if hasPreciseDeltas {
+        if primary <= -12 { return 1 }
+        if primary >= 12 { return -1 }
+        return 0
+    }
+    if primary < 0 { return 1 }
+    if primary > 0 { return -1 }
     return 0
 }
 

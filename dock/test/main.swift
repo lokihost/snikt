@@ -1580,9 +1580,11 @@ do {
           && abs(drawerRubberBandOffset(-100, currentPage: 0, pageCount: 1) - (-28)) < 0.001
           && drawerPageStripOriginX(currentPage: 1, pageCount: 3, pageWidth: 1000, dragOffset: -120) == -1120)
 
-    check("서랍 마우스 끌기 거리·속도 판정(1회 최대 1쪽·미세 흔들림 제자리)",
+    check("서랍 마우스 끌기 거리·속도 판정(1회 최대 1쪽·미세 흔들림·반대 방향 빠른 되튕김 제자리)",
           drawerPageTurnTarget(currentPage: 0, pageCount: 3, translationX: -200, velocityX: 0, pageWidth: 1000) == 1
           && drawerPageTurnTarget(currentPage: 1, pageCount: 3, translationX: 200, velocityX: 0, pageWidth: 1000) == 0
+          && drawerPageTurnTarget(currentPage: 0, pageCount: 3, translationX: -200, velocityX: 900, pageWidth: 1000) == 0
+          && drawerPageTurnTarget(currentPage: 1, pageCount: 3, translationX: 200, velocityX: -900, pageWidth: 1000) == 1
           && drawerPageTurnTarget(currentPage: 1, pageCount: 3, translationX: -40, velocityX: -500, pageWidth: 1000) == 2
           && drawerPageTurnTarget(currentPage: 1, pageCount: 3, translationX: 40, velocityX: 500, pageWidth: 1000) == 0
           && drawerPageTurnTarget(currentPage: 1, pageCount: 3, translationX: -5, velocityX: -600, pageWidth: 1000) == 1
@@ -1590,41 +1592,60 @@ do {
           && drawerPageTurnTarget(currentPage: 2, pageCount: 3, translationX: -300, velocityX: -800, pageWidth: 1000) == 2
           && drawerPageTurnTarget(currentPage: 0, pageCount: 1, translationX: -300, velocityX: -800, pageWidth: 1000) == 0)
 
-    check("서랍 트랙패드 가로·세로 스크롤 1회 1쪽 및 관성 차단",
-          drawerScrollTurnTarget(currentPage: 0, pageCount: 3, totalDeltaX: -120, totalDeltaY: 10, pageWidth: 1000, isMomentum: false) == 1
+    // 리뷰 1 should 5 회귀: 대각선 쓸기 중 초반 잠긴 축 유지(-30,+28 -> -50,+52 에서 방향 반전 없음)
+    let locked1 = lockedDrawerScrollAxis(current: nil, deltaX: -30, deltaY: 28)
+    let locked2 = lockedDrawerScrollAxis(current: locked1, deltaX: -50, deltaY: 52)
+    check("서랍 트랙패드 가로·세로 스크롤 1회 1쪽·관성 차단·초반 주축 잠금",
+          locked1 == .horizontal
+          && locked2 == .horizontal
+          && drawerScrollDelta(for: locked2, deltaX: -50, deltaY: 52) == -50
+          && drawerScrollTurnTarget(currentPage: 0, pageCount: 3, totalDeltaX: -50, totalDeltaY: 52, pageWidth: 1000, isMomentum: false, lockedAxis: locked2) == 0
+          && drawerScrollTurnTarget(currentPage: 0, pageCount: 3, totalDeltaX: -100, totalDeltaY: 120, pageWidth: 1000, isMomentum: false, lockedAxis: locked2) == 1
+          && drawerScrollTurnTarget(currentPage: 0, pageCount: 3, totalDeltaX: -120, totalDeltaY: 10, pageWidth: 1000, isMomentum: false) == 1
           && drawerScrollTurnTarget(currentPage: 1, pageCount: 3, totalDeltaX: 120, totalDeltaY: -5, pageWidth: 1000, isMomentum: false) == 0
           && drawerScrollTurnTarget(currentPage: 0, pageCount: 3, totalDeltaX: 5, totalDeltaY: -120, pageWidth: 1000, isMomentum: false) == 1
           && drawerScrollTurnTarget(currentPage: 1, pageCount: 3, totalDeltaX: -5, totalDeltaY: 120, pageWidth: 1000, isMomentum: false) == 0
           && drawerScrollTurnTarget(currentPage: 0, pageCount: 3, totalDeltaX: -300, totalDeltaY: 0, pageWidth: 1000, isMomentum: true) == 0
           && drawerScrollTurnTarget(currentPage: 0, pageCount: 3, totalDeltaX: -30, totalDeltaY: 0, pageWidth: 1000, isMomentum: false) == 0)
 
-    check("서랍 마우스 휠(세로·가로)·관성 차단·연속 쿨다운",
-          drawerDiscreteWheelStep(deltaX: 0, deltaY: -1, hasPreciseDeltas: false, isMomentum: false, elapsedSinceLastTurn: 0.5) == 1
+    // 리뷰 1 should 4 회귀: 비정밀 휠의 작은 1칸(-0.1)도 1쪽 이동(0.25초 쿨다운 유지)
+    check("서랍 마우스 휠(비정밀 -0.1 포함)·관성 차단·연속 쿨다운",
+          drawerDiscreteWheelStep(deltaX: 0, deltaY: -0.1, hasPreciseDeltas: false, isMomentum: false, elapsedSinceLastTurn: 0.5) == 1
+          && drawerDiscreteWheelStep(deltaX: 0, deltaY: 0.1, hasPreciseDeltas: false, isMomentum: false, elapsedSinceLastTurn: 0.5) == -1
+          && drawerDiscreteWheelStep(deltaX: 0, deltaY: 0, hasPreciseDeltas: false, isMomentum: false, elapsedSinceLastTurn: 0.5) == 0
+          && drawerDiscreteWheelStep(deltaX: 0, deltaY: -1, hasPreciseDeltas: false, isMomentum: false, elapsedSinceLastTurn: 0.5) == 1
           && drawerDiscreteWheelStep(deltaX: 0, deltaY: 1, hasPreciseDeltas: false, isMomentum: false, elapsedSinceLastTurn: 0.5) == -1
           && drawerDiscreteWheelStep(deltaX: -20, deltaY: 0, hasPreciseDeltas: true, isMomentum: false, elapsedSinceLastTurn: 0.5) == 1
           && drawerDiscreteWheelStep(deltaX: -8, deltaY: 0, hasPreciseDeltas: true, isMomentum: false, elapsedSinceLastTurn: 0.5) == 0
           && drawerDiscreteWheelStep(deltaX: 0, deltaY: -3, hasPreciseDeltas: false, isMomentum: true, elapsedSinceLastTurn: 0.5) == 0
           && drawerDiscreteWheelStep(deltaX: 0, deltaY: -3, hasPreciseDeltas: false, isMomentum: false, elapsedSinceLastTurn: 0.1) == 0)
 
-    // 0.7 회귀 B: 안 켜진 앱 실행 튐 반복 조건(최소 1회·완료 정지·8초 상한·실패/동작줄이기 즉시 정지) 및 4방향 패널 여유 공간
-    check("콜드 실행 튐 반복 판정(최소 1회·완료 종료·8초 상한·실패 즉시 정지)",
-          nextLaunchBounceStep(completedCycles: 0, elapsed: 0.2, isFinishedLaunching: true, didFail: false) == .keepBouncing
-          && nextLaunchBounceStep(completedCycles: 1, elapsed: 0.6, isFinishedLaunching: true, didFail: false) == .stopAfterCurrentCycle
-          && nextLaunchBounceStep(completedCycles: 1, elapsed: 0.6, isFinishedLaunching: false, didFail: false) == .keepBouncing
-          && nextLaunchBounceStep(completedCycles: 5, elapsed: 7.9, isFinishedLaunching: false, didFail: false) == .keepBouncing
-          && nextLaunchBounceStep(completedCycles: 14, elapsed: 8.0, isFinishedLaunching: false, didFail: false) == .stopAfterCurrentCycle
-          && nextLaunchBounceStep(completedCycles: 0, elapsed: 0.1, isFinishedLaunching: false, didFail: true) == .stopImmediately
-          && nextLaunchBounceStep(completedCycles: 0, elapsed: 0.1, isFinishedLaunching: false, didFail: false, reduceMotion: true) == .stopImmediately)
+    // 리뷰 1 must 1·2 회귀: 타일 교체 후 재부착 이어가기·고정 해제 시 즉시 중단·튀는 중 확대 해제
+    check("콜드 실행 튐 반복 판정(최소 1회·완료 종료·8초 상한·타일 소실/동작줄이기 즉시 정지)",
+          nextLaunchBounceStep(completedCycles: 0, elapsed: 0.2, isFinishedLaunching: true, hasTargetTile: true) == .keepBouncing
+          && nextLaunchBounceStep(completedCycles: 1, elapsed: 0.6, isFinishedLaunching: true, hasTargetTile: true) == .stopAfterCurrentCycle
+          && nextLaunchBounceStep(completedCycles: 1, elapsed: 0.6, isFinishedLaunching: false, hasTargetTile: true) == .keepBouncing
+          && nextLaunchBounceStep(completedCycles: 5, elapsed: 7.9, isFinishedLaunching: false, hasTargetTile: true) == .keepBouncing
+          && nextLaunchBounceStep(completedCycles: 14, elapsed: 8.0, isFinishedLaunching: false, hasTargetTile: true) == .stopAfterCurrentCycle
+          && nextLaunchBounceStep(completedCycles: 1, elapsed: 0.5, isFinishedLaunching: false, hasTargetTile: false) == .stopImmediately
+          && nextLaunchBounceStep(completedCycles: 0, elapsed: 0.1, isFinishedLaunching: false, hasTargetTile: true, reduceMotion: true) == .stopImmediately
+          && effectiveMagnificationScale(baseScale: 1.45, isBouncing: true) == 1.0
+          && effectiveMagnificationScale(baseScale: 1.45, isBouncing: false) == 1.45)
 
+    // 리뷰 1 must 2·should 3 회귀: 4방향 패널 여유 공간(하단 확대 시 여유 불변, 상단 확대 시 위쪽 0.48배 유지)
     let bottomHeadroom = barHeadroomInsets(iconSize: 44, position: .bottom, magnification: false, reduceMotion: false)
     let topHeadroom = barHeadroomInsets(iconSize: 44, position: .top, magnification: false, reduceMotion: false)
+    let topMag32 = barHeadroomInsets(iconSize: 32, position: .top, magnification: true, reduceMotion: false)
+    let bottomMag32 = barHeadroomInsets(iconSize: 32, position: .bottom, magnification: true, reduceMotion: false)
     let leftHeadroom = barHeadroomInsets(iconSize: 44, position: .left, magnification: false, reduceMotion: false)
     let rightHeadroom = barHeadroomInsets(iconSize: 44, position: .right, magnification: false, reduceMotion: false)
     let magHeadroom = barHeadroomInsets(iconSize: 44, position: .bottom, magnification: true, reduceMotion: false)
     let reducedHeadroom = barHeadroomInsets(iconSize: 44, position: .bottom, magnification: true, reduceMotion: true)
-    check("4방향 실행 튐 패널 안쪽 여유 공간(잘림 방지) 및 동작 줄이기",
+    check("4방향 실행 튐·확대 패널 여유 공간(상단 확대 위쪽 여유 유지·하단 여유 불변·동작 줄이기)",
           bottomHeadroom.top == 22 && bottomHeadroom.bottom == 0 && bottomHeadroom.left == 0 && bottomHeadroom.right == 0
           && topHeadroom.bottom == 22 && topHeadroom.top == 0
+          && topMag32.top == 16 && topMag32.bottom == 16 && topMag32.left == 8 && topMag32.right == 8
+          && bottomMag32.top == 16 && bottomMag32.bottom == 0
           && leftHeadroom.right == 22 && leftHeadroom.left == 0
           && rightHeadroom.left == 22 && rightHeadroom.right == 0
           && magHeadroom.top == 22 && magHeadroom.left == 11 && magHeadroom.right == 11

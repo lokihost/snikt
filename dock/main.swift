@@ -609,10 +609,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let token: Int
         let appID: String
         weak var button: BarButton?
+        let fallbackToDrawer: Bool
         let startedAt: TimeInterval
         var completedCycles: Int
         var finishedLaunching: Bool
-        var failed: Bool
     }
     var activeLaunchBounces: [String: ActiveLaunchBounce] = [:]
     var launchBounceTokenCounter = 0
@@ -1057,6 +1057,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         refreshStacksPlate()
         positionAuxiliaryPlates()
         layoutBar()
+        reattachActiveLaunchBouncesIfNeeded()
         refreshOpenFolderIfNeeded()
         refreshMinimizedWindows()
         refreshAppResources()
@@ -1577,7 +1578,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 guard let layer = btn.layer else { continue }
                 let rect = panel.convertToScreen(btn.convert(btn.bounds, to: nil))
                 let dist = isVertical ? (screenPoint.y - rect.midY) : (screenPoint.x - rect.midX)
-                let scale = magnifiedScale(distance: dist, radius: radius, maxScale: 1.45)
+                let baseScale = magnifiedScale(distance: dist, radius: radius, maxScale: 1.45)
+                let scale = effectiveMagnificationScale(baseScale: baseScale, isBouncing: isButtonBouncing(btn))
                 let cx = btn.bounds.midX
                 let cy: CGFloat = 0
                 var t = CATransform3DIdentity
@@ -1851,11 +1853,42 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         return nil
     }
 
+    func findFolderButtonContainingApp(_ bundleID: String) -> BarButton? {
+        var matchingLocations: [(blockIndex: Int, itemIndex: Int)] = []
+        for (blockIdx, block) in config.blocks.enumerated() where block.type == .apps {
+            for (itemIdx, item) in (block.apps ?? []).enumerated() {
+                if case .folder(let folder) = item, folder.apps.contains(bundleID) {
+                    matchingLocations.append((blockIdx, itemIdx))
+                }
+            }
+        }
+        guard !matchingLocations.isEmpty else { return nil }
+        for plate in blockPlates() {
+            for tile in plate.contentStack.arrangedSubviews {
+                if let btn = tileButton(for: tile), let loc = btn.folderLocation,
+                   matchingLocations.contains(where: { $0.blockIndex == loc.blockIndex && $0.itemIndex == loc.itemIndex }) {
+                    return btn
+                }
+            }
+        }
+        return nil
+    }
+
+    func findBounceTargetButton(for appID: String, fallbackToDrawer: Bool) -> BarButton? {
+        if let appBtn = findBarButtonForApp(appID) { return appBtn }
+        if let folderBtn = findFolderButtonContainingApp(appID) { return folderBtn }
+        if fallbackToDrawer, let drawerBtn = drawerBarButton, drawerBtn.superview != nil {
+            return drawerBtn
+        }
+        return nil
+    }
+
     func launchAppFromDrawer(bundleID: String, url: URL) {
         let wasRunning = isAppCurrentlyRunning(bundleID)
         appDrawer.close(animate: true)
-        if let barBtn = findBarButtonForApp(bundleID) ?? drawerBarButton {
-            playLaunchBounce(on: barBtn, alreadyRunning: wasRunning, appID: bundleID)
+        let directBtn = findBarButtonForApp(bundleID) ?? findFolderButtonContainingApp(bundleID)
+        if let barBtn = directBtn ?? drawerBarButton {
+            playLaunchBounce(on: barBtn, alreadyRunning: wasRunning, appID: bundleID, fallbackToDrawer: directBtn == nil)
         }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
             if let error {
@@ -3541,42 +3574,35 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         return app.isFinishedLaunching
     }
 
-    func stopLaunchBounce(for appID: String, immediate: Bool) {
-        guard let state = activeLaunchBounces.removeValue(forKey: appID) else { return }
-        if immediate, let button = state.button {
-            let targetView = button.tileView ?? button
-            targetView.layer?.removeAnimation(forKey: "launchBounce")
+    func isButtonBouncing(_ button: BarButton) -> Bool {
+        activeLaunchBounces.values.contains { $0.button === button }
+    }
+
+    func clearMagnificationOnButton(_ button: BarButton) {
+        button.wantsLayer = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        button.layer?.transform = CATransform3DIdentity
+        CATransaction.commit()
+    }
+
+    func restoreMagnificationAfterBounceIfNeeded() {
+        guard config.appearance.magnification,
+              !currentMotion.reduceMotion,
+              !isDragging, !isExternalDragging, !isBarAutoHidden else { return }
+        let pt = currentPointerLocation()
+        let barRect = visibleBarFrame.size == .zero ? panel.frame : visibleBarFrame
+        if barRect.insetBy(dx: -12, dy: -12).contains(pt) {
+            applyMagnification(at: pt)
         }
     }
 
-    func runColdLaunchBounceCycle(for appID: String, token: Int) {
-        guard let state = activeLaunchBounces[appID],
-              state.token == token,
-              let button = state.button,
-              button.superview != nil else {
-            activeLaunchBounces.removeValue(forKey: appID)
-            return
-        }
-        let duration = currentMotion.coldLaunchBounceDuration
-        guard duration > 0 else {
-            stopLaunchBounce(for: appID, immediate: true)
-            return
-        }
-        let targetView = button.tileView ?? button
-        targetView.wantsLayer = true
-        guard let layer = targetView.layer else {
-            activeLaunchBounces.removeValue(forKey: appID)
-            return
-        }
-        let iconH = max(24, button.bounds.height > 0 ? button.bounds.height : currentIconWidth())
-        let amplitude = (iconH * launchBounceHeightRatio).rounded()
-        let vec = inwardBounceVector(for: config.appearance.position, amplitude: amplitude, isFlipped: targetView.isFlipped)
-
+    func addBounceKeyframe(to layer: CALayer, vector: CGVector, duration: TimeInterval) {
         let anim = CAKeyframeAnimation(keyPath: "transform.translation")
         anim.duration = duration
         anim.values = [
             NSValue(size: .zero),
-            NSValue(size: NSSize(width: vec.dx, height: vec.dy)),
+            NSValue(size: NSSize(width: vector.dx, height: vector.dy)),
             NSValue(size: .zero),
         ]
         anim.keyTimes = [0.0, 0.45, 1.0]
@@ -3587,29 +3613,115 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         anim.isRemovedOnCompletion = true
         layer.removeAnimation(forKey: "launchBounce")
         layer.add(anim, forKey: "launchBounce")
+    }
+
+    func stopLaunchBounce(for appID: String, immediate: Bool) {
+        guard let state = activeLaunchBounces.removeValue(forKey: appID) else { return }
+        if immediate, let button = state.button {
+            let targetView = button.tileView ?? button
+            targetView.layer?.removeAnimation(forKey: "launchBounce")
+        }
+        restoreMagnificationAfterBounceIfNeeded()
+    }
+
+    func reattachActiveLaunchBouncesIfNeeded() {
+        guard !activeLaunchBounces.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let keys = Array(activeLaunchBounces.keys)
+        for appID in keys {
+            guard var state = activeLaunchBounces[appID] else { continue }
+            let resolved = findBounceTargetButton(for: appID, fallbackToDrawer: state.fallbackToDrawer)
+            if let existing = state.button, existing.superview != nil, existing === resolved {
+                continue
+            }
+            state.button?.tileView?.layer?.removeAnimation(forKey: "launchBounce")
+            let finished = state.finishedLaunching || isAppFinishedLaunching(appID)
+            let step = nextLaunchBounceStep(
+                completedCycles: state.completedCycles,
+                elapsed: now - state.startedAt,
+                isFinishedLaunching: finished,
+                hasTargetTile: resolved != nil,
+                reduceMotion: currentMotion.reduceMotion
+            )
+            if step == .keepBouncing, let newBtn = resolved {
+                launchBounceTokenCounter += 1
+                let newToken = launchBounceTokenCounter
+                state = ActiveLaunchBounce(
+                    token: newToken,
+                    appID: state.appID,
+                    button: newBtn,
+                    fallbackToDrawer: state.fallbackToDrawer,
+                    startedAt: state.startedAt,
+                    completedCycles: state.completedCycles,
+                    finishedLaunching: finished
+                )
+                activeLaunchBounces[appID] = state
+                runColdLaunchBounceCycle(for: appID, token: newToken)
+            } else {
+                stopLaunchBounce(for: appID, immediate: true)
+            }
+        }
+    }
+
+    func runColdLaunchBounceCycle(for appID: String, token: Int) {
+        guard var state = activeLaunchBounces[appID], state.token == token else { return }
+        let resolvedButton: BarButton? = {
+            if let existing = state.button, existing.superview != nil { return existing }
+            return findBounceTargetButton(for: appID, fallbackToDrawer: state.fallbackToDrawer)
+        }()
+        guard let button = resolvedButton else {
+            stopLaunchBounce(for: appID, immediate: true)
+            return
+        }
+        if state.button !== button {
+            state.button = button
+            activeLaunchBounces[appID] = state
+        }
+        let duration = currentMotion.coldLaunchBounceDuration
+        guard duration > 0 else {
+            stopLaunchBounce(for: appID, immediate: true)
+            return
+        }
+        clearMagnificationOnButton(button)
+        let targetView = button.tileView ?? button
+        targetView.wantsLayer = true
+        guard let layer = targetView.layer else {
+            stopLaunchBounce(for: appID, immediate: true)
+            return
+        }
+        let iconH = max(24, button.bounds.height > 0 ? button.bounds.height : currentIconWidth())
+        let amplitude = (iconH * launchBounceHeightRatio).rounded()
+        let vec = inwardBounceVector(for: config.appearance.position, amplitude: amplitude, isFlipped: targetView.isFlipped)
+        addBounceKeyframe(to: layer, vector: vec, duration: duration)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
             guard let self, var current = self.activeLaunchBounces[appID], current.token == token else { return }
             current.completedCycles += 1
             let elapsed = ProcessInfo.processInfo.systemUptime - current.startedAt
             let finished = current.finishedLaunching || self.isAppFinishedLaunching(appID)
+            let targetBtn: BarButton? = {
+                if let existing = current.button, existing.superview != nil { return existing }
+                return self.findBounceTargetButton(for: appID, fallbackToDrawer: current.fallbackToDrawer)
+            }()
+            current.button = targetBtn
             self.activeLaunchBounces[appID] = current
             switch nextLaunchBounceStep(completedCycles: current.completedCycles,
                                         elapsed: elapsed,
                                         isFinishedLaunching: finished,
-                                        didFail: current.failed,
+                                        hasTargetTile: targetBtn != nil,
                                         reduceMotion: self.currentMotion.reduceMotion) {
             case .keepBouncing:
                 self.runColdLaunchBounceCycle(for: appID, token: token)
             case .stopAfterCurrentCycle:
                 self.activeLaunchBounces.removeValue(forKey: appID)
+                self.restoreMagnificationAfterBounceIfNeeded()
             case .stopImmediately:
                 self.stopLaunchBounce(for: appID, immediate: true)
             }
         }
     }
 
-    func playLaunchBounce(on button: BarButton, alreadyRunning: Bool, appID: String? = nil) {
+    func playLaunchBounce(on button: BarButton, alreadyRunning: Bool, appID: String? = nil, fallbackToDrawer: Bool = false) {
         let motion = currentMotion
         if !alreadyRunning {
             guard motion.coldLaunchBounceDuration > 0 else { return }
@@ -3620,10 +3732,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 token: token,
                 appID: bounceKey,
                 button: button,
+                fallbackToDrawer: fallbackToDrawer,
                 startedAt: ProcessInfo.processInfo.systemUptime,
                 completedCycles: 0,
-                finishedLaunching: false,
-                failed: false
+                finishedLaunching: false
             )
             runColdLaunchBounceCycle(for: bounceKey, token: token)
             return
@@ -3637,22 +3749,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let iconW = max(24, button.bounds.width > 0 ? button.bounds.width : currentIconWidth())
         let amplitude = (iconW * 0.16).rounded()
         let vec = inwardBounceVector(for: config.appearance.position, amplitude: amplitude, isFlipped: targetView.isFlipped)
-
-        let anim = CAKeyframeAnimation(keyPath: "transform.translation")
-        anim.duration = duration
-        anim.values = [
-            NSValue(size: .zero),
-            NSValue(size: NSSize(width: vec.dx, height: vec.dy)),
-            NSValue(size: .zero),
-        ]
-        anim.keyTimes = [0.0, 0.45, 1.0]
-        anim.timingFunctions = [
-            CAMediaTimingFunction(name: .easeOut),
-            CAMediaTimingFunction(name: .easeIn),
-        ]
-        anim.isRemovedOnCompletion = true
-        layer.removeAnimation(forKey: "launchBounce")
-        layer.add(anim, forKey: "launchBounce")
+        addBounceKeyframe(to: layer, vector: vec, duration: duration)
     }
 
     func launchApp(_ sender: BarButton, completion: (@MainActor () -> Void)? = nil) {
@@ -4707,6 +4804,7 @@ final class DrawerSearchIconView: NSView {
     weak var highlightedTileButton: BarButton?
     var swipeAccumulatedX: CGFloat = 0
     var swipeAccumulatedY: CGFloat = 0
+    var lockedSwipeAxis: DrawerScrollAxis?
     var isTrackpadSwiping = false
     var lastDiscreteWheelTime: TimeInterval = 0
 
@@ -5191,12 +5289,18 @@ final class DrawerSearchIconView: NSView {
             if event.phase == .began {
                 swipeAccumulatedX = 0
                 swipeAccumulatedY = 0
+                lockedSwipeAxis = nil
                 isTrackpadSwiping = true
             }
             guard isTrackpadSwiping else { return }
             swipeAccumulatedX += event.scrollingDeltaX
             swipeAccumulatedY += event.scrollingDeltaY
-            let primary = drawerDominantScrollDelta(deltaX: swipeAccumulatedX, deltaY: swipeAccumulatedY)
+            lockedSwipeAxis = lockedDrawerScrollAxis(current: lockedSwipeAxis,
+                                                     deltaX: swipeAccumulatedX,
+                                                     deltaY: swipeAccumulatedY)
+            let primary = drawerScrollDelta(for: lockedSwipeAxis,
+                                            deltaX: swipeAccumulatedX,
+                                            deltaY: swipeAccumulatedY)
             strip.frame.origin.x = drawerPageStripOriginX(
                 currentPage: currentPage,
                 pageCount: pageCount,
@@ -5213,11 +5317,13 @@ final class DrawerSearchIconView: NSView {
                     totalDeltaX: swipeAccumulatedX,
                     totalDeltaY: swipeAccumulatedY,
                     pageWidth: vw,
-                    isMomentum: false
+                    isMomentum: false,
+                    lockedAxis: lockedSwipeAxis
                 )
                 : currentPage
             swipeAccumulatedX = 0
             swipeAccumulatedY = 0
+            lockedSwipeAxis = nil
             setPage(nextPage, animated: true)
         } else if event.phase == [] {
             let now = ProcessInfo.processInfo.systemUptime
