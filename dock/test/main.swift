@@ -1094,6 +1094,7 @@ do {
           && matchProcessToApp(pid: 402, path: pathMap[402]!, appRoots: roots, parentMap: parentMap, pathMap: pathMap) == "com.apple.iphonesimulator"
           && matchProcessToApp(pid: 300, path: pathMap[300]!, appRoots: roots, parentMap: parentMap, pathMap: pathMap) == nil
           && shouldSkipResourceSample(now: 10.5, lastSample: 10.0) == true
+          && shouldSkipResourceSample(now: 10.0 + resourceFollowUpDelay, lastSample: 10.0) == false
           && shouldSkipResourceSample(now: 12.0, lastSample: 10.0) == false
           && shouldSkipResourceSample(now: 10.0, lastSample: nil) == false)
 

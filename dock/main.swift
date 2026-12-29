@@ -610,7 +610,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         installPointerMonitors()
         refreshMinimizedWindows()
         refreshAppResources()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + resourceFollowUpDelay) { [weak self] in
             self?.refreshAppResources()
         }
         panel.orderFrontRegardless()
@@ -1248,10 +1248,13 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 panel.alphaValue = 1
                 performLayoutBar(animatedDuration: 0)
             }
-            // 자동 가리기에서 복귀 시 숨어 있던 구간을 평균내지 않도록 기준을 초기화하고 즉시 재수집한다.
+            // 자동 가리기에서 복귀 시 숨어 있던 구간을 평균내지 않도록 기준을 초기화하고 즉시 재수집 + 1.6초 뒤 CPU 차분 확정.
             let sampler = resourceSampler
             resourceQueue.async { sampler.resetBaseline() }
             pollAppResources(force: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + resourceFollowUpDelay) { [weak self] in
+                self?.refreshAppResources()
+            }
         }
     }
 
