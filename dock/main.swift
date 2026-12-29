@@ -579,6 +579,7 @@ final class CircularGaugeView: NSView {
             let img = baseImg.withSymbolConfiguration(cfg) ?? baseImg
             let sz = img.size
             let dst = NSRect(x: center.x - sz.width / 2, y: center.y - sz.height / 2, width: sz.width, height: sz.height)
+            ResourceVisualStyle.makeThinShadow().set()
             img.draw(in: dst)
         }
     }
@@ -6368,6 +6369,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
                 .applying(.init(hierarchicalColor: ResourceVisualStyle.normalColor))
             btn.image = base.withSymbolConfiguration(cfg) ?? base
+            btn.shadow = ResourceVisualStyle.makeThinShadow()
         }
         btn.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -6392,6 +6394,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 .applying(.init(hierarchicalColor: ResourceVisualStyle.normalColor))
             let iv = NSImageView(image: base.withSymbolConfiguration(cfg) ?? base)
             iv.translatesAutoresizingMaskIntoConstraints = false
+            iv.shadow = ResourceVisualStyle.makeThinShadow()
             box.addSubview(iv)
             NSLayoutConstraint.activate([
                 iv.centerXAnchor.constraint(equalTo: box.centerXAnchor),
@@ -6602,11 +6605,13 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
         let badgeSize: CGFloat = isVertical ? 24 : min(34, max(24, innerCrossLen - 4))
         let compactCross = !isVertical && innerCrossLen < 38
-        let badge = NSView()
+        let badge = NSBox()  // 레이어 cgColor 와 달리 fillColor 는 외형 전환을 따른다
+        badge.boxType = .custom
+        badge.borderWidth = 0
+        badge.contentViewMargins = .zero
         badge.translatesAutoresizingMaskIntoConstraints = false
-        badge.wantsLayer = true
-        badge.layer?.cornerRadius = (badgeSize * 0.28).rounded()
-        badge.layer?.backgroundColor = ResourceVisualStyle.trackColor.withAlphaComponent(0.12).cgColor
+        badge.cornerRadius = (badgeSize * 0.28).rounded()
+        badge.fillColor = ResourceVisualStyle.trackColor.withAlphaComponent(0.12)
         NSLayoutConstraint.activate([
             badge.widthAnchor.constraint(equalToConstant: badgeSize),
             badge.heightAnchor.constraint(equalToConstant: badgeSize),

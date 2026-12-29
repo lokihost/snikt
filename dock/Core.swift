@@ -2917,12 +2917,21 @@ func resourceAlertLevel(for pct: Double?) -> ResourceAlertLevel {
     return .normal
 }
 
-/// 바탕 상자 없이 유리 판(밝은·어두운 배경 모두, opacity 0.2 포함) 위에서 3:1 이상 대비를 내는 색·얇은 그림자.
+/// 바탕 상자 없이 유리 판 위에 바로 놓는 색·halo. 시스템 외형을 따라 그릴 때마다 다시 고른다
+/// (라이트: 짙은 글자 + 흰 halo, 다크: 밝은 글자 + 검은 halo).
 enum ResourceVisualStyle {
-    static var normalColor: NSColor { NSColor(srgbRed: 0.50, green: 0.525, blue: 0.575, alpha: 0.97) }
-    static var warningColor: NSColor { NSColor(srgbRed: 0.87, green: 0.43, blue: 0.04, alpha: 0.98) }
-    static var criticalColor: NSColor { NSColor(srgbRed: 0.88, green: 0.19, blue: 0.19, alpha: 0.98) }
-    static var trackColor: NSColor { NSColor(srgbRed: 0.52, green: 0.54, blue: 0.58, alpha: 0.32) }
+    private static func adaptive(light: (CGFloat, CGFloat, CGFloat, CGFloat), dark: (CGFloat, CGFloat, CGFloat, CGFloat)) -> NSColor {
+        NSColor(name: nil) { appearance in
+            let c = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+            return NSColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: c.3)
+        }
+    }
+
+    static var normalColor: NSColor { adaptive(light: (0.11, 0.12, 0.14, 1), dark: (0.95, 0.96, 0.97, 1)) }
+    static var warningColor: NSColor { adaptive(light: (0.66, 0.30, 0.00, 1), dark: (1.00, 0.66, 0.26, 1)) }
+    static var criticalColor: NSColor { adaptive(light: (0.75, 0.08, 0.10, 1), dark: (1.00, 0.50, 0.46, 1)) }
+    static var trackColor: NSColor { adaptive(light: (0.11, 0.12, 0.14, 0.22), dark: (0.95, 0.96, 0.97, 0.28)) }
+    static var haloColor: NSColor { adaptive(light: (1, 1, 1, 0.9), dark: (0, 0, 0, 0.8)) }
 
     static func color(for pct: Double?) -> NSColor {
         switch resourceAlertLevel(for: pct) {
@@ -2934,9 +2943,9 @@ enum ResourceVisualStyle {
 
     static func makeThinShadow() -> NSShadow {
         let s = NSShadow()
-        s.shadowOffset = NSSize(width: 0, height: -0.5)
-        s.shadowBlurRadius = 0.9
-        s.shadowColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.30)
+        s.shadowOffset = .zero  // 글자 둘레에 고르게 번지는 halo
+        s.shadowBlurRadius = 2
+        s.shadowColor = haloColor
         return s
     }
 }

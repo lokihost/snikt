@@ -2538,14 +2538,14 @@ do {
     check("0.9 설정 창: resourceStyle 격리 defaults 저장·재조회 및 환경변수 우선순위",
           defaultRes == .number && savedGauge == .gauge && envOverridden == .hybrid)
 
-    // 14. VERSION 0.10.1 및 README 갱신 확인
+    // 14. VERSION 0.10.2 및 README 갱신 확인
     let dockDirURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
     let versionText = (try? String(contentsOf: dockDirURL.appending(path: "VERSION"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
     let readmeText = (try? String(contentsOf: dockDirURL.appending(path: "README.md"), encoding: .utf8)) ?? ""
-    check("0.10.1 버전·문서: VERSION=0.10.1 및 README Snikt 이름·경로·막대 자동 숨김·손쉬운 사용 권한 안내 반영",
-          versionText == "0.10.1"
+    check("0.10.2 버전·문서: VERSION=0.10.2 및 README Snikt 이름·경로·막대 자동 숨김·손쉬운 사용 권한 안내 반영",
+          versionText == "0.10.2"
           && readmeText.contains("# Snikt")
           && readmeText.contains("Snikt.app")
           && !readmeText.contains("별도 설정 창은 없습니다")
@@ -3121,14 +3121,14 @@ do {
     }
     let iconsDirURL = dockDirURL.deletingLastPathComponent().appending(path: "assets/icons")
     let fm = FileManager.default
-    check("0.10.1 Snikt Info.plist 및 아이콘: 표시 이름·번들 ID·실행 파일·아이콘·버전",
+    check("0.10.2 Snikt Info.plist 및 아이콘: 표시 이름·번들 ID·실행 파일·아이콘·버전",
           (plistDict["CFBundleName"] as? String) == "Snikt"
           && (plistDict["CFBundleDisplayName"] as? String) == "Snikt"
           && (plistDict["CFBundleIdentifier"] as? String) == "lab.docklab"
           && (plistDict["CFBundleExecutable"] as? String) == "DockLab"
           && (plistDict["CFBundleIconFile"] as? String) == "Snikt"
-          && (plistDict["CFBundleShortVersionString"] as? String) == "0.10.1"
-          && (plistDict["CFBundleVersion"] as? String) == "0.10.1"
+          && (plistDict["CFBundleShortVersionString"] as? String) == "0.10.2"
+          && (plistDict["CFBundleVersion"] as? String) == "0.10.2"
           && buildSh.contains("Snikt.app")
           && buildSh.contains("Snikt.icns")
           && fm.fileExists(atPath: iconsDirURL.appending(path: "Snikt.icns").path)
@@ -3182,29 +3182,67 @@ do {
           }
           && mainSrc.components(separatedBy: "ResourceVisualStyle.trackColor.set").count == 3)
 
-    // 합성한 색의 WCAG 대비. 날짜 칸은 옅은 바탕까지 겹쳐서 잰다.
-    func rgb(_ color: NSColor, over base: [CGFloat]) -> [CGFloat] {
-        guard let c = color.usingColorSpace(.sRGB) else { return base }
-        return zip([c.redComponent, c.greenComponent, c.blueComponent], base).map { $0 * c.alphaComponent + $1 * (1 - c.alphaComponent) }
+    // 합성한 색의 WCAG 대비. 날짜 칸은 옅은 바탕까지 겹쳐서 잰다. 색은 지정한 외형에서 풀어 읽는다.
+    func rgba(_ color: NSColor, _ name: NSAppearance.Name) -> [CGFloat] {
+        var out: [CGFloat] = []
+        NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
+            if let c = color.usingColorSpace(.sRGB) { out = [c.redComponent, c.greenComponent, c.blueComponent, c.alphaComponent] }
+        }
+        return out
+    }
+    func over(_ c: [CGFloat], _ base: [CGFloat]) -> [CGFloat] {
+        guard c.count == 4 else { return base }
+        return (0..<3).map { c[$0] * c[3] + base[$0] * (1 - c[3]) }
     }
     func luminance(_ c: [CGFloat]) -> CGFloat {
         let l = c.map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
         return 0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2]
     }
-    func contrast(_ color: NSColor, on base: [CGFloat]) -> CGFloat {
-        let a = luminance(rgb(color, over: base)), b = luminance(base)
-        return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+    func contrast(_ a: [CGFloat], _ b: [CGFloat]) -> CGFloat {
+        let x = luminance(a), y = luminance(b)
+        return (max(x, y) + 0.05) / (min(x, y) + 0.05)
     }
+    let looks: [(name: NSAppearance.Name, base: [CGFloat])] = [(.aqua, [1, 1, 1]), (.darkAqua, [0, 0, 0])]
+    let textColors = [ResourceVisualStyle.normalColor, ResourceVisualStyle.warningColor, ResourceVisualStyle.criticalColor]
     let dateBadge = ResourceVisualStyle.trackColor.withAlphaComponent(0.12)
-    check("0.10.1 판 없는 글자·날짜 칸: 흰·검은 바탕 모두 대비 3:1 이상",
-          [[1, 1, 1], [0, 0, 0]].allSatisfy { (base: [CGFloat]) in
-              let badge = rgb(dateBadge, over: base)
-              return contrast(ResourceVisualStyle.normalColor, on: base) >= 3
-                  && contrast(ResourceVisualStyle.normalColor, on: badge) >= 3
-                  && contrast(ResourceVisualStyle.criticalColor, on: badge) >= 3
+    check("0.10.2 판 없는 글자·날짜 칸: 라이트(흰 바탕)·다크(검은 바탕) 모두 대비 4.5:1 이상",
+          looks.allSatisfy { look in
+              let badge = over(rgba(dateBadge, look.name), look.base)
+              let reads = { (color: NSColor, base: [CGFloat]) in contrast(over(rgba(color, look.name), base), base) >= 4.5 }
+              return textColors.allSatisfy { reads($0, look.base) }
+                  && reads(ResourceVisualStyle.normalColor, badge) && reads(ResourceVisualStyle.criticalColor, badge)
           }
-          && barTextBodies[5].contains("ResourceVisualStyle.trackColor.withAlphaComponent(0.12)")
           && barTextBodies[5].contains("color: ResourceVisualStyle.criticalColor"))
+    check("0.10.2 halo: 글자와 반대 밝기(라이트는 흰색·다크는 검은색)로 둘레에 고르게 깔림",
+          looks.allSatisfy { look in
+              let halo = rgba(ResourceVisualStyle.makeThinShadow().shadowColor ?? .clear, look.name)
+              return halo.count == 4 && halo[3] >= 0.5 && Array(halo.prefix(3)) == look.base
+          }
+          && ResourceVisualStyle.makeThinShadow().shadowOffset == .zero)
+    check("0.10.2 외형 따름: 글자·경고·위험·빈 구간·날짜 칸·halo 색이 외형마다 다르고 레이어에 굳히지 않음",
+          (textColors + [ResourceVisualStyle.trackColor, dateBadge, ResourceVisualStyle.haloColor]).allSatisfy {
+              rgba($0, .aqua) != rgba($0, .darkAqua)
+          }
+          && barTextBodies[5].contains("badge.fillColor = ResourceVisualStyle.trackColor.withAlphaComponent(0.12)")
+          && barTextBodies.allSatisfy { !$0.contains(".cgColor") })
+
+    // 같은 뷰를 둔 채 외형만 바꿔 실제로 다시 그린 색이 따라오는지 본다(CPU 40% 막대의 채움).
+    let gaugeWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 60, height: 12), styleMask: [.borderless], backing: .buffered, defer: true)
+    let gaugeView = ResourceGaugeView(frame: NSRect(x: 0, y: 0, width: 60, height: 12))
+    gaugeView.usage = AppResourceUsage(cpuPct: 40, ramPct: 40)
+    gaugeWindow.contentView = gaugeView
+    func drawnFillLuminance(_ name: NSAppearance.Name) -> CGFloat? {
+        gaugeWindow.appearance = NSAppearance(named: name)
+        guard let rep = gaugeView.bitmapImageRepForCachingDisplay(in: gaugeView.bounds) else { return nil }
+        gaugeView.cacheDisplay(in: gaugeView.bounds, to: rep)
+        let scale = CGFloat(rep.pixelsWide) / gaugeView.bounds.width
+        let x = ((gaugeView.bounds.width - gaugeView.barWidth) / 2).rounded() + 4  // CPU 막대 왼쪽 안
+        guard let c = rep.colorAt(x: Int(x * scale), y: Int(4 * scale))?.usingColorSpace(.sRGB) else { return nil }
+        return luminance([c.redComponent, c.greenComponent, c.blueComponent])
+    }
+    let drawn = [drawnFillLuminance(.aqua), drawnFillLuminance(.darkAqua), drawnFillLuminance(.aqua)]
+    check("0.10.2 외형 전환: 같은 게이지 뷰가 라이트에서 짙게·다크에서 밝게·다시 짙게 그려짐",
+          drawn.allSatisfy { $0 != nil } && drawn[0]! < 0.1 && drawn[1]! > 0.7 && drawn[2]! < 0.1)
 } catch {
     check("0.9 위젯 검사 블록", false)
 }
