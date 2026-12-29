@@ -605,6 +605,18 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     let popover = NSPopover()
     var clickMonitor: Any?
 
+    struct ActiveLaunchBounce {
+        let token: Int
+        let appID: String
+        weak var button: BarButton?
+        let startedAt: TimeInterval
+        var completedCycles: Int
+        var finishedLaunching: Bool
+        var failed: Bool
+    }
+    var activeLaunchBounces: [String: ActiveLaunchBounce] = [:]
+    var launchBounceTokenCounter = 0
+
     var folderPanel: FolderPanel?
     var folderGlassView: NSGlassEffectView?
     var openFolderLocation: FolderLocation?
@@ -670,8 +682,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         applyConfigLoad(isStartup: true)
 
         let workspace = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.didLaunchApplicationNotification,
-                     NSWorkspace.didDeactivateApplicationNotification,
+        workspace.addObserver(self, selector: #selector(appLaunched(_:)), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
+        for name in [NSWorkspace.didDeactivateApplicationNotification,
                      NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification] {
             workspace.addObserver(self, selector: #selector(appsChanged), name: name, object: nil)
         }
@@ -871,7 +883,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let position = config.appearance.position
         let preferred = config.appearance.iconSize
         bar.orientation = position.isVertical ? .vertical : .horizontal
-        bar.alignment = position.isVertical ? .centerX : .bottom
+        bar.alignment = switch position {
+        case .bottom: .bottom
+        case .top: .top
+        case .left: .leading
+        case .right: .trailing
+        }
 
         let activeIcons = iconWidths.allObjects.filter { ($0.firstItem as? NSView)?.window != nil }
         let activeProviderIcons = providerIconWidths.allObjects.filter { ($0.firstItem as? NSView)?.window != nil }
@@ -896,10 +913,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             applyIconMetrics(effective)
         }
 
-        let hasMagHeadroom = (config.appearance.magnification && !currentMotion.reduceMotion)
-        let magTopPad: CGFloat = hasMagHeadroom ? (effective * 0.48).rounded(.up) : 0
-        let magSidePad: CGFloat = hasMagHeadroom ? (effective * 0.25).rounded(.up) : 0
-        bar.edgeInsets = NSEdgeInsets(top: magTopPad, left: magSidePad, bottom: 0, right: magSidePad)
+        bar.edgeInsets = barHeadroomInsets(iconSize: effective,
+                                           position: position,
+                                           magnification: config.appearance.magnification,
+                                           reduceMotion: currentMotion.reduceMotion)
 
         let size = bar.fittingSize
         let visibleOrigin = barOrigin(size: size, screen: screen.frame, visible: screen.visibleFrame,
@@ -949,6 +966,16 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
            app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             appDrawer.close(animate: true)
+        }
+        appsChanged()
+    }
+
+    @objc func appLaunched(_ notification: Notification) {
+        if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+            let id = app.bundleIdentifier ?? "pid:\(app.processIdentifier)"
+            if activeLaunchBounces[id] != nil {
+                activeLaunchBounces[id]?.finishedLaunching = true
+            }
         }
         appsChanged()
     }
@@ -1828,10 +1855,13 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let wasRunning = isAppCurrentlyRunning(bundleID)
         appDrawer.close(animate: true)
         if let barBtn = findBarButtonForApp(bundleID) ?? drawerBarButton {
-            playLaunchBounce(on: barBtn, alreadyRunning: wasRunning)
+            playLaunchBounce(on: barBtn, alreadyRunning: wasRunning, appID: bundleID)
         }
-        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
-            if let error { NSLog("앱을 열지 못함: %@", error.localizedDescription) }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
+            if let error {
+                NSLog("앱을 열지 못함: %@", error.localizedDescription)
+                DispatchQueue.main.async { self?.stopLaunchBounce(for: bundleID, immediate: true) }
+            }
         }
     }
 
@@ -2672,10 +2702,14 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             isExternalDragging = false
             finishDragWithoutEdit()
             if let targetBtn = barButton(at: point), let appFileURL = appURL(for: targetBtn.appID, fallback: targetBtn.url) {
-                NSWorkspace.shared.open(urls, withApplicationAt: appFileURL, configuration: NSWorkspace.OpenConfiguration()) { _, error in
-                    if let error { NSLog("앱으로 파일 열기 실패: %@", error.localizedDescription) }
+                let targetAppID = targetBtn.appID
+                NSWorkspace.shared.open(urls, withApplicationAt: appFileURL, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
+                    if let error {
+                        NSLog("앱으로 파일 열기 실패: %@", error.localizedDescription)
+                        DispatchQueue.main.async { self?.stopLaunchBounce(for: targetAppID, immediate: true) }
+                    }
                 }
-                playLaunchBounce(on: targetBtn, alreadyRunning: isAppCurrentlyRunning(targetBtn.appID))
+                playLaunchBounce(on: targetBtn, alreadyRunning: isAppCurrentlyRunning(targetAppID), appID: targetAppID)
                 return true
             }
             return false
@@ -3502,59 +3536,146 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
     }
 
-    func playLaunchBounce(on button: BarButton, alreadyRunning: Bool) {
+    func isAppFinishedLaunching(_ id: String) -> Bool {
+        guard let app = runningApp(for: id) else { return false }
+        return app.isFinishedLaunching
+    }
+
+    func stopLaunchBounce(for appID: String, immediate: Bool) {
+        guard let state = activeLaunchBounces.removeValue(forKey: appID) else { return }
+        if immediate, let button = state.button {
+            let targetView = button.tileView ?? button
+            targetView.layer?.removeAnimation(forKey: "launchBounce")
+        }
+    }
+
+    func runColdLaunchBounceCycle(for appID: String, token: Int) {
+        guard let state = activeLaunchBounces[appID],
+              state.token == token,
+              let button = state.button,
+              button.superview != nil else {
+            activeLaunchBounces.removeValue(forKey: appID)
+            return
+        }
+        let duration = currentMotion.coldLaunchBounceDuration
+        guard duration > 0 else {
+            stopLaunchBounce(for: appID, immediate: true)
+            return
+        }
+        let targetView = button.tileView ?? button
+        targetView.wantsLayer = true
+        guard let layer = targetView.layer else {
+            activeLaunchBounces.removeValue(forKey: appID)
+            return
+        }
+        let iconH = max(24, button.bounds.height > 0 ? button.bounds.height : currentIconWidth())
+        let amplitude = (iconH * launchBounceHeightRatio).rounded()
+        let vec = inwardBounceVector(for: config.appearance.position, amplitude: amplitude, isFlipped: targetView.isFlipped)
+
+        let anim = CAKeyframeAnimation(keyPath: "transform.translation")
+        anim.duration = duration
+        anim.values = [
+            NSValue(size: .zero),
+            NSValue(size: NSSize(width: vec.dx, height: vec.dy)),
+            NSValue(size: .zero),
+        ]
+        anim.keyTimes = [0.0, 0.45, 1.0]
+        anim.timingFunctions = [
+            CAMediaTimingFunction(name: .easeOut),
+            CAMediaTimingFunction(name: .easeIn),
+        ]
+        anim.isRemovedOnCompletion = true
+        layer.removeAnimation(forKey: "launchBounce")
+        layer.add(anim, forKey: "launchBounce")
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
+            guard let self, var current = self.activeLaunchBounces[appID], current.token == token else { return }
+            current.completedCycles += 1
+            let elapsed = ProcessInfo.processInfo.systemUptime - current.startedAt
+            let finished = current.finishedLaunching || self.isAppFinishedLaunching(appID)
+            self.activeLaunchBounces[appID] = current
+            switch nextLaunchBounceStep(completedCycles: current.completedCycles,
+                                        elapsed: elapsed,
+                                        isFinishedLaunching: finished,
+                                        didFail: current.failed,
+                                        reduceMotion: self.currentMotion.reduceMotion) {
+            case .keepBouncing:
+                self.runColdLaunchBounceCycle(for: appID, token: token)
+            case .stopAfterCurrentCycle:
+                self.activeLaunchBounces.removeValue(forKey: appID)
+            case .stopImmediately:
+                self.stopLaunchBounce(for: appID, immediate: true)
+            }
+        }
+    }
+
+    func playLaunchBounce(on button: BarButton, alreadyRunning: Bool, appID: String? = nil) {
         let motion = currentMotion
-        let duration = alreadyRunning ? motion.runningBounceDuration : motion.coldLaunchBounceDuration
+        if !alreadyRunning {
+            guard motion.coldLaunchBounceDuration > 0 else { return }
+            let bounceKey = appID ?? (button.appID.isEmpty ? "btn:\(ObjectIdentifier(button).hashValue)" : button.appID)
+            launchBounceTokenCounter += 1
+            let token = launchBounceTokenCounter
+            activeLaunchBounces[bounceKey] = ActiveLaunchBounce(
+                token: token,
+                appID: bounceKey,
+                button: button,
+                startedAt: ProcessInfo.processInfo.systemUptime,
+                completedCycles: 0,
+                finishedLaunching: false,
+                failed: false
+            )
+            runColdLaunchBounceCycle(for: bounceKey, token: token)
+            return
+        }
+
+        let duration = motion.runningBounceDuration
         guard duration > 0 else { return }
         let targetView = button.tileView ?? button
         targetView.wantsLayer = true
         guard let layer = targetView.layer else { return }
         let iconW = max(24, button.bounds.width > 0 ? button.bounds.width : currentIconWidth())
-        let amplitude = (iconW * (alreadyRunning ? 0.16 : 0.32)).rounded()
+        let amplitude = (iconW * 0.16).rounded()
         let vec = inwardBounceVector(for: config.appearance.position, amplitude: amplitude, isFlipped: targetView.isFlipped)
 
         let anim = CAKeyframeAnimation(keyPath: "transform.translation")
         anim.duration = duration
-        let easeOut = CAMediaTimingFunction(name: .easeOut)
-        let easeIn = CAMediaTimingFunction(name: .easeIn)
-        if alreadyRunning {
-            anim.values = [
-                NSValue(size: .zero),
-                NSValue(size: NSSize(width: vec.dx, height: vec.dy)),
-                NSValue(size: .zero),
-            ]
-            anim.keyTimes = [0.0, 0.45, 1.0]
-            anim.timingFunctions = [easeOut, easeIn]
-        } else {
-            anim.values = [
-                NSValue(size: .zero),
-                NSValue(size: NSSize(width: vec.dx, height: vec.dy)),
-                NSValue(size: .zero),
-                NSValue(size: NSSize(width: vec.dx * 0.45, height: vec.dy * 0.45)),
-                NSValue(size: .zero),
-            ]
-            anim.keyTimes = [0.0, 0.28, 0.56, 0.78, 1.0]
-            anim.timingFunctions = [easeOut, easeIn, easeOut, easeIn]
-        }
+        anim.values = [
+            NSValue(size: .zero),
+            NSValue(size: NSSize(width: vec.dx, height: vec.dy)),
+            NSValue(size: .zero),
+        ]
+        anim.keyTimes = [0.0, 0.45, 1.0]
+        anim.timingFunctions = [
+            CAMediaTimingFunction(name: .easeOut),
+            CAMediaTimingFunction(name: .easeIn),
+        ]
         anim.isRemovedOnCompletion = true
         layer.removeAnimation(forKey: "launchBounce")
         layer.add(anim, forKey: "launchBounce")
     }
 
     func launchApp(_ sender: BarButton, completion: (@MainActor () -> Void)? = nil) {
-        if let running = runningApp(for: sender.appID), running.isHidden {
+        let launchingID = sender.appID
+        if let running = runningApp(for: launchingID), running.isHidden {
             running.unhide()
             running.activate(options: [.activateAllWindows])
         }
         guard let url = sender.url else {
-            let activated = NSWorkspace.shared.runningApplications.first { "pid:\($0.processIdentifier)" == sender.appID }?.activate() ?? false
+            let activated = NSWorkspace.shared.runningApplications.first { "pid:\($0.processIdentifier)" == launchingID }?.activate() ?? false
+            if !activated {
+                stopLaunchBounce(for: launchingID, immediate: true)
+            }
             if shouldPerformPostOpenHide(hasAppURL: false, activatedFallbackPIDApp: activated, openErrorPresent: false) {
                 completion?()
             }
             return
         }
-        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
-            if let error { NSLog("앱을 열지 못함: %@", error.localizedDescription) }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
+            if let error {
+                NSLog("앱을 열지 못함: %@", error.localizedDescription)
+                DispatchQueue.main.async { self?.stopLaunchBounce(for: launchingID, immediate: true) }
+            }
             if shouldPerformPostOpenHide(hasAppURL: true, activatedFallbackPIDApp: false, openErrorPresent: error != nil),
                let completion {
                 DispatchQueue.main.async { completion() }
@@ -3567,10 +3688,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let wasRunning = isAppCurrentlyRunning(sender.appID)
         if let bounceAnchor {
             if !wasRunning {
-                playLaunchBounce(on: bounceAnchor, alreadyRunning: false)
+                playLaunchBounce(on: bounceAnchor, alreadyRunning: false, appID: sender.appID)
             }
         } else {
-            playLaunchBounce(on: sender, alreadyRunning: wasRunning)
+            playLaunchBounce(on: sender, alreadyRunning: wasRunning, appID: sender.appID)
         }
         launchApp(sender, completion: completion)
     }
@@ -4518,7 +4639,7 @@ final class DrawerPanel: NSPanel {
 }
 
 final class DrawerSurfaceView: NSView {
-    var onBackgroundClick: ((NSPoint) -> Void)?
+    var onBackgroundMouseDown: ((NSEvent, NSPoint) -> Void)?
     var onHorizontalScroll: ((NSEvent) -> Void)?
 
     override var isFlipped: Bool { true }
@@ -4526,7 +4647,7 @@ final class DrawerSurfaceView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let local = convert(event.locationInWindow, from: nil)
-        onBackgroundClick?(local)
+        onBackgroundMouseDown?(event, local)
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -4585,6 +4706,7 @@ final class DrawerSearchIconView: NSView {
     var pageTileButtons: [[BarButton]] = []
     weak var highlightedTileButton: BarButton?
     var swipeAccumulatedX: CGFloat = 0
+    var swipeAccumulatedY: CGFloat = 0
     var isTrackpadSwiping = false
     var lastDiscreteWheelTime: TimeInterval = 0
 
@@ -4744,8 +4866,8 @@ final class DrawerSearchIconView: NSView {
         dots.wantsLayer = true
         surface.addSubview(dots)
 
-        surface.onBackgroundClick = { [weak self] pt in
-            self?.handleBackgroundClick(at: pt)
+        surface.onBackgroundMouseDown = { [weak self] event, pt in
+            self?.handleBackgroundMouseDown(event, at: pt)
         }
         surface.onHorizontalScroll = { [weak self] event in
             self?.handleScrollWheel(event)
@@ -4864,6 +4986,73 @@ final class DrawerSearchIconView: NSView {
             return
         }
         close(animate: true)
+    }
+
+    func handleBackgroundMouseDown(_ event: NSEvent, at flippedPoint: NSPoint) {
+        if folderOverlayCard != nil {
+            handleBackgroundClick(at: flippedPoint)
+            return
+        }
+        if let pill = searchPillView, pill.frame.contains(flippedPoint) { return }
+        if let dots = dotsContainer, dots.frame.insetBy(dx: -12, dy: -12).contains(flippedPoint) { return }
+        trackPageDrag(startingAt: event) { [weak self] _ in
+            self?.handleBackgroundClick(at: flippedPoint)
+        }
+    }
+
+    func trackPageDrag(startingAt event: NSEvent, onShortClick: @escaping (NSEvent) -> Void) {
+        guard let win = window, let viewport = viewportView, let strip = pagesStripView else { return }
+        let vw = viewport.bounds.width
+        let startScreen = NSEvent.mouseLocation
+        let startX = event.locationInWindow.x
+        var lastX = startX
+        var lastTime = event.timestamp
+        var velocityX: CGFloat = 0
+        var didDrag = false
+
+        win.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { ev, stop in
+            guard let ev else { return }
+            switch ev.type {
+            case .leftMouseDragged:
+                let curX = ev.locationInWindow.x
+                if !didDrag {
+                    guard isDragStart(from: startScreen, to: NSEvent.mouseLocation) else { return }
+                    didDrag = true
+                }
+                let dt = ev.timestamp - lastTime
+                if dt > 0.001 {
+                    let instantV = (curX - lastX) / CGFloat(dt)
+                    velocityX = velocityX * 0.35 + instantV * 0.65
+                    lastX = curX
+                    lastTime = ev.timestamp
+                }
+                let dx = curX - startX
+                strip.frame.origin.x = drawerPageStripOriginX(
+                    currentPage: self.currentPage,
+                    pageCount: self.pageCount,
+                    pageWidth: vw,
+                    dragOffset: dx
+                )
+            case .leftMouseUp:
+                stop.pointee = true
+                if didDrag {
+                    if ev.timestamp - lastTime > 0.12 { velocityX = 0 }
+                    let dx = ev.locationInWindow.x - startX
+                    let target = drawerPageTurnTarget(
+                        currentPage: self.currentPage,
+                        pageCount: self.pageCount,
+                        translationX: dx,
+                        velocityX: velocityX,
+                        pageWidth: vw
+                    )
+                    self.setPage(target, animated: true)
+                } else {
+                    onShortClick(ev)
+                }
+            default:
+                break
+            }
+        }
     }
 
     func handleBackgroundClick(at flippedPoint: NSPoint) {
@@ -4993,7 +5182,7 @@ final class DrawerSearchIconView: NSView {
     }
 
     func handleScrollWheel(_ event: NSEvent) {
-        guard folderOverlayCard == nil, pageCount > 1,
+        guard folderOverlayCard == nil,
               let viewport = viewportView, let strip = pagesStripView else { return }
         let vw = viewport.bounds.width
         if event.momentumPhase != [] { return }
@@ -5001,31 +5190,58 @@ final class DrawerSearchIconView: NSView {
         if event.phase == .began || event.phase == .changed {
             if event.phase == .began {
                 swipeAccumulatedX = 0
+                swipeAccumulatedY = 0
                 isTrackpadSwiping = true
             }
             guard isTrackpadSwiping else { return }
             swipeAccumulatedX += event.scrollingDeltaX
-            var effectiveDelta = swipeAccumulatedX
-            if (currentPage == 0 && effectiveDelta > 0) || (currentPage == pageCount - 1 && effectiveDelta < 0) {
-                effectiveDelta *= 0.28
-            }
-            strip.frame.origin.x = -CGFloat(currentPage) * vw + effectiveDelta
+            swipeAccumulatedY += event.scrollingDeltaY
+            let primary = drawerDominantScrollDelta(deltaX: swipeAccumulatedX, deltaY: swipeAccumulatedY)
+            strip.frame.origin.x = drawerPageStripOriginX(
+                currentPage: currentPage,
+                pageCount: pageCount,
+                pageWidth: vw,
+                dragOffset: primary
+            )
         } else if event.phase == .ended || event.phase == .cancelled {
             guard isTrackpadSwiping else { return }
             isTrackpadSwiping = false
-            let threshold = min(90, vw * 0.10)
-            var nextPage = currentPage
-            if event.phase == .ended {
-                if swipeAccumulatedX < -threshold { nextPage = min(pageCount - 1, currentPage + 1) }
-                else if swipeAccumulatedX > threshold { nextPage = max(0, currentPage - 1) }
-            }
+            let nextPage = event.phase == .ended
+                ? drawerScrollTurnTarget(
+                    currentPage: currentPage,
+                    pageCount: pageCount,
+                    totalDeltaX: swipeAccumulatedX,
+                    totalDeltaY: swipeAccumulatedY,
+                    pageWidth: vw,
+                    isMomentum: false
+                )
+                : currentPage
             swipeAccumulatedX = 0
-            setPage(nextPage)
-        } else if event.phase == [] && abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) && abs(event.scrollingDeltaX) > 12 {
+            swipeAccumulatedY = 0
+            setPage(nextPage, animated: true)
+        } else if event.phase == [] {
             let now = ProcessInfo.processInfo.systemUptime
-            guard now - lastDiscreteWheelTime > 0.25 else { return }
+            let step = drawerDiscreteWheelStep(
+                deltaX: event.scrollingDeltaX,
+                deltaY: event.scrollingDeltaY,
+                hasPreciseDeltas: event.hasPreciseScrollingDeltas,
+                isMomentum: false,
+                elapsedSinceLastTurn: now - lastDiscreteWheelTime
+            )
+            guard step != 0 else { return }
             lastDiscreteWheelTime = now
-            setPage(currentPage + (event.scrollingDeltaX < 0 ? 1 : -1))
+            let target = min(max(0, currentPage + step), max(0, pageCount - 1))
+            if target != currentPage {
+                setPage(target, animated: true)
+            } else if delegate.currentMotion.isEnabled {
+                strip.frame.origin.x = drawerPageStripOriginX(
+                    currentPage: currentPage,
+                    pageCount: pageCount,
+                    pageWidth: vw,
+                    dragOffset: step > 0 ? -56 : 56
+                )
+                setPage(currentPage, animated: true)
+            }
         }
     }
 
@@ -5143,8 +5359,21 @@ final class DrawerSearchIconView: NSView {
 
     func handleDrawerTileMouseDown(_ button: BarButton, globalIndex: Int, isFolder: Bool, event: NSEvent) {
         guard let win = window, let surface = rootView else { return }
-        let startScreen = NSEvent.mouseLocation
         let canDrag = !isSearching && !drawerFileBroken && items.indices.contains(globalIndex)
+        if !canDrag {
+            trackPageDrag(startingAt: event) { [weak self] upEvent in
+                guard let self else { return }
+                let localBtn = button.convert(upEvent.locationInWindow, from: nil)
+                guard button.bounds.contains(localBtn) else { return }
+                if isFolder {
+                    self.openDrawerFolderOverlay(at: globalIndex)
+                } else if let url = button.url {
+                    self.delegate.launchAppFromDrawer(bundleID: button.appID, url: url)
+                }
+            }
+            return
+        }
+        let startScreen = NSEvent.mouseLocation
         var started = false
         var ghost: NSPanel?
         var currentAction: DrawerDropAction = .reorder(toGlobalIndex: globalIndex)
@@ -5579,6 +5808,17 @@ final class DrawerSearchIconView: NSView {
                     return true
                 }
                 if commandSelector == #selector(NSResponder.moveRight(_:)) {
+                    stepPage(by: 1)
+                    return true
+                }
+            } else if pageCount > 1 {
+                let sel = textView.selectedRange()
+                let textLen = (textView.string as NSString).length
+                if commandSelector == #selector(NSResponder.moveLeft(_:)), sel.location == 0 && sel.length == 0 {
+                    stepPage(by: -1)
+                    return true
+                }
+                if commandSelector == #selector(NSResponder.moveRight(_:)), sel.location == textLen && sel.length == 0 {
                     stepPage(by: 1)
                     return true
                 }

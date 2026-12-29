@@ -1310,6 +1310,44 @@ struct FolderPanelLayout: Equatable {
     let frame: CGRect
 }
 
+let launchBounceMaxDuration: TimeInterval = 8.0
+let launchBounceHeightRatio: CGFloat = 0.50
+
+enum LaunchBounceStep: Equatable, Sendable {
+    case keepBouncing
+    case stopAfterCurrentCycle
+    case stopImmediately
+}
+
+/// 안 켜진 앱 실행 튐 반복 판정: 실패·동작 줄이기면 즉시 중단, 상한(8초) 또는 최소 1회 후 실행 완료면 중단.
+func nextLaunchBounceStep(completedCycles: Int,
+                          elapsed: TimeInterval,
+                          isFinishedLaunching: Bool,
+                          didFail: Bool,
+                          reduceMotion: Bool = false,
+                          maxDuration: TimeInterval = launchBounceMaxDuration) -> LaunchBounceStep {
+    if didFail || reduceMotion { return .stopImmediately }
+    if elapsed >= maxDuration { return .stopAfterCurrentCycle }
+    if completedCycles >= 1 && isFinishedLaunching { return .stopAfterCurrentCycle }
+    return .keepBouncing
+}
+
+/// Dock 위치별 화면 안쪽 여유 공간(실행 튐·확대가 패널 밖으로 잘리지 않도록 확보).
+func barHeadroomInsets(iconSize: CGFloat,
+                       position: DockPosition,
+                       magnification: Bool,
+                       reduceMotion: Bool) -> NSEdgeInsets {
+    guard !reduceMotion else { return NSEdgeInsetsZero }
+    let inward = (iconSize * launchBounceHeightRatio).rounded(.up)
+    let side: CGFloat = magnification ? (iconSize * 0.25).rounded(.up) : 0
+    return switch position {
+    case .bottom: NSEdgeInsets(top: inward, left: side, bottom: 0, right: side)
+    case .top: NSEdgeInsets(top: 0, left: side, bottom: inward, right: side)
+    case .left: NSEdgeInsets(top: side, left: 0, bottom: side, right: inward)
+    case .right: NSEdgeInsets(top: side, left: inward, bottom: side, right: 0)
+    }
+}
+
 func inwardBounceVector(for position: DockPosition, amplitude: CGFloat, isFlipped: Bool = false) -> CGVector {
     switch position {
     case .bottom: CGVector(dx: 0, dy: isFlipped ? -amplitude : amplitude)
@@ -1667,6 +1705,79 @@ func drawerEdgePageTurn(x: CGFloat, screenWidth: CGFloat, currentPage: Int, page
     if x < edgeMargin && currentPage > 0 { return currentPage - 1 }
     if x > screenWidth - edgeMargin && currentPage + 1 < pageCount { return currentPage + 1 }
     return nil
+}
+
+/// 첫·끝 쪽 바깥으로 당길 때 고무줄 감쇠를 적용한다.
+func drawerRubberBandOffset(_ offset: CGFloat, currentPage: Int, pageCount: Int, damping: CGFloat = 0.28) -> CGFloat {
+    let lastPage = max(0, pageCount - 1)
+    let clamped = min(max(0, currentPage), lastPage)
+    if (clamped == 0 && offset > 0) || (clamped == lastPage && offset < 0) {
+        return offset * damping
+    }
+    return offset
+}
+
+/// 서랍 페이지 띠의 X 원점(현재 쪽 기준 + 끌기/스크롤 오프셋, 끝쪽 감쇠 포함).
+func drawerPageStripOriginX(currentPage: Int, pageCount: Int, pageWidth: CGFloat, dragOffset: CGFloat, damping: CGFloat = 0.28) -> CGFloat {
+    let clamped = min(max(0, currentPage), max(0, pageCount - 1))
+    return -CGFloat(clamped) * pageWidth + drawerRubberBandOffset(dragOffset, currentPage: clamped, pageCount: pageCount, damping: damping)
+}
+
+/// 마우스 끌기 종료 시 거리·속도로 다음/이전/제자리 쪽을 결정한다(한 번에 최대 1쪽).
+func drawerPageTurnTarget(currentPage: Int,
+                          pageCount: Int,
+                          translationX: CGFloat,
+                          velocityX: CGFloat,
+                          pageWidth: CGFloat) -> Int {
+    let lastPage = max(0, pageCount - 1)
+    let clamped = min(max(0, currentPage), lastPage)
+    guard pageCount > 1 else { return 0 }
+    let distThreshold = min(140, max(60, pageWidth * 0.18))
+    let velThreshold: CGFloat = 320
+    if translationX <= -distThreshold || (velocityX <= -velThreshold && translationX < -12) {
+        return min(lastPage, clamped + 1)
+    }
+    if translationX >= distThreshold || (velocityX >= velThreshold && translationX > 12) {
+        return max(0, clamped - 1)
+    }
+    return clamped
+}
+
+/// 가로·세로 스크롤 중 주된 축의 변화량을 고른다.
+func drawerDominantScrollDelta(deltaX: CGFloat, deltaY: CGFloat) -> CGFloat {
+    abs(deltaX) >= abs(deltaY) ? deltaX : deltaY
+}
+
+/// 트랙패드 두 손가락 스크롤 제스처 종료 시 쪽 판정(관성 이벤트 무시, 가로·세로 모두 인정, 1회 최대 1쪽).
+func drawerScrollTurnTarget(currentPage: Int,
+                            pageCount: Int,
+                            totalDeltaX: CGFloat,
+                            totalDeltaY: CGFloat,
+                            pageWidth: CGFloat,
+                            isMomentum: Bool) -> Int {
+    let lastPage = max(0, pageCount - 1)
+    let clamped = min(max(0, currentPage), lastPage)
+    guard !isMomentum, pageCount > 1 else { return clamped }
+    let primary = drawerDominantScrollDelta(deltaX: totalDeltaX, deltaY: totalDeltaY)
+    let threshold = min(90, max(36, pageWidth * 0.08))
+    if primary < -threshold { return min(lastPage, clamped + 1) }
+    if primary > threshold { return max(0, clamped - 1) }
+    return clamped
+}
+
+/// 마우스 휠(비연속 스크롤) 1회 입력의 쪽 이동량(-1, 0, +1).
+func drawerDiscreteWheelStep(deltaX: CGFloat,
+                             deltaY: CGFloat,
+                             hasPreciseDeltas: Bool,
+                             isMomentum: Bool,
+                             elapsedSinceLastTurn: TimeInterval,
+                             cooldown: TimeInterval = 0.25) -> Int {
+    guard !isMomentum, elapsedSinceLastTurn >= cooldown else { return 0 }
+    let primary = drawerDominantScrollDelta(deltaX: deltaX, deltaY: deltaY)
+    let minDelta: CGFloat = hasPreciseDeltas ? 12 : 0.5
+    if primary <= -minDelta { return 1 }
+    if primary >= minDelta { return -1 }
+    return 0
 }
 
 /// 펼친 폴더 판의 5열 격자 크기, 화면 높이 60% 초과 시 스크롤 여부, 화면 안쪽 원점을 계산한다.
