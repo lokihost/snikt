@@ -2409,11 +2409,10 @@ do {
     let updateWidgetsBody = extractBody09("func updateWidgetsForLayout(")
     let makePlateBody = extractBody09("func makeWidgetPlate(")
     let pagerInitBody = extractBody09("init(pageCount: Int, activePage: Int")
-    check("0.9 회귀 잠금 5: 위젯·페이지 점 대비 바탕(wrapWithContrastBacking/scrimColor) 및 점 클릭·스크롤 연결",
+    check("0.9 회귀 잠금 5: 페이지 점 대비 바탕(scrimColor) 및 점 클릭·스크롤 연결",
           updateWidgetsBody.contains("self?.selectWidgetPage(target, pageCount: targetPlan.pageCount)")
           && updateWidgetsBody.contains("self?.handleWidgetScrollEvent(event, pageCount: targetPlan.pageCount)")
           && makePlateBody.contains("self?.handleWidgetScrollEvent(event, pageCount: pageCount)")
-          && makePlateBody.contains("wrapWithContrastBacking(box,")
           && pagerInitBody.contains("scrimBox.fillColor = BarContrastStyle.scrimColor"))
 
     let queryMusicBody = extractBody09("func queryMusicPlayerViaAppleScriptIfRunning(")
@@ -2539,14 +2538,14 @@ do {
     check("0.9 설정 창: resourceStyle 격리 defaults 저장·재조회 및 환경변수 우선순위",
           defaultRes == .number && savedGauge == .gauge && envOverridden == .hybrid)
 
-    // 14. VERSION 0.10.0 및 README 갱신 확인
+    // 14. VERSION 0.10.1 및 README 갱신 확인
     let dockDirURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
     let versionText = (try? String(contentsOf: dockDirURL.appending(path: "VERSION"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
     let readmeText = (try? String(contentsOf: dockDirURL.appending(path: "README.md"), encoding: .utf8)) ?? ""
-    check("0.10.0 버전·문서: VERSION=0.10.0 및 README Snikt 이름·경로·막대 자동 숨김·손쉬운 사용 권한 안내 반영",
-          versionText == "0.10.0"
+    check("0.10.1 버전·문서: VERSION=0.10.1 및 README Snikt 이름·경로·막대 자동 숨김·손쉬운 사용 권한 안내 반영",
+          versionText == "0.10.1"
           && readmeText.contains("# Snikt")
           && readmeText.contains("Snikt.app")
           && !readmeText.contains("별도 설정 창은 없습니다")
@@ -3110,7 +3109,7 @@ do {
           && winBecomeKeyBody.contains("refreshControls()")
           && appActiveBody.contains("refreshSettingsWindowIfOpen()"))
 
-    // 23. 0.10.0 Snikt 브랜딩: Info.plist 값(표시 이름·번들 ID·실행 파일·아이콘) · 아이콘 파일 · 보이는 문구 DockLab 부재
+    // 23. 0.10.1 Snikt 브랜딩: Info.plist 값(표시 이름·번들 ID·실행 파일·아이콘) · 아이콘 파일 · 보이는 문구 DockLab 부재
     let buildSh = (try? String(contentsOf: dockDirURL.appending(path: "build.sh"), encoding: .utf8)) ?? ""
     var plistDict: [String: Any] = [:]
     if let xmlStart = buildSh.range(of: "<?xml")?.lowerBound,
@@ -3122,14 +3121,14 @@ do {
     }
     let iconsDirURL = dockDirURL.deletingLastPathComponent().appending(path: "assets/icons")
     let fm = FileManager.default
-    check("0.10.0 Snikt Info.plist 및 아이콘: 표시 이름·번들 ID·실행 파일·아이콘·버전",
+    check("0.10.1 Snikt Info.plist 및 아이콘: 표시 이름·번들 ID·실행 파일·아이콘·버전",
           (plistDict["CFBundleName"] as? String) == "Snikt"
           && (plistDict["CFBundleDisplayName"] as? String) == "Snikt"
           && (plistDict["CFBundleIdentifier"] as? String) == "lab.docklab"
           && (plistDict["CFBundleExecutable"] as? String) == "DockLab"
           && (plistDict["CFBundleIconFile"] as? String) == "Snikt"
-          && (plistDict["CFBundleShortVersionString"] as? String) == "0.10.0"
-          && (plistDict["CFBundleVersion"] as? String) == "0.10.0"
+          && (plistDict["CFBundleShortVersionString"] as? String) == "0.10.1"
+          && (plistDict["CFBundleVersion"] as? String) == "0.10.1"
           && buildSh.contains("Snikt.app")
           && buildSh.contains("Snikt.icns")
           && fm.fileExists(atPath: iconsDirURL.appending(path: "Snikt.icns").path)
@@ -3144,12 +3143,68 @@ do {
             && !line.contains("edgeSensorPanel.title = \"DockLabEdgeSensor\"")
     }
     let unexpectedCoreDockLab = strippedCoreLines.filter { $0.contains("DockLab") }
-    check("0.10.0 Snikt 보이는 문구: 창·메뉴가 Snikt 이고 사용자 표시 문자열에 DockLab 이 남지 않음",
+    check("0.10.1 Snikt 보이는 문구: 창·메뉴가 Snikt 이고 사용자 표시 문자열에 DockLab 이 남지 않음",
           mainSrc.contains("panel.title = \"Snikt\"")
           && mainSrc.contains("win.title = \"Snikt 설정\"")
           && mainSrc.contains("(\"Snikt 종료\", #selector(quit))")
           && unexpectedMainDockLab.isEmpty
           && unexpectedCoreDockLab.isEmpty)
+
+    // 24. 0.10.1 사용량·위젯 영역은 배경 판 없이 유리 위에 바로 놓이고 CPU·메모리 숫자와 같은 색·그림자를 쓴다
+    let showUsageBody = extractBody09("func showUsage() {")
+    let paintTokens = ["wrapWithContrastBacking", "scrimColor", "NSBox", "fillColor", "backgroundColor", "onHoverChange"]
+    check("0.10.1 사용량 영역: 배경 판을 칠하지 않고 여백(8·5)만 유지",
+          showUsageBody.contains("inset(content, x: 8, y: 5)")
+          && paintTokens.allSatisfy { !showUsageBody.contains($0) })
+    check("0.10.1 위젯 4종(음악·배터리·일정·시계) 공용 판: 배경을 칠하지 않고 여백만 유지",
+          makePlateBody.contains("inset(box, x: padX, y: padY)")
+          && makePlateBody.contains("let padX: CGFloat = isVertical ? 4 : 8")
+          && makePlateBody.contains("let padY: CGFloat = isVertical ? 5 : 4")
+          && paintTokens.allSatisfy { !makePlateBody.contains($0) })
+
+    let barTextStyleBody = extractBody09("func applyBarTextStyle(")
+    let barTextBodies = [
+        showUsageBody,
+        extractBody09("func verticalProviderView("),
+        extractBody09("func providerView("),
+        extractBody09("func buildMusicWidgetContent("),
+        extractBody09("func buildBatteryWidgetContent("),
+        extractBody09("func buildCalendarWidgetContent("),
+        extractBody09("func buildClockWidgetContent("),
+    ]
+    check("0.10.1 판 없는 글자: CPU·메모리 숫자와 같은 색·그림자, 흰색 고정 없음, 빈 구간은 trackColor",
+          barTextStyleBody.contains("color: NSColor = ResourceVisualStyle.normalColor")
+          && barTextStyleBody.contains("field.shadow = ResourceVisualStyle.makeThinShadow()")
+          && barTextBodies.allSatisfy { body in
+              (body.contains("barLabel(") || body.contains("applyBarTextStyle("))
+                  && !body.contains(" label(") && !body.contains("[label(")
+                  && !body.contains("BarContrastStyle") && !body.contains("NSColor.white")
+          }
+          && mainSrc.components(separatedBy: "ResourceVisualStyle.trackColor.set").count == 3)
+
+    // 합성한 색의 WCAG 대비. 날짜 칸은 옅은 바탕까지 겹쳐서 잰다.
+    func rgb(_ color: NSColor, over base: [CGFloat]) -> [CGFloat] {
+        guard let c = color.usingColorSpace(.sRGB) else { return base }
+        return zip([c.redComponent, c.greenComponent, c.blueComponent], base).map { $0 * c.alphaComponent + $1 * (1 - c.alphaComponent) }
+    }
+    func luminance(_ c: [CGFloat]) -> CGFloat {
+        let l = c.map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
+        return 0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2]
+    }
+    func contrast(_ color: NSColor, on base: [CGFloat]) -> CGFloat {
+        let a = luminance(rgb(color, over: base)), b = luminance(base)
+        return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+    }
+    let dateBadge = ResourceVisualStyle.trackColor.withAlphaComponent(0.12)
+    check("0.10.1 판 없는 글자·날짜 칸: 흰·검은 바탕 모두 대비 3:1 이상",
+          [[1, 1, 1], [0, 0, 0]].allSatisfy { (base: [CGFloat]) in
+              let badge = rgb(dateBadge, over: base)
+              return contrast(ResourceVisualStyle.normalColor, on: base) >= 3
+                  && contrast(ResourceVisualStyle.normalColor, on: badge) >= 3
+                  && contrast(ResourceVisualStyle.criticalColor, on: badge) >= 3
+          }
+          && barTextBodies[5].contains("ResourceVisualStyle.trackColor.withAlphaComponent(0.12)")
+          && barTextBodies[5].contains("color: ResourceVisualStyle.criticalColor"))
 } catch {
     check("0.9 위젯 검사 블록", false)
 }

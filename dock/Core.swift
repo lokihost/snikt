@@ -2739,7 +2739,6 @@ func visibleRecentApps(_ recent: [String], running: Set<String>, pinnedIDs: Set<
 enum BarContrastStyle {
     static var scrimColor: NSColor { NSColor(calibratedRed: 0.07, green: 0.08, blue: 0.10, alpha: 0.72) }
     static var primaryTextColor: NSColor { .white }
-    static var secondaryTextColor: NSColor { NSColor(calibratedWhite: 1.0, alpha: 0.84) }
     static var runningDotColor: NSColor { .white }
 }
 

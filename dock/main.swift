@@ -553,7 +553,7 @@ final class CircularGaugeView: NSView {
 
         let track = NSBezierPath(ovalIn: ringRect)
         track.lineWidth = lineW
-        NSColor(calibratedWhite: 1.0, alpha: 0.22).setStroke()
+        ResourceVisualStyle.trackColor.setStroke()
         track.stroke()
 
         if let pct = percent, pct > 0 {
@@ -575,7 +575,7 @@ final class CircularGaugeView: NSView {
            let baseImg = NSImage(systemSymbolName: sym, accessibilityDescription: nil) {
             let ptSize = max(9, (diameter * 0.36).rounded())
             let cfg = NSImage.SymbolConfiguration(pointSize: ptSize, weight: .semibold)
-                .applying(.init(hierarchicalColor: BarContrastStyle.primaryTextColor))
+                .applying(.init(hierarchicalColor: ResourceVisualStyle.normalColor))
             let img = baseImg.withSymbolConfiguration(cfg) ?? baseImg
             let sz = img.size
             let dst = NSRect(x: center.x - sz.width / 2, y: center.y - sz.height / 2, width: sz.width, height: sz.height)
@@ -765,7 +765,7 @@ final class Gauge: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor(calibratedWhite: 1.0, alpha: 0.28).setFill()
+        ResourceVisualStyle.trackColor.setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 2, yRadius: 2).fill()
         guard let pct, pct > 0 else { return }
         (pct < 10 ? NSColor.systemRed : pct < 25 ? .systemOrange : .systemTeal).setFill()
@@ -788,6 +788,19 @@ final class Gauge: NSView {
     stack.spacing = spacing
     stack.alignment = align
     return stack
+}
+
+/// 바탕 없이 유리 판 위에 바로 놓는 사용량·위젯 글자. 아이콘 아래 CPU·메모리 숫자와 같은 색·그림자를 쓴다.
+@MainActor func applyBarTextStyle(_ field: NSTextField, color: NSColor = ResourceVisualStyle.normalColor) {
+    field.textColor = color
+    field.shadow = ResourceVisualStyle.makeThinShadow()
+}
+
+@MainActor func barLabel(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular,
+                         color: NSColor = ResourceVisualStyle.normalColor) -> NSTextField {
+    let field = label(text, size: size, weight: weight)
+    applyBarTextStyle(field, color: color)
+    return field
 }
 
 /// 메뉴 안에서 끌고 있는 동안 즉시 반영하고 마우스를 놓을 때 한 번만 저장하는 슬라이더.
@@ -4777,16 +4790,16 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             if isVertical {
                 let notice = NSTextField(wrappingLabelWithString: message)
                 notice.font = .systemFont(ofSize: 10)
-                notice.textColor = BarContrastStyle.secondaryTextColor
+                applyBarTextStyle(notice)
                 notice.alignment = .center
                 let w = notice.widthAnchor.constraint(lessThanOrEqualToConstant: max(44, config.appearance.iconSize + 8))
                 usageWrapConstraints.add(w)
                 w.isActive = true
-                content = stack([label("AI", size: 10, weight: .semibold, color: BarContrastStyle.primaryTextColor), notice],
+                content = stack([barLabel("AI", size: 10, weight: .semibold), notice],
                                 .vertical, spacing: 2, align: .centerX)
             } else {
-                content = stack([label("AI 사용량", size: 11, weight: .semibold, color: BarContrastStyle.primaryTextColor),
-                                 label(message, size: 11, color: BarContrastStyle.secondaryTextColor)],
+                content = stack([barLabel("AI 사용량", size: 11, weight: .semibold),
+                                 barLabel(message, size: 11)],
                                 .vertical, spacing: 3, align: .leading)
             }
         } else if isVertical {
@@ -4796,14 +4809,15 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             content = stack(visible.map(providerView), .horizontal, spacing: 16, align: .top)
             content.alphaValue = usageError == nil ? 1 : 0.4
         }
-        let backed = wrapWithContrastBacking(content, cornerRadius: 10, x: 8, y: 5)
+        let padded = inset(content, x: 8, y: 5)  // 배경 판 없이 여백만 둔다
+        padded.translatesAutoresizingMaskIntoConstraints = false
         usageButton.subviews.forEach { $0.removeFromSuperview() }
-        usageButton.addSubview(backed)
+        usageButton.addSubview(padded)
         NSLayoutConstraint.activate([
-            backed.leadingAnchor.constraint(equalTo: usageButton.leadingAnchor),
-            backed.trailingAnchor.constraint(equalTo: usageButton.trailingAnchor),
-            backed.topAnchor.constraint(equalTo: usageButton.topAnchor),
-            backed.bottomAnchor.constraint(equalTo: usageButton.bottomAnchor),
+            padded.leadingAnchor.constraint(equalTo: usageButton.leadingAnchor),
+            padded.trailingAnchor.constraint(equalTo: usageButton.trailingAnchor),
+            padded.topAnchor.constraint(equalTo: usageButton.topAnchor),
+            padded.bottomAnchor.constraint(equalTo: usageButton.bottomAnchor),
         ])
         let summary = usageMessage ?? visible.map { provider in
             let values = provider.meters.map { "\($0.name) \(percentText($0.leftPct)) 남음" }
@@ -4835,7 +4849,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     func verticalProviderView(_ provider: Provider) -> NSView {
         let icon = makeProviderIconView(provider)
         let pct = provider.meters.first?.leftPct
-        let text = label(percentText(pct), size: 10, weight: .medium, color: BarContrastStyle.primaryTextColor)
+        let text = barLabel(percentText(pct), size: 10, weight: .medium)
         text.alignment = .center
         let item = stack([icon, text], .vertical, spacing: 2, align: .centerX)
         let detail = provider.meters.map { "\($0.name) \(percentText($0.leftPct))" }.joined(separator: " · ")
@@ -4846,15 +4860,15 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     func providerView(_ provider: Provider) -> NSView {
         let meters: [(name: String, leftPct: Double?)] = provider.meters.isEmpty ? [("", nil)] : provider.meters.map { ($0.name, $0.leftPct) }
         let views = meters.map { meter in
-            let text = label("\(meter.name) \(percentText(meter.leftPct))".trimmingCharacters(in: .whitespaces),
-                             size: 11, color: BarContrastStyle.secondaryTextColor)
+            let text = barLabel("\(meter.name) \(percentText(meter.leftPct))".trimmingCharacters(in: .whitespaces),
+                                size: 11)
             let gauge = Gauge(meter.leftPct)
             let column = stack([text, gauge], .vertical, spacing: 3, align: .leading)
             column.widthAnchor.constraint(greaterThanOrEqualToConstant: 54).isActive = true
             gauge.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
             return column
         }
-        let name = label(provider.label, size: 11, weight: .semibold, color: BarContrastStyle.primaryTextColor)
+        let name = barLabel(provider.label, size: 11, weight: .semibold)
         name.lineBreakMode = .byTruncatingTail
         name.widthAnchor.constraint(lessThanOrEqualToConstant: 120).isActive = true
         let icon = makeProviderIconView(provider)
@@ -6352,7 +6366,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         btn.setAccessibilityLabel(accessibility)
         if let base = NSImage(systemSymbolName: symbol, accessibilityDescription: accessibility) {
             let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
-                .applying(.init(hierarchicalColor: BarContrastStyle.primaryTextColor))
+                .applying(.init(hierarchicalColor: ResourceVisualStyle.normalColor))
             btn.image = base.withSymbolConfiguration(cfg) ?? base
         }
         btn.translatesAutoresizingMaskIntoConstraints = false
@@ -6368,14 +6382,14 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         box.translatesAutoresizingMaskIntoConstraints = false
         box.wantsLayer = true
         box.layer?.cornerRadius = (diameter * 0.30).rounded()
-        box.layer?.backgroundColor = tint.withAlphaComponent(0.24).cgColor
+        box.layer?.backgroundColor = tint.withAlphaComponent(0.12).cgColor
         NSLayoutConstraint.activate([
             box.widthAnchor.constraint(equalToConstant: diameter),
             box.heightAnchor.constraint(equalToConstant: diameter),
         ])
         if let base = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
             let cfg = NSImage.SymbolConfiguration(pointSize: (diameter * 0.46).rounded(), weight: .semibold)
-                .applying(.init(hierarchicalColor: BarContrastStyle.primaryTextColor))
+                .applying(.init(hierarchicalColor: ResourceVisualStyle.normalColor))
             let iv = NSImageView(image: base.withSymbolConfiguration(cfg) ?? base)
             iv.translatesAutoresizingMaskIntoConstraints = false
             box.addSubview(iv)
@@ -6389,11 +6403,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     func makeWidgetPlate(planned: PlannedWidget, iconSize: CGFloat, position: DockPosition, crossThickness: CGFloat, pageCount: Int) -> BlockPlateView {
         let isVertical = position.isVertical
-        // BlockPlateView 패딩(주축 24·교차축 12) + wrapWithContrastBacking 패딩(가로: x=8·y=4 → 16·8 / 세로: x=4·y=5 → 8·10)
-        let backingX: CGFloat = isVertical ? 4 : 8
-        let backingY: CGFloat = isVertical ? 5 : 4
-        let totalMainPad: CGFloat = 24 + (isVertical ? backingY * 2 : backingX * 2)
-        let totalCrossPad: CGFloat = 12 + (isVertical ? backingX * 2 : backingY * 2)
+        // BlockPlateView 패딩(주축 24·교차축 12) + 안쪽 여백(가로: x=8·y=4 → 16·8 / 세로: x=4·y=5 → 8·10)
+        let padX: CGFloat = isVertical ? 4 : 8
+        let padY: CGFloat = isVertical ? 5 : 4
+        let totalMainPad: CGFloat = 24 + (isVertical ? padY * 2 : padX * 2)
+        let totalCrossPad: CGFloat = 12 + (isVertical ? padX * 2 : padY * 2)
         let innerMainLen = max(32, planned.mainAxisLength - totalMainPad)
         let innerCrossLen = isVertical
             ? max(36, crossThickness - totalCrossPad)
@@ -6432,13 +6446,13 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             box.heightAnchor.constraint(equalToConstant: innerMainLen).isActive = true
         }
 
-        let backed = wrapWithContrastBacking(box, cornerRadius: isVertical ? 10 : 12, x: backingX, y: backingY)
-        let wrapper = stack([backed], isVertical ? .vertical : .horizontal, spacing: 0, align: isVertical ? .centerX : .centerY)
+        let padded = inset(box, x: padX, y: padY)  // 배경 판 없이 여백만 둔다
+        let wrapper = stack([padded], isVertical ? .vertical : .horizontal, spacing: 0, align: isVertical ? .centerX : .centerY)
         let plate = BlockPlateView(content: wrapper, isVertical: isVertical, opacity: config.appearance.opacity, resourceStyle: resourceStyle)
         let wMenu = WidgetContextMenu(kind: planned.kind)
         wMenu.delegate = self
         plate.menu = wMenu
-        backed.menu = wMenu
+        padded.menu = wMenu
         box.menu = wMenu
         return plate
     }
@@ -6471,11 +6485,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
 
         let compactVertical = isVertical || innerCrossLen < 38
-        let titleLbl = label(primaryStr, size: isVertical ? 9.5 : (compactVertical ? 11 : 12), weight: .semibold, color: BarContrastStyle.primaryTextColor)
+        let titleLbl = barLabel(primaryStr, size: isVertical ? 9.5 : (compactVertical ? 11 : 12), weight: .semibold)
         titleLbl.lineBreakMode = .byTruncatingTail
         titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let subLbl = label(secondaryStr, size: isVertical ? 8.5 : (compactVertical ? 9.5 : 10.5), weight: .regular, color: BarContrastStyle.secondaryTextColor)
+        let subLbl = barLabel(secondaryStr, size: isVertical ? 8.5 : (compactVertical ? 9.5 : 10.5), weight: .regular)
         subLbl.lineBreakMode = .byTruncatingTail
         subLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -6527,8 +6541,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         )
         let compactCross = !isVertical && innerCrossLen < 38
         let pctStr = b.percent.map { "\($0)%" } ?? "AC"
-        let pctLbl = label(pctStr, size: isVertical ? 10.5 : (compactCross ? 12.5 : 14), weight: .bold, color: BarContrastStyle.primaryTextColor)
-        let statusLbl = label(b.statusText, size: isVertical ? 8.5 : (compactCross ? 9.5 : 10.5), weight: .regular, color: BarContrastStyle.secondaryTextColor)
+        let pctLbl = barLabel(pctStr, size: isVertical ? 10.5 : (compactCross ? 12.5 : 14), weight: .bold)
+        let statusLbl = barLabel(b.statusText, size: isVertical ? 8.5 : (compactCross ? 9.5 : 10.5), weight: .regular)
         statusLbl.lineBreakMode = .byTruncatingTail
         statusLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -6551,7 +6565,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             let accDiameter = min(22, max(18, innerCrossLen - 16))
             for acc in b.accessories.prefix(2) {
                 let miniRing = CircularGaugeView(percent: acc.percent, isCharging: false, symbolName: "dot.radiowaves.left.and.right", diameter: accDiameter)
-                let accPct = label("\(acc.percent)%", size: 9, weight: .medium, color: BarContrastStyle.secondaryTextColor)
+                let accPct = barLabel("\(acc.percent)%", size: 9, weight: .medium)
                 let accCol = stack([miniRing, accPct], .vertical, spacing: 0, align: .centerX)
                 accCol.toolTip = "\(acc.name): \(acc.percent)%"
                 cols.append(accCol)
@@ -6592,13 +6606,13 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         badge.translatesAutoresizingMaskIntoConstraints = false
         badge.wantsLayer = true
         badge.layer?.cornerRadius = (badgeSize * 0.28).rounded()
-        badge.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        badge.layer?.backgroundColor = ResourceVisualStyle.trackColor.withAlphaComponent(0.12).cgColor
         NSLayoutConstraint.activate([
             badge.widthAnchor.constraint(equalToConstant: badgeSize),
             badge.heightAnchor.constraint(equalToConstant: badgeSize),
         ])
-        let wLbl = label(weekStr, size: (isVertical || compactCross) ? 7.5 : 9, weight: .bold, color: NSColor(calibratedRed: 1.0, green: 0.45, blue: 0.42, alpha: 1.0))
-        let dLbl = label(dayStr, size: (isVertical || compactCross) ? 10.5 : 13, weight: .bold, color: BarContrastStyle.primaryTextColor)
+        let wLbl = barLabel(weekStr, size: (isVertical || compactCross) ? 7.5 : 9, weight: .bold, color: ResourceVisualStyle.criticalColor)
+        let dLbl = barLabel(dayStr, size: (isVertical || compactCross) ? 10.5 : 13, weight: .bold)
         let badgeStack = stack([wLbl, dLbl], .vertical, spacing: -1, align: .centerX)
         badgeStack.translatesAutoresizingMaskIntoConstraints = false
         badge.addSubview(badgeStack)
@@ -6607,11 +6621,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             badgeStack.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
         ])
 
-        let titleLbl = label(titleStr, size: isVertical ? 9.5 : (compactCross ? 11 : 12), weight: .semibold, color: BarContrastStyle.primaryTextColor)
+        let titleLbl = barLabel(titleStr, size: isVertical ? 9.5 : (compactCross ? 11 : 12), weight: .semibold)
         titleLbl.lineBreakMode = .byTruncatingTail
         titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let subLbl = label(timeStr, size: isVertical ? 8.5 : (compactCross ? 9.5 : 10.5), weight: .regular, color: BarContrastStyle.secondaryTextColor)
+        let subLbl = barLabel(timeStr, size: isVertical ? 8.5 : (compactCross ? 9.5 : 10.5), weight: .regular)
         subLbl.lineBreakMode = .byTruncatingTail
         subLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -6632,8 +6646,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let display = formatClockWidget(now: Date(), size: size, isVertical: isVertical)
         let compactCross = !isVertical && innerCrossLen < 38
         let timeFontSize: CGFloat = isVertical ? 11.0 : (compactCross ? 14.5 : (size == .wide ? 16.5 : 17.5))
-        let timeLbl = label(display.timeText, size: timeFontSize, weight: .semibold, color: BarContrastStyle.primaryTextColor)
-        let dateLbl = label(display.dateText, size: isVertical ? 8.5 : (compactCross ? 9.5 : 10.5), weight: .regular, color: BarContrastStyle.secondaryTextColor)
+        let timeLbl = barLabel(display.timeText, size: timeFontSize, weight: .semibold)
+        let dateLbl = barLabel(display.dateText, size: isVertical ? 8.5 : (compactCross ? 9.5 : 10.5), weight: .regular)
         dateLbl.lineBreakMode = .byTruncatingTail
 
         liveClockTimeLabel = timeLbl
@@ -6646,7 +6660,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             timeLbl.alignment = .center
             dateLbl.alignment = .center
             if let sec = display.secondsText {
-                let secLbl = label(sec, size: 9.0, weight: .medium, color: BarContrastStyle.secondaryTextColor)
+                let secLbl = barLabel(sec, size: 9.0, weight: .medium)
                 secLbl.alignment = .center
                 liveClockSecondsLabel = secLbl
                 return stack([timeLbl, secLbl, dateLbl], .vertical, spacing: 1, align: .centerX)
