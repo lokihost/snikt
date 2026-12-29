@@ -1604,6 +1604,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         button.wantsLayer = true
         let mark = makeRunningMarkView(visible: running, isVertical: position.isVertical)
         var parts: [NSView] = [button, mark]
+        var backedRef: NSView?
         if showResources && running {
             let fontSize = resourceLabelFontSize(forIconSize: config.appearance.iconSize)
             let lines = formatAppResourceLines(cachedAppResources[button.appID])
@@ -1615,10 +1616,13 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             button.ramLabel = ramLbl
             let metricsStack = stack([cpuLbl, ramLbl], .vertical, spacing: 0, align: .centerX)
             let backed = wrapWithContrastBacking(metricsStack, cornerRadius: 5, x: 2, y: 1)
-            backed.widthAnchor.constraint(lessThanOrEqualTo: button.widthAnchor).isActive = true
+            backedRef = backed
             parts.append(backed)
         }
         let container = stack(parts, .vertical, spacing: 2, align: .centerX)
+        if let backedRef {
+            backedRef.widthAnchor.constraint(lessThanOrEqualTo: button.widthAnchor).isActive = true
+        }
         container.wantsLayer = true
         container.clipsToBounds = false
         return container
