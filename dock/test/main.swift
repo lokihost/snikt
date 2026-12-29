@@ -2554,7 +2554,7 @@ do {
           && readmeText.contains("\"widgetsPerSet\"")
           && readmeText.contains("totalPercentUsed"))
 
-    // 15. 0.9.1 세트당 위젯 설정: 기본값 2 · 문자열/정수 디코딩 · 모르는 키 보존 · 잘못된 값 거부
+    // 15. 0.9.1 세트당 위젯 설정: 기본값 2 · 저장 시 모르는 키 보존 · 잘못된 값 거부
     let wpsDir = FileManager.default.temporaryDirectory.appending(path: "docklab-wps-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: wpsDir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: wpsDir) }
@@ -2565,21 +2565,17 @@ do {
     let updatedToThree = try Config.update(at: wpsURL, fallback: defaultLoaded, .widgetsPerSet(.three))
     let rawSavedObj = (try JSONSerialization.jsonObject(with: Data(contentsOf: wpsURL)) as? [String: Any]) ?? [:]
     let reloadedThree = try Config.load(from: wpsURL)
-    let intURL = wpsDir.appending(path: "int-config.json")
-    try #"{"widgetsPerSet": 1}"#.write(to: intURL, atomically: true, encoding: .utf8)
-    let loadedIntOne = try Config.load(from: intURL)
     let badWpsURL = wpsDir.appending(path: "bad-wps.json")
-    let badWpsContent = #"{"widgetsPerSet": 4}"#
+    let badWpsContent = #"{"widgetsPerSet": "4"}"#
     try badWpsContent.write(to: badWpsURL, atomically: true, encoding: .utf8)
     let badWpsErr = message { _ = try Config.load(from: badWpsURL) }
     let badWpsUntouched = try String(contentsOf: badWpsURL, encoding: .utf8)
-    check("0.9.1 세트당 위젯 설정: 미지정 기본값 2·저장 시 모르는 키 보존·정수 호환·잘못된 값 거부",
+    check("0.9.1 세트당 위젯 설정: 미지정 기본값 2·저장 시 모르는 키 보존·잘못된 값 거부",
           defaultLoaded.widgetsPerSet == .two
           && updatedToThree.widgetsPerSet == .three
           && reloadedThree.widgetsPerSet == .three
           && (rawSavedObj["widgetsPerSet"] as? String) == "3"
           && ((rawSavedObj["customKeepKey"] as? [String: Any])?["nested"] as? [Int]) == [1, 2, 3]
-          && loadedIntOne.widgetsPerSet == .one
           && badWpsErr != nil && badWpsUntouched == badWpsContent)
 
     // 16. 0.9.1 세트당 위젯 배치: 1920pt·32pt·4위젯에서 기본값 2는 2쪽+점, 자동은 1쪽, 1/3 상한 및 공간 부족 축소 유지
@@ -2680,7 +2676,7 @@ do {
           && planTightLimit3.pageCount == 4
           && wpsInvariantOK)
 
-    // 17. 0.9.1 알약 점 표시기 기하 불변식: 아이콘 24~96pt · 1~4쪽 · 가로/세로 전체에서 점이 알약 안에 수용
+    // 17. 0.9.1 알약 점 표시기 기하 불변식: 아이콘 24~96pt · 1~4쪽 · 가로/세로 전체에서 점이 알약·자신 버튼 안에 수용
     var pagerGeometryOK = true
     var minDotMargin: CGFloat = .greatestFiniteMagnitude
     for isVert in [false, true] {
@@ -2690,7 +2686,8 @@ do {
             for pages in 1...4 {
                 for active in 0..<pages {
                     let m = widgetPagerMetrics(pageCount: pages, activePage: active, isVertical: isVert, crossThickness: cross)
-                    if !m.allDotsInsidePill || !m.pillInsideOuter || !m.allButtonsInsideOuter {
+                    if !m.allDotsInsidePill || !m.pillInsideOuter || !m.hitInsideOuter
+                        || !m.allButtonsInsideHit || !m.allButtonsInsideOuter || !m.allDotsInsideMatchingButtons {
                         pagerGeometryOK = false
                     }
                     let pillCross = isVert ? m.pillRect.width : m.pillRect.height
@@ -2699,7 +2696,10 @@ do {
                     if pillCross > cross || outerCross > cross || pillThick != 12 {
                         pagerGeometryOK = false
                     }
-                    for dot in m.dotRects {
+                    for (idx, dot) in m.dotRects.enumerated() {
+                        if m.buttonIndex(at: CGPoint(x: dot.midX, y: dot.midY)) != idx {
+                            pagerGeometryOK = false
+                        }
                         let margin = min(
                             dot.minX - m.pillRect.minX,
                             m.pillRect.maxX - dot.maxX,
@@ -2724,26 +2724,46 @@ do {
         isVertical: true,
         crossThickness: 24 + 20
     )
-    check("0.9.1 점 알약 기하: 아이콘 24~96pt·1~4쪽·가로/세로 모든 점 알약 내부(최소 여백 >= 3pt) 및 얇은 알약 비율",
+    check("0.9.1 점 알약 기하: 아이콘 24~96pt·1~4쪽·가로/세로 모든 점 알약·매칭 버튼 내부(최소 여백 >= 3pt) 및 얇은 알약 비율",
           pagerGeometryOK
           && minDotMargin >= 3.0
           && sampleHoriz32p2.pillRect.width == 12
           && sampleHoriz32p2.pillRect.height >= 24 && sampleHoriz32p2.pillRect.height <= 36
           && sampleVert24p4.pillRect.height == 12
           && sampleVert24p4.pillRect.width <= 44
-          && sampleVert24p4.allDotsInsidePill)
+          && sampleVert24p4.allDotsInsidePill
+          && sampleVert24p4.allDotsInsideMatchingButtons)
 
-    // 18. 0.9.1 호출부 회귀 잠금: widgetsPerSet 전달 · 메뉴/설정 창 공용 저장 · 알약 기하 연결
+    // 18. 0.9.1 호출부 회귀 잠금: widgetsPerSet 전달 · 메뉴/설정 창 공용 저장 · 알약 기하/클릭 바탕/z-order 연결
     let updateWidgetsPlanCallCount = updateWidgetsBody.components(separatedBy: "widgetsPerSet: config.widgetsPerSet").count - 1
     let makeWpsMenuBody = extractBody09("private func makeWidgetsPerSetMenuItem()")
     let menuWpsActionBody = extractBody09("@objc func setWidgetsPerSetFromMenu(")
     let commitWpsBody = extractBody09("func commitWidgetsPerSet(")
     let settingsWpsActionBody = extractBody09("@objc private func widgetsPerSetChanged(")
+    let refreshControlsBody = extractBody09("func refreshControls() {")
     let menuNeedsUpdateBody = extractBody09("func menuNeedsUpdate(")
-    check("0.9.1 회귀 잠금 9: widgetsPerSet 배치 전달·메뉴/설정 공용 저장·알약 기하 연결(유리 큰 판 제거)",
+    let passThroughBody = extractBody09("final class PassThroughBox: NSBox {")
+    let dotLoopIdx = pagerInitBody.range(of: "PassThroughBox()")?.lowerBound
+    let btnLoopIdx = pagerInitBody.range(of: "FirstMouseButton(")?.lowerBound
+    check("0.9.1 회귀 잠금 9: widgetsPerSet 배치·설정 창·메뉴 연결 및 알약·점·버튼·투명 클릭 바탕 연결",
           updateWidgetsPlanCallCount >= 2
           && pagerInitBody.contains("widgetPagerMetrics(")
           && !pagerInitBody.contains("NSGlassEffectView")
+          && pagerInitBody.contains("hitBackingBox.fillColor = NSColor.black.withAlphaComponent(")
+          && pagerInitBody.contains("metrics.hitRect.minX")
+          && pagerInitBody.contains("metrics.hitRect.width")
+          && pagerInitBody.contains("metrics.pillRect.width")
+          && pagerInitBody.contains("metrics.pillRect.height")
+          && pagerInitBody.contains("dotRect.minX")
+          && pagerInitBody.contains("outerH - dotRect.maxY")
+          && pagerInitBody.contains("btnRect.minX")
+          && pagerInitBody.contains("outerH - btnRect.maxY")
+          && passThroughBody.contains("override func hitTest(_ point: NSPoint) -> NSView? { nil }")
+          && dotLoopIdx != nil && btnLoopIdx != nil && dotLoopIdx! < btnLoopIdx!
+          && setupSettingsBody.contains("widgetsPerSetSegment.action = #selector(widgetsPerSetChanged(_:))")
+          && setupSettingsBody.contains(#"makeLabeledRow("세트당 위젯", control: widgetsPerSetSegment)"#)
+          && refreshControlsBody.contains("WidgetsPerSet.allCases.firstIndex(of: snap.widgetsPerSet)")
+          && refreshControlsBody.contains("widgetsPerSetSegment.selectedSegment = wpsIdx")
           && menuNeedsUpdateBody.contains("makeWidgetsPerSetMenuItem()")
           && makeWpsMenuBody.contains("#selector(setWidgetsPerSetFromMenu(_:))")
           && menuWpsActionBody.contains("commitWidgetsPerSet(")

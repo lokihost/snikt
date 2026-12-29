@@ -584,18 +584,26 @@ final class CircularGaugeView: NSView {
     }
 }
 
+/// 클릭을 가로채지 않는 장식용 박스(점·알약 바탕이 버튼을 가리지 않도록 한다).
+@MainActor
+final class PassThroughBox: NSBox {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 /// 위젯 페이지가 2쪽 이상일 때 끝에 놓는 얇은 알약형 점 표시기(밝은 배경 대비용 어두운 바탕 포함).
 @MainActor
 final class WidgetPagerView: NSView {
-    let scrimBox = NSBox()
-    private(set) var dotViews: [NSBox] = []
+    let hitBackingBox = NSBox()
+    let scrimBox = PassThroughBox()
+    private(set) var dotViews: [PassThroughBox] = []
+    private(set) var dotButtons: [FirstMouseButton] = []
     var onSelectPage: ((Int) -> Void)?
     var onScroll: ((NSEvent) -> Void)?
     private let pageCount: Int
     private let activePage: Int
     let metrics: WidgetPagerMetrics
 
-    init(pageCount: Int, activePage: Int, isVertical: Bool, opacity: Double, crossThickness: CGFloat) {
+    init(pageCount: Int, activePage: Int, isVertical: Bool, crossThickness: CGFloat) {
         self.pageCount = pageCount
         self.activePage = activePage
         self.metrics = widgetPagerMetrics(
@@ -610,6 +618,16 @@ final class WidgetPagerView: NSView {
 
         let outerH = metrics.outerSize.height
 
+        // 투명 창(기본 항상 보임)에서도 알약 둘레 확장 클릭·스크롤 영역이 뒤 창으로 넘어가지 않도록 눈에 안 띄는 바탕을 깐다.
+        hitBackingBox.boxType = .custom
+        hitBackingBox.borderWidth = 0
+        hitBackingBox.cornerRadius = 0
+        hitBackingBox.fillColor = NSColor.black.withAlphaComponent(0.01)
+        hitBackingBox.contentViewMargins = .zero
+        hitBackingBox.setAccessibilityElement(false)
+        hitBackingBox.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(hitBackingBox)
+
         scrimBox.boxType = .custom
         scrimBox.borderWidth = 0.5
         scrimBox.borderColor = NSColor.white.withAlphaComponent(0.16)
@@ -622,17 +640,21 @@ final class WidgetPagerView: NSView {
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: metrics.outerSize.width),
             heightAnchor.constraint(equalToConstant: outerH),
+            hitBackingBox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: metrics.hitRect.minX),
+            hitBackingBox.topAnchor.constraint(equalTo: topAnchor, constant: outerH - metrics.hitRect.maxY),
+            hitBackingBox.widthAnchor.constraint(equalToConstant: metrics.hitRect.width),
+            hitBackingBox.heightAnchor.constraint(equalToConstant: metrics.hitRect.height),
             scrimBox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: metrics.pillRect.minX),
             scrimBox.topAnchor.constraint(equalTo: topAnchor, constant: outerH - metrics.pillRect.maxY),
             scrimBox.widthAnchor.constraint(equalToConstant: metrics.pillRect.width),
             scrimBox.heightAnchor.constraint(equalToConstant: metrics.pillRect.height),
         ])
 
-        var createdDots: [NSBox] = []
+        var createdDots: [PassThroughBox] = []
         for idx in 0..<pageCount {
             let isCurrent = (idx == activePage)
             let dotRect = metrics.dotRects[idx]
-            let dot = NSBox()
+            let dot = PassThroughBox()
             dot.boxType = .custom
             dot.borderWidth = 0
             dot.cornerRadius = dotRect.width / 2
@@ -648,7 +670,11 @@ final class WidgetPagerView: NSView {
                 dot.widthAnchor.constraint(equalToConstant: dotRect.width),
                 dot.heightAnchor.constraint(equalToConstant: dotRect.height),
             ])
+        }
+        self.dotViews = createdDots
 
+        var createdButtons: [FirstMouseButton] = []
+        for idx in 0..<pageCount {
             let btnRect = metrics.buttonRects[idx]
             let btn = FirstMouseButton(title: "", target: self, action: #selector(dotClicked(_:)))
             btn.tag = idx
@@ -658,6 +684,7 @@ final class WidgetPagerView: NSView {
             btn.setAccessibilityLabel("위젯 \(idx + 1)쪽")
             btn.translatesAutoresizingMaskIntoConstraints = false
             addSubview(btn)
+            createdButtons.append(btn)
             NSLayoutConstraint.activate([
                 btn.leadingAnchor.constraint(equalTo: leadingAnchor, constant: btnRect.minX),
                 btn.topAnchor.constraint(equalTo: topAnchor, constant: outerH - btnRect.maxY),
@@ -665,7 +692,7 @@ final class WidgetPagerView: NSView {
                 btn.heightAnchor.constraint(equalToConstant: btnRect.height),
             ])
         }
-        self.dotViews = createdDots
+        self.dotButtons = createdButtons
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -5750,7 +5777,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                     pageCount: targetPlan.pageCount,
                     activePage: targetPlan.activePage,
                     isVertical: position.isVertical,
-                    opacity: config.appearance.opacity,
                     crossThickness: crossThickness
                 )
                 pager.menu = menu

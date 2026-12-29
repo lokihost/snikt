@@ -416,33 +416,6 @@ enum WidgetsPerSet: String, CaseIterable, Equatable, Hashable, Sendable, Codable
         case .three: 3
         }
     }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.singleValueContainer()
-        if let str = try? c.decode(String.self) {
-            guard let parsed = WidgetsPerSet(rawValue: str) else {
-                throw DecodingError.dataCorruptedError(in: c, debugDescription: "지원하지 않는 세트당 위젯 설정: \(str)")
-            }
-            self = parsed
-            return
-        }
-        if let num = try? c.decode(Int.self) {
-            switch num {
-            case 1: self = .one
-            case 2: self = .two
-            case 3: self = .three
-            default:
-                throw DecodingError.dataCorruptedError(in: c, debugDescription: "지원하지 않는 세트당 위젯 수: \(num)")
-            }
-            return
-        }
-        throw DecodingError.dataCorruptedError(in: c, debugDescription: "widgetsPerSet 은 auto 또는 1~3 이어야 합니다")
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.singleValueContainer()
-        try c.encode(rawValue)
-    }
 }
 
 struct Config: Codable, Equatable {
@@ -4124,6 +4097,7 @@ func widgetPagerOuterLength(pageCount: Int, isVertical: Bool) -> CGFloat {
 
 struct WidgetPagerMetrics: Equatable, Sendable {
     let outerSize: CGSize
+    let hitRect: CGRect
     let pillRect: CGRect
     let pillCornerRadius: CGFloat
     let dotRects: [CGRect]
@@ -4139,15 +4113,40 @@ struct WidgetPagerMetrics: Equatable, Sendable {
         CGRect(origin: .zero, size: outerSize).contains(pillRect)
     }
 
+    var hitInsideOuter: Bool {
+        CGRect(origin: .zero, size: outerSize).contains(hitRect) && hitRect.contains(pillRect)
+    }
+
+    var allButtonsInsideHit: Bool {
+        !buttonRects.isEmpty && buttonRects.allSatisfy { hitRect.insetBy(dx: -0.01, dy: -0.01).contains($0) }
+    }
+
     var allButtonsInsideOuter: Bool {
         let bounds = CGRect(origin: .zero, size: outerSize)
-        return !buttonRects.isEmpty && buttonRects.allSatisfy { bounds.contains($0) }
+        return !buttonRects.isEmpty && buttonRects.allSatisfy { bounds.insetBy(dx: -0.01, dy: -0.01).contains($0) }
+    }
+
+    var allDotsInsideMatchingButtons: Bool {
+        guard dotRects.count == buttonRects.count, !dotRects.isEmpty else { return false }
+        for i in dotRects.indices {
+            if !buttonRects[i].contains(dotRects[i]) { return false }
+            let center = CGPoint(x: dotRects[i].midX, y: dotRects[i].midY)
+            for j in buttonRects.indices where j != i {
+                if buttonRects[j].contains(center) { return false }
+            }
+        }
+        return true
+    }
+
+    func buttonIndex(at point: CGPoint) -> Int? {
+        buttonRects.firstIndex { $0.contains(point) }
     }
 }
 
 /// 얇고 작은 어두운 알약(판 높이의 절반 안팎)과 점·클릭 영역 좌표를 계산한다.
 /// - 가로 막대: 세로 알약(세로 점), 세로 막대(좌·우): 가로 알약(가로 점).
-/// - 아이콘 24~96pt·1~4쪽 전체에서 모든 점이 알약 안에, 알약·버튼이 외곽 뷰 안에 들어오도록 보장한다.
+/// - 버튼 경계는 이웃한 두 점의 중간에 두고 양 끝 버튼만 클릭 영역 끝까지 넓혀 모든 점이 자신의 버튼 안에 들어오게 한다.
+/// - 아이콘 24~96pt·1~4쪽 전체에서 모든 점이 알약·자신 버튼 안에, 알약·버튼이 클릭 영역과 외곽 뷰 안에 들어오도록 보장한다.
 func widgetPagerMetrics(
     pageCount: Int,
     activePage: Int,
@@ -4174,6 +4173,9 @@ func widgetPagerMetrics(
     let outerSize = isVertical
         ? CGSize(width: outerCross, height: outerMain)
         : CGSize(width: outerMain, height: outerCross)
+    let hitRect = isVertical
+        ? CGRect(x: hitStart, y: 0, width: hitCross, height: outerMain)
+        : CGRect(x: 0, y: hitStart, width: outerMain, height: hitCross)
     let pillRect = isVertical
         ? CGRect(x: ((outerCross - pillCross) / 2).rounded(),
                  y: ((outerMain - pillThickness) / 2).rounded(),
@@ -4184,9 +4186,8 @@ func widgetPagerMetrics(
                  width: pillThickness,
                  height: pillCross)
 
+    var dotCenters: [CGFloat] = []
     var dotRects: [CGRect] = []
-    var buttonRects: [CGRect] = []
-    let sliceCross = hitCross / CGFloat(count)
     for idx in 0..<count {
         let d = (idx == clampedActive) ? activeDiameter : inactiveDiameter
         let r = d / 2
@@ -4194,19 +4195,33 @@ func widgetPagerMetrics(
         if isVertical {
             let cx = pillRect.midX + offset
             let cy = pillRect.midY
+            dotCenters.append(cx)
             dotRects.append(CGRect(x: cx - r, y: cy - r, width: d, height: d))
-            buttonRects.append(CGRect(x: hitStart + CGFloat(idx) * sliceCross, y: 0, width: sliceCross, height: outerMain))
         } else {
             let cx = pillRect.midX
             let cy = pillRect.midY - offset
+            dotCenters.append(cy)
             dotRects.append(CGRect(x: cx - r, y: cy - r, width: d, height: d))
-            let btnY = (hitStart + hitCross) - CGFloat(idx + 1) * sliceCross
-            buttonRects.append(CGRect(x: 0, y: btnY, width: outerMain, height: sliceCross))
+        }
+    }
+
+    var buttonRects: [CGRect] = []
+    for idx in 0..<count {
+        if isVertical {
+            let minX = (idx == 0) ? hitRect.minX : (dotCenters[idx - 1] + dotCenters[idx]) / 2
+            let maxX = (idx == count - 1) ? hitRect.maxX : (dotCenters[idx] + dotCenters[idx + 1]) / 2
+            buttonRects.append(CGRect(x: minX, y: 0, width: maxX - minX, height: outerMain))
+        } else {
+            // AppKit 기본 좌표계에서 idx 0 이 가장 위쪽(y 가 큰 쪽)
+            let maxY = (idx == 0) ? hitRect.maxY : (dotCenters[idx - 1] + dotCenters[idx]) / 2
+            let minY = (idx == count - 1) ? hitRect.minY : (dotCenters[idx] + dotCenters[idx + 1]) / 2
+            buttonRects.append(CGRect(x: 0, y: minY, width: outerMain, height: maxY - minY))
         }
     }
 
     return WidgetPagerMetrics(
         outerSize: outerSize,
+        hitRect: hitRect,
         pillRect: pillRect,
         pillCornerRadius: pillThickness / 2,
         dotRects: dotRects,
