@@ -51,7 +51,7 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
 | `icons` | 공급자(`provider` 값)별 아이콘 파일. 선택 사항입니다. |
 | `replaceSystemDock` | `true` 면 원래 Dock 을 숨기고 가장자리 끝까지 사용해 배치합니다(위치를 바꿔도 숨김은 유지). 기본값 `false`. |
 | `hiddenProviders` | 사용량 영역과 팝오버에서 숨길 공급자(`provider` 값) 목록. 기본값 `[]` (새 공급자는 기본 표시). |
-| `appearance` | 막대 모양. `iconSize`(32~96, 기본 44), `opacity`(0.2~1.0, 유리 판 불투명도, 기본 1.0), `position`(`bottom`·`top`·`left`·`right`, 기본 `bottom`), `autoHide`(자동으로 Dock 가리기와 보기, 기본 `false`), `magnification`(마우스 올릴 때 확대, 기본 `false`). 범위 밖 수는 가까운 끝값으로 맞추고, 모르는 `position` 은 오류로 처리합니다. 막대 빈 곳이나 블록 우클릭 메뉴에서도 바로 조절할 수 있습니다. |
+| `appearance` | 막대 모양. `iconSize`(32~96, 기본 44), `opacity`(0.2~1.0, 배경 유리 판 불투명도, 기본 1.0 — 우클릭 메뉴의 "투명도" 0%~80% 로 조절하며 0% 가 가장 불투명하고 올릴수록 투명해집니다. 아이콘·글자는 항상 불투명), `position`(`bottom`·`top`·`left`·`right`, 기본 `bottom`), `autoHide`(자동으로 Dock 가리기와 보기, 기본 `false`), `magnification`(마우스 올릴 때 확대, 기본 `false`). 범위 밖 수는 가까운 끝값으로 맞추고, 모르는 `position` 은 오류로 처리합니다. 막대 빈 곳이나 블록 우클릭 메뉴에서도 바로 조절할 수 있습니다. |
 | `stacks` | 막대에 둘 폴더 스택 목록(`path`, `sortBy`: `name`·`dateModified`·`dateAdded`·`kind`, `viewMode`: `grid`·`list`). 막대 빈 곳 우클릭 **폴더 스택 추가 (다운로드 등)…** 로 추가하고, 스택 타일 우클릭으로 정렬·보기 방식·제거를 바꿀 수 있습니다. |
 
 블록 종류:
