@@ -819,19 +819,21 @@ do {
     check("리뷰 must 2: fromBlock 명시 시 해당 블록 폴더만 이동",
           movedF2Explicit == movedF2)
 
-    // 기본 Dock 우클릭 메뉴(종료·강제 종료·가리기/보이기·옵션) 검증
+    // 기본 Dock 우클릭 메뉴(종료·강제 종료·가리기/보기·옵션) 검증
     let runningSpec = appContextMenuSpec(appID: "com.apple.Safari", isPinned: true, inFolder: false, isRunning: true, isHidden: false, hasURL: true, configEditable: true)
     let hiddenSpec = appContextMenuSpec(appID: "com.apple.Safari", isPinned: false, inFolder: false, isRunning: true, isHidden: true, hasURL: true, configEditable: true)
     let stoppedSpec = appContextMenuSpec(appID: "com.apple.Safari", isPinned: true, inFolder: false, isRunning: false, isHidden: false, hasURL: true, configEditable: true)
     let finderSpec = appContextMenuSpec(appID: finderBundleID, isPinned: true, inFolder: false, isRunning: true, isHidden: false, hasURL: true, configEditable: true)
-    check("실행 중 앱 우클릭: 종료·⌥강제 종료·가리기·⌥기타 가리기·모든 윈도우·옵션(Dock 에서 제거·로그인 시 열기·Finder 에서 보기)",
+    check("실행 중 앱 우클릭: 종료·⌥강제 종료·가리기/보기·⌥기타 가리기·모든 윈도우·옵션(Dock 에서 제거·로그인 시 열기·Finder 에서 보기)",
           runningSpec.actions.map(\.action) == [.showAllWindows, .hide, .hideOthers, .quit, .forceQuit]
+          && runningSpec.actions.first(where: { $0.action == .hide })?.title == "가리기"
           && runningSpec.actions.first(where: { $0.action == .forceQuit })?.isAlternate == true
           && runningSpec.actions.first(where: { $0.action == .hideOthers })?.isAlternate == true
           && runningSpec.options.map(\.action).contains(.toggleKeepInDock)
           && runningSpec.options.map(\.action).contains(.toggleLoginItem)
           && runningSpec.options.map(\.action).contains(.showInFinder)
           && hiddenSpec.actions.map(\.action).contains(.unhide)
+          && hiddenSpec.actions.first(where: { $0.action == .unhide })?.title == "보기"
           && stoppedSpec.actions.map(\.action) == [.open]
           && !finderSpec.actions.map(\.action).contains(.quit)
           && finderSpec.options.first(where: { $0.action == .toggleKeepInDock })?.isEnabled == false)
@@ -1157,6 +1159,40 @@ do {
           allTileContainersOK)
     check("리뷰 5 must 2: 가로 배치 실행 중·미실행 타일 높이 및 판 높이 완전 일치",
           alignmentOK)
+
+    // 0.6 가리기 회귀 시험 (가): 앱 타일 보조키 클릭(기본·⌘·⌥ 활성 앱 가리기·⌥ 비활성 앱 전환 후 이전 앱 가리기·⌥⌘ 기타 가리기)
+    check("0.6 앱 가리기 보조키 클릭: ⌥ 클릭(활성 앱=가리기, 비활성/가려짐=열고 이전 앱 가리기), ⌥⌘ 클릭(열고 기타 가리기), ⌘ 클릭(Finder 보기)",
+          classifyAppTileClick(hasCommand: false, hasOption: false, isTargetActiveAndVisible: true) == .openOrActivate
+          && classifyAppTileClick(hasCommand: false, hasOption: false, isTargetActiveAndVisible: false) == .openOrActivate
+          && classifyAppTileClick(hasCommand: true, hasOption: false, isTargetActiveAndVisible: true) == .revealInFinder
+          && classifyAppTileClick(hasCommand: false, hasOption: true, isTargetActiveAndVisible: true) == .hideTarget
+          && classifyAppTileClick(hasCommand: false, hasOption: true, isTargetActiveAndVisible: false) == .openAndHidePrevious
+          && classifyAppTileClick(hasCommand: true, hasOption: true, isTargetActiveAndVisible: true) == .openAndHideOthers
+          && classifyAppTileClick(hasCommand: true, hasOption: true, isTargetActiveAndVisible: false) == .openAndHideOthers)
+
+    // 0.6 가리기 회귀 시험 (나): 자동 가리기 네 위치 열린 유지 영역(메뉴 막대·시스템 Dock 예약 여백 연결 및 인접 모니터 배제)
+    let fullScreen = CGRect(x: 0, y: 0, width: 1920, height: 1200)
+    let topBarWithMenuGap = CGRect(x: 600, y: 1080, width: 720, height: 82)   // 메뉴 막대(1170~1200) 아래 배치
+    let rightBarWithDockGap = CGRect(x: 1750, y: 450, width: 64, height: 300) // 오른쪽 시스템 Dock 예약(98pt) 안쪽 배치
+    let bottomBarWithGap = CGRect(x: 600, y: 106, width: 720, height: 82)
+    let leftBarWithGap = CGRect(x: 106, y: 450, width: 64, height: 300)
+    check("0.6 자동 가리기 열린 유지 영역: 상·하·좌·우 가장자리~막대 사이 빈 구간 제거, 막대 밖 숨김, 인접 모니터 배제",
+          isInAutoHideKeepOpenZone(point: CGPoint(x: 960, y: 1200), visibleBarFrame: topBarWithMenuGap, screen: fullScreen, position: .top)
+          && isInAutoHideKeepOpenZone(point: CGPoint(x: 960, y: 1185), visibleBarFrame: topBarWithMenuGap, screen: fullScreen, position: .top)
+          && isInAutoHideKeepOpenZone(point: CGPoint(x: 960, y: 1120), visibleBarFrame: topBarWithMenuGap, screen: fullScreen, position: .top)
+          && !isInAutoHideKeepOpenZone(point: CGPoint(x: 960, y: 1040), visibleBarFrame: topBarWithMenuGap, screen: fullScreen, position: .top)
+          && !isInAutoHideKeepOpenZone(point: CGPoint(x: 960, y: 1210), visibleBarFrame: topBarWithMenuGap, screen: fullScreen, position: .top)
+          && isInAutoHideKeepOpenZone(point: CGPoint(x: 1920, y: 600), visibleBarFrame: rightBarWithDockGap, screen: fullScreen, position: .right)
+          && isInAutoHideKeepOpenZone(point: CGPoint(x: 1880, y: 600), visibleBarFrame: rightBarWithDockGap, screen: fullScreen, position: .right)
+          && isInAutoHideKeepOpenZone(point: CGPoint(x: 1780, y: 600), visibleBarFrame: rightBarWithDockGap, screen: fullScreen, position: .right)
+          && !isInAutoHideKeepOpenZone(point: CGPoint(x: 1700, y: 600), visibleBarFrame: rightBarWithDockGap, screen: fullScreen, position: .right)
+          && !isInAutoHideKeepOpenZone(point: CGPoint(x: 1930, y: 600), visibleBarFrame: rightBarWithDockGap, screen: fullScreen, position: .right)
+          && isInAutoHideKeepOpenZone(point: CGPoint(x: 960, y: 40), visibleBarFrame: bottomBarWithGap, screen: fullScreen, position: .bottom)
+          && !isInAutoHideKeepOpenZone(point: CGPoint(x: 960, y: 220), visibleBarFrame: bottomBarWithGap, screen: fullScreen, position: .bottom)
+          && !isInAutoHideKeepOpenZone(point: CGPoint(x: 960, y: -10), visibleBarFrame: bottomBarWithGap, screen: fullScreen, position: .bottom)
+          && isInAutoHideKeepOpenZone(point: CGPoint(x: 40, y: 600), visibleBarFrame: leftBarWithGap, screen: fullScreen, position: .left)
+          && !isInAutoHideKeepOpenZone(point: CGPoint(x: 200, y: 600), visibleBarFrame: leftBarWithGap, screen: fullScreen, position: .left)
+          && !isInAutoHideKeepOpenZone(point: CGPoint(x: -5, y: 600), visibleBarFrame: leftBarWithGap, screen: fullScreen, position: .left))
 }
 
 check("셸을 거치지 않음", try runCommand(["/bin/echo", "$HOME;", "a b"]) == Data("$HOME; a b\n".utf8))

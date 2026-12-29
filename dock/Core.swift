@@ -593,6 +593,22 @@ struct AppContextMenuEntry: Equatable {
     }
 }
 
+enum AppTileClickAction: Equatable, Sendable {
+    case openOrActivate
+    case revealInFinder
+    case hideTarget
+    case openAndHidePrevious
+    case openAndHideOthers
+}
+
+/// 앱 타일 클릭(기본·⌘·⌥·⌥⌘) 시 기본 Dock 과 같은 동작을 판정한다.
+func classifyAppTileClick(hasCommand: Bool, hasOption: Bool, isTargetActiveAndVisible: Bool) -> AppTileClickAction {
+    if hasCommand && hasOption { return .openAndHideOthers }
+    if hasCommand { return .revealInFinder }
+    if hasOption { return isTargetActiveAndVisible ? .hideTarget : .openAndHidePrevious }
+    return .openOrActivate
+}
+
 /// 앱 아이콘 우클릭 메뉴의 옵션 하위 메뉴와 실행 제어 항목을 구성한다.
 func appContextMenuSpec(
     appID: String,
@@ -627,7 +643,7 @@ func appContextMenuSpec(
     var actions: [AppContextMenuEntry] = []
     if isRunning {
         actions.append(AppContextMenuEntry("모든 윈도우 보기", action: .showAllWindows))
-        actions.append(AppContextMenuEntry(isHidden ? "보이기" : "가리기", action: isHidden ? .unhide : .hide))
+        actions.append(AppContextMenuEntry(isHidden ? "보기" : "가리기", action: isHidden ? .unhide : .hide))
         actions.append(AppContextMenuEntry("기타 가리기", action: .hideOthers, isAlternate: true))
         if appID != finderBundleID {
             actions.append(AppContextMenuEntry("종료", action: .quit))
@@ -1872,6 +1888,39 @@ func isInAutoHideTriggerZone(point: CGPoint, screen: CGRect, position: DockPosit
     case .left: return point.x <= screen.minX + edgeMargin
     case .right: return point.x >= screen.maxX - edgeMargin
     }
+}
+
+/// 자동 가리기에서 막대가 나와 있을 때(등장 애니메이션 중 포함) 열린 상태를 유지할 영역을 계산한다.
+/// 가장자리 감지 영역과 막대(상단 메뉴 막대·시스템 Dock 예약 여백 포함) 사이 빈 구간을 없앤다.
+func autoHideKeepOpenRect(visibleBarFrame: CGRect, screen: CGRect, position: DockPosition, margin: CGFloat = 16) -> CGRect {
+    guard visibleBarFrame.width > 0, visibleBarFrame.height > 0 else { return .null }
+    let expanded = visibleBarFrame.insetBy(dx: -margin, dy: -margin)
+    switch position {
+    case .bottom:
+        let minY = min(expanded.minY, screen.minY)
+        return CGRect(x: expanded.minX, y: minY, width: expanded.width, height: expanded.maxY - minY)
+    case .top:
+        let maxY = max(expanded.maxY, screen.maxY)
+        return CGRect(x: expanded.minX, y: expanded.minY, width: expanded.width, height: maxY - expanded.minY)
+    case .left:
+        let minX = min(expanded.minX, screen.minX)
+        return CGRect(x: minX, y: expanded.minY, width: expanded.maxX - minX, height: expanded.height)
+    case .right:
+        let maxX = max(expanded.maxX, screen.maxX)
+        return CGRect(x: expanded.minX, y: expanded.minY, width: maxX - expanded.minX, height: expanded.height)
+    }
+}
+
+/// 포인터가 주 화면 안에서 자동 가리기 열린 유지 영역(가장자리~막대)에 있는지 판정한다(인접 모니터 배제).
+func isInAutoHideKeepOpenZone(point: CGPoint, visibleBarFrame: CGRect, screen: CGRect, position: DockPosition, margin: CGFloat = 16) -> Bool {
+    guard point.x >= screen.minX && point.x <= screen.maxX
+            && point.y >= screen.minY && point.y <= screen.maxY else {
+        return false
+    }
+    let rect = autoHideKeepOpenRect(visibleBarFrame: visibleBarFrame, screen: screen, position: position, margin: margin)
+    guard !rect.isNull else { return false }
+    return point.x >= rect.minX && point.x <= rect.maxX
+        && point.y >= rect.minY && point.y <= rect.maxY
 }
 
 /// 자동 가리기 숨김 상태의 막대 화면 원점을 계산한다.

@@ -518,6 +518,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var renderedStacksPosition: DockPosition = .bottom
     var stackPopover: NSPopover?
     var isBarAutoHidden = false
+    var visibleBarFrame: NSRect = .zero
+    var openMenus = Set<ObjectIdentifier>()
     var autoHideTimer: Timer?
     var pointerGlobalMonitor: Any?
     var pointerLocalMonitor: Any?
@@ -614,6 +616,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             self?.refreshAppResources()
         }
         panel.orderFrontRegardless()
+        evaluateAutoHide(at: NSEvent.mouseLocation)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -761,6 +764,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let visibleOrigin = barOrigin(size: size, screen: screen.frame, visible: screen.visibleFrame,
                                       dock: readSystemDock(), replaceSystemDock: config.replaceSystemDock,
                                       position: position)
+        visibleBarFrame = NSRect(origin: visibleOrigin, size: size)
         let origin = (config.appearance.autoHide && isBarAutoHidden)
             ? hiddenBarOrigin(visibleOrigin: visibleOrigin, size: size, screen: screen.frame, position: position)
             : visibleOrigin
@@ -1202,6 +1206,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     func canAutoHideNow() -> Bool {
         config.appearance.autoHide
+            && openMenus.isEmpty
             && !isDragging && !isExternalDragging
             && folderPanel == nil && !popover.isShown
             && !(stackPopover?.isShown ?? false)
@@ -1258,11 +1263,17 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
     }
 
-    func handlePointerMoved(at screenPoint: NSPoint) {
+    func evaluateAutoHide(at screenPoint: NSPoint) {
         guard let screen = NSScreen.screens.first else { return }
         if config.appearance.autoHide {
             let inTrigger = isInAutoHideTriggerZone(point: screenPoint, screen: screen.frame, position: config.appearance.position)
-            let inBar = !isBarAutoHidden && panel.frame.insetBy(dx: -16, dy: -16).contains(screenPoint)
+            let barRect = visibleBarFrame.size == .zero ? panel.frame : visibleBarFrame
+            let inBar = !isBarAutoHidden && isInAutoHideKeepOpenZone(
+                point: screenPoint,
+                visibleBarFrame: barRect,
+                screen: screen.frame,
+                position: config.appearance.position
+            )
             if inTrigger || inBar || !canAutoHideNow() {
                 autoHideTimer?.invalidate()
                 autoHideTimer = nil
@@ -1276,14 +1287,19 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                     }
                 }
             }
-        } else if isBarAutoHidden {
+        } else {
             autoHideTimer?.invalidate()
             autoHideTimer = nil
-            setBarAutoHidden(false)
+            if isBarAutoHidden { setBarAutoHidden(false) }
         }
+    }
 
+    func handlePointerMoved(at screenPoint: NSPoint) {
+        evaluateAutoHide(at: screenPoint)
+
+        let barRect = visibleBarFrame.size == .zero ? panel.frame : visibleBarFrame
         if config.appearance.magnification && !currentMotion.reduceMotion && !isDragging && !isExternalDragging && !isBarAutoHidden {
-            if panel.frame.insetBy(dx: -12, dy: -12).contains(screenPoint) {
+            if barRect.insetBy(dx: -12, dy: -12).contains(screenPoint) {
                 applyMagnification(at: screenPoint)
             } else if isMagnified {
                 resetMagnification()
@@ -1337,12 +1353,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let snapshot = config
         let nextVal = !config.appearance.autoHide
         config.appearance.autoHide = nextVal
-        if !nextVal {
-            autoHideTimer?.invalidate()
-            autoHideTimer = nil
-            setBarAutoHidden(false)
-        }
         commitAppearance({ var a = $0; a.autoHide = nextVal; return a }, fallback: snapshot)
+        openMenus.removeAll()
+        DispatchQueue.main.async { [weak self] in
+            self?.evaluateAutoHide(at: NSEvent.mouseLocation)
+        }
     }
 
     @objc func toggleMagnification() {
@@ -2229,11 +2244,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 if !started {
                     let local = button.convert(event.locationInWindow, from: nil)
                     if button.bounds.contains(local) {
-                        if event.modifierFlags.contains(.command) {
-                            self.revealAppInFinder(appID: button.appID, fallbackURL: button.url)
-                        } else {
-                            self.openApp(button)
-                        }
+                        self.performAppTileClick(button, modifiers: event.modifierFlags)
                     }
                     return
                 }
@@ -2768,6 +2779,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         folderCellButtons = []
         if let closingPanel {
             animatePopupDismiss(closingPanel, animate: animate)
+            if animate {
+                evaluateAutoHide(at: NSEvent.mouseLocation)
+            }
         }
     }
 
@@ -3068,7 +3082,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleProportionallyUpOrDown
         button.toolTip = name
-        let itemMenu = AppIconMenu(appID: entry.id, isPinned: true, inFolder: loc)
+        let itemMenu = AppIconMenu(appID: entry.id, isPinned: true, inFolder: loc, pid: app?.processIdentifier)
         itemMenu.delegate = self
         button.menu = itemMenu
         button.onLeftMouseDown = { [weak self] btn, event in
@@ -3184,13 +3198,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 if !started {
                     let local = button.convert(event.locationInWindow, from: nil)
                     if button.bounds.contains(local) {
-                        let anchorBtn = self.openFolderAnchorButton
-                        let wasRunning = self.isAppCurrentlyRunning(button.appID)
-                        self.launchApp(button)
-                        self.closeExpandedFolder(animate: true)
-                        if let anchorBtn, !wasRunning {
-                            self.playLaunchBounce(on: anchorBtn, alreadyRunning: false)
-                        }
+                        self.performAppTileClick(button, modifiers: event.modifierFlags, folderAnchor: self.openFolderAnchorButton)
                     }
                 }
             default:
@@ -3274,26 +3282,84 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         layer.add(anim, forKey: "launchBounce")
     }
 
-    func launchApp(_ sender: BarButton) {
+    func launchApp(_ sender: BarButton, completion: (@MainActor () -> Void)? = nil) {
         if let running = runningApp(for: sender.appID), running.isHidden {
             running.unhide()
             running.activate(options: [.activateAllWindows])
         }
         guard let url = sender.url else {
             NSWorkspace.shared.runningApplications.first { "pid:\($0.processIdentifier)" == sender.appID }?.activate()
+            completion?()
             return
         }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
             if let error { NSLog("앱을 열지 못함: %@", error.localizedDescription) }
+            if let completion {
+                DispatchQueue.main.async { completion() }
+            }
         }
+    }
+
+    func openOrActivateApp(_ sender: BarButton, bounceAnchor: BarButton?, completion: (@MainActor () -> Void)? = nil) {
+        if appDrawer.isOpen { appDrawer.close(animate: true) }
+        let wasRunning = isAppCurrentlyRunning(sender.appID)
+        if let bounceAnchor {
+            if !wasRunning {
+                playLaunchBounce(on: bounceAnchor, alreadyRunning: false)
+            }
+        } else {
+            playLaunchBounce(on: sender, alreadyRunning: wasRunning)
+        }
+        launchApp(sender, completion: completion)
     }
 
     /// 실행과 전환이 같은 길: 실행 중이면 앞으로 나오고 닫히거나 최소화된 창도 다시 열린다(다시 열기 이벤트).
     @objc func openApp(_ sender: BarButton) {
-        if appDrawer.isOpen { appDrawer.close(animate: true) }
-        let wasRunning = isAppCurrentlyRunning(sender.appID)
-        playLaunchBounce(on: sender, alreadyRunning: wasRunning)
-        launchApp(sender)
+        openOrActivateApp(sender, bounceAnchor: nil)
+    }
+
+    func performAppTileClick(_ button: BarButton, modifiers: NSEvent.ModifierFlags, folderAnchor: BarButton? = nil) {
+        let targetRunning = runningApp(for: button.appID)
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let isTargetActiveAndVisible: Bool = {
+            guard let app = targetRunning, !app.isHidden else { return false }
+            return app.isActive || frontmost?.processIdentifier == app.processIdentifier
+        }()
+        let action = classifyAppTileClick(
+            hasCommand: modifiers.contains(.command),
+            hasOption: modifiers.contains(.option),
+            isTargetActiveAndVisible: isTargetActiveAndVisible
+        )
+        if folderAnchor != nil {
+            closeExpandedFolder(animate: true)
+        }
+        switch action {
+        case .revealInFinder:
+            revealAppInFinder(appID: button.appID, fallbackURL: button.url)
+        case .hideTarget:
+            if appDrawer.isOpen { appDrawer.close(animate: true) }
+            targetRunning?.hide()
+        case .openAndHidePrevious:
+            let prevToHide = frontmost
+            openOrActivateApp(button, bounceAnchor: folderAnchor) { [weak self] in
+                guard let self, let prev = prevToHide, !prev.isTerminated, !prev.isHidden else { return }
+                let prevID = prev.bundleIdentifier ?? "pid:\(prev.processIdentifier)"
+                if prevID != button.appID && prev.processIdentifier != self.runningApp(for: button.appID)?.processIdentifier {
+                    prev.hide()
+                }
+            }
+        case .openAndHideOthers:
+            openOrActivateApp(button, bounceAnchor: folderAnchor) {
+                for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && !app.isTerminated && !app.isHidden {
+                    let bundleID = app.bundleIdentifier ?? "pid:\(app.processIdentifier)"
+                    if bundleID != button.appID {
+                        app.hide()
+                    }
+                }
+            }
+        case .openOrActivate:
+            openOrActivateApp(button, bounceAnchor: folderAnchor)
+        }
     }
 
     // MARK: 사용량
@@ -3639,12 +3705,17 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 let enterStart = edgeOffsetRect(targetFrame, toward: newPosition, distance: 10)
                 self.panel.setFrame(enterStart, display: false)
                 self.panel.alphaValue = 0
-                NSAnimationContext.runAnimationGroup { ctx in
+                NSAnimationContext.runAnimationGroup({ ctx in
                     ctx.duration = motion.positionEnterDuration
                     ctx.timingFunction = self.uiEaseOut
                     self.panel.animator().alphaValue = 1
                     self.panel.animator().setFrame(targetFrame, display: true)
-                }
+                }, completionHandler: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.positionTransitionToken == token else { return }
+                        self.evaluateAutoHide(at: NSEvent.mouseLocation)
+                    }
+                })
             }
         })
     }
@@ -3785,6 +3856,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 showUsage()
                 applyOpacity()
                 performLayoutBar(animatedDuration: sizeChanged ? currentMotion.sizeTransitionDuration : 0)
+                if !isStartup {
+                    evaluateAutoHide(at: NSEvent.mouseLocation)
+                }
             }
             refreshUsage()
         } else {
@@ -3809,6 +3883,21 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 }
 
 @MainActor extension AppDelegate: NSMenuDelegate {
+    func menuWillOpen(_ targetMenu: NSMenu) {
+        openMenus.insert(ObjectIdentifier(targetMenu))
+        autoHideTimer?.invalidate()
+        autoHideTimer = nil
+    }
+
+    func menuDidClose(_ targetMenu: NSMenu) {
+        openMenus.remove(ObjectIdentifier(targetMenu))
+        if openMenus.isEmpty {
+            DispatchQueue.main.async { [weak self] in
+                self?.evaluateAutoHide(at: NSEvent.mouseLocation)
+            }
+        }
+    }
+
     private func makeAppContextMenuItem(_ entry: AppContextMenuEntry, appID: String, isPinned: Bool, pid: pid_t?, appPath: String?, showPID: Bool = false) -> NSMenuItem {
         let selector: Selector = switch entry.action {
         case .open: #selector(openContextApp(_:))
@@ -4090,7 +4179,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 }
 
 @MainActor extension AppDelegate: NSPopoverDelegate {
-    func popoverDidClose(_ notification: Notification) { removeClickMonitor() }
+    func popoverDidClose(_ notification: Notification) {
+        removeClickMonitor()
+        evaluateAutoHide(at: NSEvent.mouseLocation)
+    }
 }
 
 @MainActor extension AppDelegate: NSTextFieldDelegate {
