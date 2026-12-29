@@ -337,7 +337,7 @@ final class Gauge: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.tertiaryLabelColor.setFill()
+        NSColor(calibratedWhite: 1.0, alpha: 0.28).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 2, yRadius: 2).fill()
         guard let pct, pct > 0 else { return }
         (pct < 10 ? NSColor.systemRed : pct < 25 ? .systemOrange : .systemTeal).setFill()
@@ -1518,12 +1518,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             block.apps.map { tile($0, app: running[$0.id], pinnedBlockIndex: nil, position: position) }
         }
         if let title = block.title {
-            let field = label(title, size: 11, weight: .semibold, color: .secondaryLabelColor)
+            let field = label(title, size: 11, weight: .semibold, color: BarContrastStyle.primaryTextColor)
             field.lineBreakMode = .byTruncatingTail
-            let maxW = field.widthAnchor.constraint(lessThanOrEqualToConstant: isVertical ? 52 : 120)
+            let maxW = field.widthAnchor.constraint(lessThanOrEqualToConstant: isVertical ? 48 : 116)
             if isVertical { usageWrapConstraints.add(maxW) }
             maxW.isActive = true
-            views.insert(field, at: 0)
+            views.insert(wrapWithContrastBacking(field, cornerRadius: 6, x: 6, y: 2), at: 0)
         }
         let row = stack(views, isVertical ? .vertical : .horizontal, spacing: 6, align: isVertical ? .centerX : .centerY)
         let plate = BlockPlateView(content: row, isVertical: isVertical,
@@ -1533,21 +1533,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         return plate
     }
 
-    func runningMarkView(visible: Bool, isVertical: Bool) -> NSBox {
-        let mark = NSBox()
-        mark.boxType = .custom
-        mark.setAccessibilityElement(false)
-        mark.borderWidth = 0
-        mark.cornerRadius = 1.5
-        mark.fillColor = visible ? .secondaryLabelColor : .clear
-        mark.widthAnchor.constraint(equalToConstant: isVertical ? 3 : 12).isActive = true
-        mark.heightAnchor.constraint(equalToConstant: isVertical ? 12 : 3).isActive = true
-        return mark
-    }
-
     func makeTileContainer(button: BarButton, running: Bool, position: DockPosition) -> NSStackView {
         button.wantsLayer = true
-        let mark = runningMarkView(visible: running, isVertical: position.isVertical)
+        let mark = makeRunningMarkView(visible: running, isVertical: position.isVertical)
         let container: NSStackView = switch position {
         case .bottom:
             stack([button, mark], .vertical, spacing: 3, align: .centerX)
@@ -3003,7 +2991,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         caption.lineBreakMode = .byTruncatingTail
         caption.widthAnchor.constraint(equalToConstant: cellSize.width - 4).isActive = true
 
-        let mark = runningMarkView(visible: entry.running, isVertical: false)
+        let mark = makeRunningMarkView(visible: entry.running, isVertical: false)
         let cell = stack([button, caption, mark], .vertical, spacing: 2, align: .centerX)
         cell.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -3249,14 +3237,16 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             if isVertical {
                 let notice = NSTextField(wrappingLabelWithString: message)
                 notice.font = .systemFont(ofSize: 10)
-                notice.textColor = .secondaryLabelColor
+                notice.textColor = BarContrastStyle.secondaryTextColor
                 notice.alignment = .center
                 let w = notice.widthAnchor.constraint(lessThanOrEqualToConstant: max(44, config.appearance.iconSize + 8))
                 usageWrapConstraints.add(w)
                 w.isActive = true
-                content = stack([label("AI", size: 10, weight: .semibold), notice], .vertical, spacing: 2, align: .centerX)
+                content = stack([label("AI", size: 10, weight: .semibold, color: BarContrastStyle.primaryTextColor), notice],
+                                .vertical, spacing: 2, align: .centerX)
             } else {
-                content = stack([label("AI 사용량", size: 11, weight: .semibold), label(message, size: 11, color: .secondaryLabelColor)],
+                content = stack([label("AI 사용량", size: 11, weight: .semibold, color: BarContrastStyle.primaryTextColor),
+                                 label(message, size: 11, color: BarContrastStyle.secondaryTextColor)],
                                 .vertical, spacing: 3, align: .leading)
             }
         } else if isVertical {
@@ -3266,14 +3256,14 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             content = stack(visible.map(providerView), .horizontal, spacing: 16, align: .top)
             content.alphaValue = usageError == nil ? 1 : 0.4
         }
+        let backed = wrapWithContrastBacking(content, cornerRadius: 10, x: 8, y: 5)
         usageButton.subviews.forEach { $0.removeFromSuperview() }
-        content.translatesAutoresizingMaskIntoConstraints = false
-        usageButton.addSubview(content)
+        usageButton.addSubview(backed)
         NSLayoutConstraint.activate([
-            content.leadingAnchor.constraint(equalTo: usageButton.leadingAnchor),
-            content.trailingAnchor.constraint(equalTo: usageButton.trailingAnchor),
-            content.topAnchor.constraint(equalTo: usageButton.topAnchor),
-            content.bottomAnchor.constraint(equalTo: usageButton.bottomAnchor),
+            backed.leadingAnchor.constraint(equalTo: usageButton.leadingAnchor),
+            backed.trailingAnchor.constraint(equalTo: usageButton.trailingAnchor),
+            backed.topAnchor.constraint(equalTo: usageButton.topAnchor),
+            backed.bottomAnchor.constraint(equalTo: usageButton.bottomAnchor),
         ])
         let summary = usageMessage ?? visible.map { provider in
             let values = provider.meters.map { "\($0.name) \(percentText($0.leftPct)) 남음" }
@@ -3305,7 +3295,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     func verticalProviderView(_ provider: Provider) -> NSView {
         let icon = makeProviderIconView(provider)
         let pct = provider.meters.first?.leftPct
-        let text = label(percentText(pct), size: 10, weight: .medium)
+        let text = label(percentText(pct), size: 10, weight: .medium, color: BarContrastStyle.primaryTextColor)
         text.alignment = .center
         let item = stack([icon, text], .vertical, spacing: 2, align: .centerX)
         let detail = provider.meters.map { "\($0.name) \(percentText($0.leftPct))" }.joined(separator: " · ")
@@ -3316,14 +3306,15 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     func providerView(_ provider: Provider) -> NSView {
         let meters: [(name: String, leftPct: Double?)] = provider.meters.isEmpty ? [("", nil)] : provider.meters.map { ($0.name, $0.leftPct) }
         let views = meters.map { meter in
-            let text = label("\(meter.name) \(percentText(meter.leftPct))".trimmingCharacters(in: .whitespaces), size: 11)
+            let text = label("\(meter.name) \(percentText(meter.leftPct))".trimmingCharacters(in: .whitespaces),
+                             size: 11, color: BarContrastStyle.secondaryTextColor)
             let gauge = Gauge(meter.leftPct)
             let column = stack([text, gauge], .vertical, spacing: 3, align: .leading)
             column.widthAnchor.constraint(greaterThanOrEqualToConstant: 54).isActive = true
             gauge.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
             return column
         }
-        let name = label(provider.label, size: 11, weight: .semibold)
+        let name = label(provider.label, size: 11, weight: .semibold, color: BarContrastStyle.primaryTextColor)
         name.lineBreakMode = .byTruncatingTail
         name.widthAnchor.constraint(lessThanOrEqualToConstant: 120).isActive = true
         let icon = makeProviderIconView(provider)

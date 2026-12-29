@@ -167,7 +167,7 @@ struct Appearance: Codable, Equatable, Sendable {
     static func opacity(fromTransparencyPercent percent: Double) -> Double {
         let maxTransparent = (1.0 - minOpacity) * 100.0
         let clamped = min(max(0.0, percent), maxTransparent)
-        return clampOpacity(((100.0 - clamped) / 100.0 * 100.0).rounded() / 100.0)
+        return clampOpacity((100.0 - clamped).rounded() / 100.0)
     }
 
     init(iconSize: CGFloat = Self.defaultIconSize,
@@ -1895,6 +1895,69 @@ func updateRecentApps(_ recent: [String], terminatedID: String, pinnedIDs: Set<S
 /// 최근 사용 앱 중 현재 실행 중이거나 고정된 앱·미설치 앱을 제외하고 표시할 목록을 추린다.
 func visibleRecentApps(_ recent: [String], running: Set<String>, pinnedIDs: Set<String>, installed: (String) -> Bool, maxCount: Int = 3) -> [String] {
     Array(recent.filter { !running.contains($0) && !pinnedIDs.contains($0) && installed($0) }.prefix(maxCount))
+}
+
+/// 유리 판 위 글자·실행 표시가 배경 밝기·투명도·라이트/다크 모드와 무관하게 3:1 이상 대비를 유지하도록 쓰는 고정 색·바탕.
+enum BarContrastStyle {
+    static var scrimColor: NSColor { NSColor(calibratedRed: 0.07, green: 0.08, blue: 0.10, alpha: 0.72) }
+    static var primaryTextColor: NSColor { .white }
+    static var secondaryTextColor: NSColor { NSColor(calibratedWhite: 1.0, alpha: 0.84) }
+    static var runningDotColor: NSColor { .white }
+}
+
+/// Dock 판 위 글자 바로 뒤에 최소 어두운 바탕을 깔아 밝은·어두운 배경 모두에서 대비를 보장한다.
+@MainActor
+func wrapWithContrastBacking(_ content: NSView, cornerRadius: CGFloat = 10, x: CGFloat = 8, y: CGFloat = 4) -> NSBox {
+    let box = NSBox()
+    box.boxType = .custom
+    box.borderWidth = 0
+    box.cornerRadius = cornerRadius
+    box.fillColor = BarContrastStyle.scrimColor
+    box.contentViewMargins = .zero
+    box.translatesAutoresizingMaskIntoConstraints = false
+    content.translatesAutoresizingMaskIntoConstraints = false
+    box.addSubview(content)
+    NSLayoutConstraint.activate([
+        content.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: x),
+        content.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -x),
+        content.topAnchor.constraint(equalTo: box.topAnchor, constant: y),
+        content.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -y),
+    ])
+    return box
+}
+
+/// 실행 중 표시 점. 어두운 최소 바탕 캡슐 위에 흰 점을 올려 투명 유리·밝은/어두운 배경 모두에서 3:1 이상 대비를 확보한다.
+@MainActor
+func makeRunningMarkView(visible: Bool, isVertical: Bool) -> NSBox {
+    let outer = NSBox()
+    outer.boxType = .custom
+    outer.setAccessibilityElement(false)
+    outer.borderWidth = 0
+    outer.cornerRadius = 2.5
+    outer.fillColor = visible ? BarContrastStyle.scrimColor : .clear
+    outer.contentViewMargins = .zero
+    outer.translatesAutoresizingMaskIntoConstraints = false
+    outer.widthAnchor.constraint(equalToConstant: isVertical ? 5 : 14).isActive = true
+    outer.heightAnchor.constraint(equalToConstant: isVertical ? 14 : 5).isActive = true
+
+    if visible, let host = outer.contentView {
+        let inner = NSBox()
+        inner.boxType = .custom
+        inner.setAccessibilityElement(false)
+        inner.borderWidth = 0
+        inner.cornerRadius = 1.25
+        inner.fillColor = BarContrastStyle.runningDotColor
+        inner.contentViewMargins = .zero
+        inner.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(inner)
+        NSLayoutConstraint.activate([
+            inner.centerXAnchor.constraint(equalTo: host.centerXAnchor),
+            inner.centerYAnchor.constraint(equalTo: host.centerYAnchor),
+            inner.widthAnchor.constraint(equalToConstant: isVertical ? 2.5 : 10),
+            inner.heightAnchor.constraint(equalToConstant: isVertical ? 10 : 2.5),
+        ])
+    }
+    return outer
 }
 
 final class FlippedDocumentView: NSView {

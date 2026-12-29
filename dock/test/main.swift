@@ -1025,6 +1025,22 @@ do {
           && Appearance.opacity(fromTransparencyPercent: 80) == 0.2
           && Appearance.opacity(fromTransparencyPercent: 100) == 0.2
           && Appearance.opacity(fromTransparencyPercent: -10) == 1.0)
+
+    // 0.5 대비 회귀 시험: 실행 표시 점과 글자 바탕이 어두운 scrim + 흰 전경으로 배경·모드 무관 대비를 확보
+    let visibleMark = makeRunningMarkView(visible: true, isVertical: false)
+    let hiddenMark = makeRunningMarkView(visible: false, isVertical: false)
+    let innerDot = visibleMark.contentView?.subviews.first as? NSBox
+    let sampleText = NSTextField(labelWithString: "Claude 84%")
+    sampleText.textColor = BarContrastStyle.primaryTextColor
+    let backedBox = wrapWithContrastBacking(sampleText)
+    let scrimAlpha = BarContrastStyle.scrimColor.usingColorSpace(.sRGB)?.alphaComponent ?? 0
+    let fgLum = BarContrastStyle.primaryTextColor.usingColorSpace(.sRGB)?.brightnessComponent ?? 0
+    check("실행 표시·사용량 글자 대비: 최소 어두운 바탕(scrim alpha >= 0.65) + 흰 전경(>= 0.95) 적용",
+          visibleMark.fillColor == BarContrastStyle.scrimColor
+          && innerDot?.fillColor == BarContrastStyle.runningDotColor
+          && hiddenMark.fillColor == .clear && (hiddenMark.contentView?.subviews.isEmpty ?? true)
+          && backedBox.fillColor == BarContrastStyle.scrimColor
+          && scrimAlpha >= 0.65 && fgLum >= 0.95)
 }
 
 check("셸을 거치지 않음", try runCommand(["/bin/echo", "$HOME;", "a b"]) == Data("$HOME; a b\n".utf8))
