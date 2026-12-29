@@ -166,6 +166,8 @@ final class BarButton: NSButton {
         return nil
     }
     weak var tileView: NSView?
+    weak var cpuLabel: NSTextField?
+    weak var ramLabel: NSTextField?
     var axWindow: AXWindowHandle?
     var stackIndex: Int?
     var stackFileURL: URL?
@@ -337,7 +339,7 @@ final class Gauge: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.tertiaryLabelColor.setFill()
+        NSColor(calibratedWhite: 1.0, alpha: 0.28).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 2, yRadius: 2).fill()
         guard let pct, pct > 0 else { return }
         (pct < 10 ? NSColor.systemRed : pct < 25 ? .systemOrange : .systemTeal).setFill()
@@ -523,6 +525,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var knownLoginItemPaths: Set<String>?
     let axQueue = DispatchQueue(label: "lab.docklab.ax", qos: .utility)
     var axPollInFlight = false
+    let resourceQueue = DispatchQueue(label: "lab.docklab.resource", qos: .utility)
+    let resourceSampler = ProcessResourceSampler()
+    var resourcePollInFlight = false
+    var lastResourceSampleUptime: TimeInterval?
+    var cachedAppResources: [String: AppResourceUsage] = [:]
+    let resourceSlotHeights = NSHashTable<NSLayoutConstraint>.weakObjects()
     var cachedWindowsByPID: [pid_t: [AXWindowSnapshot]] = [:]
     var cachedBadgesByBundleID: [String: String] = [:]
     var cachedBadgesByTitle: [String: String] = [:]
@@ -596,9 +604,15 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         timer.tolerance = 15
         let minTimer = Timer.scheduledTimer(timeInterval: 4, target: self, selector: #selector(refreshMinimizedWindows), userInfo: nil, repeats: true)
         minTimer.tolerance = 1
+        let resTimer = Timer.scheduledTimer(timeInterval: 3, target: self, selector: #selector(refreshAppResources), userInfo: nil, repeats: true)
+        resTimer.tolerance = 0.5
         startWatchingTrash()
         installPointerMonitors()
         refreshMinimizedWindows()
+        refreshAppResources()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.refreshAppResources()
+        }
         panel.orderFrontRegardless()
     }
 
@@ -665,6 +679,26 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         for plate in blockPlates() {
             plate.applyMetrics(iconSize: iconW, opacity: opacity)
+        }
+        let slotH = resourceSlotHeight(forIconSize: iconW)
+        for constraint in resourceSlotHeights.allObjects where (constraint.firstItem as? NSView)?.window != nil {
+            constraint.constant = slotH
+        }
+        let resFontSize = resourceLabelFontSize(forIconSize: iconW)
+        let resFont = NSFont.monospacedDigitSystemFont(ofSize: resFontSize, weight: .medium)
+        let compact = iconW <= 28
+        for plate in blockPlates() {
+            for view in plate.contentStack.arrangedSubviews {
+                if let btn = tileButton(for: view) {
+                    btn.cpuLabel?.font = resFont
+                    btn.ramLabel?.font = resFont
+                    if let cpuLbl = btn.cpuLabel, let ramLbl = btn.ramLabel, !btn.appID.isEmpty {
+                        let lines = formatAppResourceLines(cachedAppResources[btn.appID], compact: compact)
+                        cpuLbl.stringValue = lines.cpu
+                        ramLbl.stringValue = lines.ram
+                    }
+                }
+            }
         }
     }
 
@@ -848,6 +882,61 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         layoutBar()
         refreshOpenFolderIfNeeded()
         refreshMinimizedWindows()
+        refreshAppResources()
+    }
+
+    // MARK: 실행 중 앱별 CPU·RAM % (libproc, 백그라운드 3초 갱신)
+
+    @objc func refreshAppResources() {
+        pollAppResources(force: false)
+    }
+
+    func pollAppResources(force: Bool) {
+        guard !isBarAutoHidden, !resourcePollInFlight else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force, shouldSkipResourceSample(now: now, lastSample: lastResourceSampleUptime) {
+            return
+        }
+        var seen: Set<String> = []
+        let roots: [RunningAppProcessRoot] = NSWorkspace.shared.runningApplications.compactMap { app in
+            guard app.activationPolicy == .regular && !app.isTerminated && app.processIdentifier > 0 else { return nil }
+            let id = app.bundleIdentifier ?? "pid:\(app.processIdentifier)"
+            guard seen.insert(id).inserted else { return nil }
+            let prefix = app.bundleURL?.path ?? ""
+            return RunningAppProcessRoot(appID: id, mainPID: app.processIdentifier, bundlePathPrefix: prefix)
+        }
+        guard !roots.isEmpty else {
+            if !cachedAppResources.isEmpty {
+                cachedAppResources = [:]
+                applyResourcesToVisibleTiles()
+            }
+            return
+        }
+        lastResourceSampleUptime = now
+        resourcePollInFlight = true
+        let sampler = resourceSampler
+        resourceQueue.async { [weak self] in
+            let next = sampler.sample(appRoots: roots)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.resourcePollInFlight = false
+                self.cachedAppResources = next
+                self.applyResourcesToVisibleTiles()
+            }
+        }
+    }
+
+    func applyResourcesToVisibleTiles() {
+        let compact = currentIconWidth() <= 28
+        for plate in blockPlates() {
+            for view in plate.contentStack.arrangedSubviews {
+                guard let btn = tileButton(for: view), !btn.appID.isEmpty,
+                      let cpuLbl = btn.cpuLabel, let ramLbl = btn.ramLabel else { continue }
+                let lines = formatAppResourceLines(cachedAppResources[btn.appID], compact: compact)
+                cpuLbl.stringValue = lines.cpu
+                ramLbl.stringValue = lines.ram
+            }
+        }
     }
 
     func positionAuxiliaryPlates() {
@@ -1159,6 +1248,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 panel.alphaValue = 1
                 performLayoutBar(animatedDuration: 0)
             }
+            // 자동 가리기에서 복귀 시 숨어 있던 구간을 평균내지 않도록 기준을 초기화하고 즉시 재수집한다.
+            let sampler = resourceSampler
+            resourceQueue.async { sampler.resetBaseline() }
+            pollAppResources(force: true)
         }
     }
 
@@ -1518,12 +1611,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             block.apps.map { tile($0, app: running[$0.id], pinnedBlockIndex: nil, position: position) }
         }
         if let title = block.title {
-            let field = label(title, size: 11, weight: .semibold, color: .secondaryLabelColor)
+            let field = label(title, size: 11, weight: .semibold, color: BarContrastStyle.primaryTextColor)
             field.lineBreakMode = .byTruncatingTail
-            let maxW = field.widthAnchor.constraint(lessThanOrEqualToConstant: isVertical ? 52 : 120)
+            let maxW = field.widthAnchor.constraint(lessThanOrEqualToConstant: isVertical ? 48 : 116)
             if isVertical { usageWrapConstraints.add(maxW) }
             maxW.isActive = true
-            views.insert(field, at: 0)
+            views.insert(wrapWithContrastBacking(field, cornerRadius: 6, x: 6, y: 2), at: 0)
         }
         let row = stack(views, isVertical ? .vertical : .horizontal, spacing: 6, align: isVertical ? .centerX : .centerY)
         let plate = BlockPlateView(content: row, isVertical: isVertical,
@@ -1533,34 +1626,21 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         return plate
     }
 
-    func runningMarkView(visible: Bool, isVertical: Bool) -> NSBox {
-        let mark = NSBox()
-        mark.boxType = .custom
-        mark.setAccessibilityElement(false)
-        mark.borderWidth = 0
-        mark.cornerRadius = 1.5
-        mark.fillColor = visible ? .secondaryLabelColor : .clear
-        mark.widthAnchor.constraint(equalToConstant: isVertical ? 3 : 12).isActive = true
-        mark.heightAnchor.constraint(equalToConstant: isVertical ? 12 : 3).isActive = true
-        return mark
-    }
-
-    func makeTileContainer(button: BarButton, running: Bool, position: DockPosition) -> NSStackView {
-        button.wantsLayer = true
-        let mark = runningMarkView(visible: running, isVertical: position.isVertical)
-        let container: NSStackView = switch position {
-        case .bottom:
-            stack([button, mark], .vertical, spacing: 3, align: .centerX)
-        case .top:
-            stack([mark, button], .vertical, spacing: 3, align: .centerX)
-        case .left:
-            stack([mark, button], .horizontal, spacing: 3, align: .centerY)
-        case .right:
-            stack([button, mark], .horizontal, spacing: 3, align: .centerY)
+    func makeTileContainer(button: BarButton, running: Bool, position: DockPosition, showResources: Bool = false) -> NSStackView {
+        let built = buildTileContainerView(
+            button: button,
+            running: running,
+            position: position,
+            iconSize: config.appearance.iconSize,
+            showResources: showResources,
+            usage: cachedAppResources[button.appID]
+        )
+        button.cpuLabel = built.cpuLabel
+        button.ramLabel = built.ramLabel
+        if let hCon = built.resourceSlotHeightConstraint {
+            resourceSlotHeights.add(hCon)
         }
-        container.wantsLayer = true
-        container.clipsToBounds = false
-        return container
+        return built.container
     }
 
     var trashURL: URL {
@@ -1795,7 +1875,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         width.isActive = true
         button.heightAnchor.constraint(equalTo: button.widthAnchor).isActive = true
 
-        let container = makeTileContainer(button: button, running: entry.running, position: position)
+        let container = makeTileContainer(button: button, running: entry.running, position: position, showResources: entry.running)
         button.tileView = container
         return container
     }
@@ -3003,7 +3083,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         caption.lineBreakMode = .byTruncatingTail
         caption.widthAnchor.constraint(equalToConstant: cellSize.width - 4).isActive = true
 
-        let mark = runningMarkView(visible: entry.running, isVertical: false)
+        let mark = makeRunningMarkView(visible: entry.running)
         let cell = stack([button, caption, mark], .vertical, spacing: 2, align: .centerX)
         cell.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -3249,14 +3329,16 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             if isVertical {
                 let notice = NSTextField(wrappingLabelWithString: message)
                 notice.font = .systemFont(ofSize: 10)
-                notice.textColor = .secondaryLabelColor
+                notice.textColor = BarContrastStyle.secondaryTextColor
                 notice.alignment = .center
                 let w = notice.widthAnchor.constraint(lessThanOrEqualToConstant: max(44, config.appearance.iconSize + 8))
                 usageWrapConstraints.add(w)
                 w.isActive = true
-                content = stack([label("AI", size: 10, weight: .semibold), notice], .vertical, spacing: 2, align: .centerX)
+                content = stack([label("AI", size: 10, weight: .semibold, color: BarContrastStyle.primaryTextColor), notice],
+                                .vertical, spacing: 2, align: .centerX)
             } else {
-                content = stack([label("AI 사용량", size: 11, weight: .semibold), label(message, size: 11, color: .secondaryLabelColor)],
+                content = stack([label("AI 사용량", size: 11, weight: .semibold, color: BarContrastStyle.primaryTextColor),
+                                 label(message, size: 11, color: BarContrastStyle.secondaryTextColor)],
                                 .vertical, spacing: 3, align: .leading)
             }
         } else if isVertical {
@@ -3266,14 +3348,14 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             content = stack(visible.map(providerView), .horizontal, spacing: 16, align: .top)
             content.alphaValue = usageError == nil ? 1 : 0.4
         }
+        let backed = wrapWithContrastBacking(content, cornerRadius: 10, x: 8, y: 5)
         usageButton.subviews.forEach { $0.removeFromSuperview() }
-        content.translatesAutoresizingMaskIntoConstraints = false
-        usageButton.addSubview(content)
+        usageButton.addSubview(backed)
         NSLayoutConstraint.activate([
-            content.leadingAnchor.constraint(equalTo: usageButton.leadingAnchor),
-            content.trailingAnchor.constraint(equalTo: usageButton.trailingAnchor),
-            content.topAnchor.constraint(equalTo: usageButton.topAnchor),
-            content.bottomAnchor.constraint(equalTo: usageButton.bottomAnchor),
+            backed.leadingAnchor.constraint(equalTo: usageButton.leadingAnchor),
+            backed.trailingAnchor.constraint(equalTo: usageButton.trailingAnchor),
+            backed.topAnchor.constraint(equalTo: usageButton.topAnchor),
+            backed.bottomAnchor.constraint(equalTo: usageButton.bottomAnchor),
         ])
         let summary = usageMessage ?? visible.map { provider in
             let values = provider.meters.map { "\($0.name) \(percentText($0.leftPct)) 남음" }
@@ -3305,7 +3387,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     func verticalProviderView(_ provider: Provider) -> NSView {
         let icon = makeProviderIconView(provider)
         let pct = provider.meters.first?.leftPct
-        let text = label(percentText(pct), size: 10, weight: .medium)
+        let text = label(percentText(pct), size: 10, weight: .medium, color: BarContrastStyle.primaryTextColor)
         text.alignment = .center
         let item = stack([icon, text], .vertical, spacing: 2, align: .centerX)
         let detail = provider.meters.map { "\($0.name) \(percentText($0.leftPct))" }.joined(separator: " · ")
@@ -3316,14 +3398,15 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     func providerView(_ provider: Provider) -> NSView {
         let meters: [(name: String, leftPct: Double?)] = provider.meters.isEmpty ? [("", nil)] : provider.meters.map { ($0.name, $0.leftPct) }
         let views = meters.map { meter in
-            let text = label("\(meter.name) \(percentText(meter.leftPct))".trimmingCharacters(in: .whitespaces), size: 11)
+            let text = label("\(meter.name) \(percentText(meter.leftPct))".trimmingCharacters(in: .whitespaces),
+                             size: 11, color: BarContrastStyle.secondaryTextColor)
             let gauge = Gauge(meter.leftPct)
             let column = stack([text, gauge], .vertical, spacing: 3, align: .leading)
             column.widthAnchor.constraint(greaterThanOrEqualToConstant: 54).isActive = true
             gauge.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
             return column
         }
-        let name = label(provider.label, size: 11, weight: .semibold)
+        let name = label(provider.label, size: 11, weight: .semibold, color: BarContrastStyle.primaryTextColor)
         name.lineBreakMode = .byTruncatingTail
         name.widthAnchor.constraint(lessThanOrEqualToConstant: 120).isActive = true
         let icon = makeProviderIconView(provider)

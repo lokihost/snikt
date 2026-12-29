@@ -1025,6 +1025,137 @@ do {
           && Appearance.opacity(fromTransparencyPercent: 80) == 0.2
           && Appearance.opacity(fromTransparencyPercent: 100) == 0.2
           && Appearance.opacity(fromTransparencyPercent: -10) == 1.0)
+
+    // 0.5 대비·실행 표시 원형(5x5pt) 회귀 시험
+    let visibleMark = makeRunningMarkView(visible: true)
+    let hiddenMark = makeRunningMarkView(visible: false)
+    visibleMark.layoutSubtreeIfNeeded()
+    let sampleText = NSTextField(labelWithString: "Claude 84%")
+    sampleText.textColor = BarContrastStyle.primaryTextColor
+    let backedBox = wrapWithContrastBacking(sampleText)
+    let scrimAlpha = BarContrastStyle.scrimColor.usingColorSpace(.sRGB)?.alphaComponent ?? 0
+    let fgLum = BarContrastStyle.primaryTextColor.usingColorSpace(.sRGB)?.brightnessComponent ?? 0
+    check("실행 표시 5pt 원형 및 대비(최소 어두운 바탕 + 흰 전경)",
+          visibleMark.fittingSize == CGSize(width: 5, height: 5)
+          && visibleMark.cornerRadius == 2.5
+          && visibleMark.fillColor == BarContrastStyle.runningDotColor
+          && visibleMark.borderColor == BarContrastStyle.scrimColor
+          && visibleMark.borderWidth == 1.0
+          && hiddenMark.fillColor == .clear && hiddenMark.borderWidth == 0
+          && backedBox.fillColor == BarContrastStyle.scrimColor
+          && scrimAlpha >= 0.65 && fgLum >= 0.95)
+
+    // 0.5 앱별 CPU·RAM % 계산(합산·분모)·도우미 귀속(WebKit 책임 PID·중첩 번들·pid -1 방어)·표기 규칙 검증
+    let calcNormal = computeAppResourcePercents(
+        deltaCPUNs: 480_000_000,
+        elapsedNs: 3_000_000_000,
+        coreCount: 8,
+        totalFootprintBytes: 858_993_459,
+        physicalMemoryBytes: 17_179_869_184
+    )
+    let calcTiny = computeAppResourcePercents(
+        deltaCPUNs: 10_000_000,
+        elapsedNs: 3_000_000_000,
+        coreCount: 8,
+        totalFootprintBytes: 50_000_000,
+        physicalMemoryBytes: 17_179_869_184
+    )
+    let roots = [
+        RunningAppProcessRoot(appID: "com.google.Chrome", mainPID: 100, bundlePathPrefix: "/Applications/Google Chrome.app"),
+        RunningAppProcessRoot(appID: "com.apple.Safari", mainPID: 200, bundlePathPrefix: "/Applications/Safari.app"),
+        RunningAppProcessRoot(appID: "com.apple.dt.Xcode", mainPID: 400, bundlePathPrefix: "/Applications/Xcode.app"),
+        RunningAppProcessRoot(appID: "com.apple.iphonesimulator", mainPID: 401, bundlePathPrefix: "/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app"),
+        RunningAppProcessRoot(appID: "com.invalid.a", mainPID: -1, bundlePathPrefix: ""),
+        RunningAppProcessRoot(appID: "com.invalid.b", mainPID: -1, bundlePathPrefix: ""),
+    ]
+    let parentMap: [Int32: Int32] = [101: 1, 102: 100, 103: 102, 205: 1, 300: 1]
+    let pathMap: [Int32: String] = [
+        101: "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper",
+        102: "/usr/bin/helper-child",
+        103: "/usr/bin/grandchild",
+        205: "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent",
+        402: "/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app/Contents/MacOS/SimulatorHelper",
+        300: "/usr/bin/unrelated",
+    ]
+    check("앱별 CPU·RAM % 계산·표기·귀속(WebKit 책임 PID·중첩 번들 최장 경로·pid -1 중복 방어·최소 수집 간격)",
+          formatResourcePercent(nil) == "-"
+          && formatResourcePercent(0.0) == "<1%"
+          && formatResourcePercent(0.4) == "<1%"
+          && formatResourcePercent(2.4) == "2%"
+          && formatResourcePercent(2.6) == "3%"
+          && formatAppResourceLines(calcNormal) == ("C 2%", "M 5%")
+          && formatAppResourceLines(calcTiny) == ("C <1%", "M <1%")
+          && formatAppResourceLines(calcTiny, compact: true) == ("C<1%", "M<1%")
+          && formatAppResourceLines(nil) == ("C -", "M -")
+          && matchProcessToApp(pid: 100, path: "", appRoots: roots, parentMap: parentMap, pathMap: pathMap) == "com.google.Chrome"
+          && matchProcessToApp(pid: 101, path: pathMap[101]!, appRoots: roots, parentMap: parentMap, pathMap: pathMap) == "com.google.Chrome"
+          && matchProcessToApp(pid: 103, path: pathMap[103]!, appRoots: roots, parentMap: parentMap, pathMap: pathMap) == "com.google.Chrome"
+          && matchProcessToApp(pid: 205, path: pathMap[205]!, appRoots: roots, parentMap: parentMap, pathMap: pathMap, responsiblePID: 200) == "com.apple.Safari"
+          && matchProcessToApp(pid: 402, path: pathMap[402]!, appRoots: roots, parentMap: parentMap, pathMap: pathMap) == "com.apple.iphonesimulator"
+          && matchProcessToApp(pid: 300, path: pathMap[300]!, appRoots: roots, parentMap: parentMap, pathMap: pathMap) == nil
+          && shouldSkipResourceSample(now: 10.5, lastSample: 10.0) == true
+          && shouldSkipResourceSample(now: 12.0, lastSample: 10.0) == false
+          && shouldSkipResourceSample(now: 10.0, lastSample: nil) == false)
+
+    // 리뷰 5 must 1·must 2·should 4 회귀 시험:
+    // 앱 공용 buildTileContainerView(네 위치 × 24pt/32pt/44pt) — 예외 없음, 24pt/32pt 폭 이하, 가로 배치 실행·미실행 아이콘 높이·판 높이 일치
+    var allTileContainersOK = true
+    var alignmentOK = true
+    for pos in DockPosition.allCases {
+        for sz in [CGFloat(24), CGFloat(32), CGFloat(44)] {
+            let btnRun = NSButton(title: "", target: nil, action: nil)
+            btnRun.translatesAutoresizingMaskIntoConstraints = false
+            btnRun.widthAnchor.constraint(equalToConstant: sz).isActive = true
+            btnRun.heightAnchor.constraint(equalToConstant: sz).isActive = true
+            let builtRun = buildTileContainerView(
+                button: btnRun,
+                running: true,
+                position: pos,
+                iconSize: sz,
+                showResources: true,
+                usage: AppResourceUsage(cpuPct: 0.4, ramPct: 12.0)
+            )
+            builtRun.container.layoutSubtreeIfNeeded()
+            let expectedCPU = sz <= 28 ? "C<1%" : "C <1%"
+            let expectedRAM = sz <= 28 ? "M12%" : "M 12%"
+            if builtRun.cpuLabel?.stringValue != expectedCPU || builtRun.ramLabel?.stringValue != expectedRAM
+                || builtRun.container.fittingSize.width > sz + 0.5 {
+                allTileContainersOK = false
+            }
+
+            if !pos.isVertical {
+                let btnStop = NSButton(title: "", target: nil, action: nil)
+                btnStop.translatesAutoresizingMaskIntoConstraints = false
+                btnStop.widthAnchor.constraint(equalToConstant: sz).isActive = true
+                btnStop.heightAnchor.constraint(equalToConstant: sz).isActive = true
+                let builtStop = buildTileContainerView(
+                    button: btnStop,
+                    running: false,
+                    position: pos,
+                    iconSize: sz,
+                    showResources: false,
+                    usage: nil
+                )
+                builtStop.container.layoutSubtreeIfNeeded()
+                let rowRun = NSStackView(views: [builtRun.container])
+                let rowStop = NSStackView(views: [builtStop.container])
+                let plateRun = BlockPlateView(content: rowRun, isVertical: false, isEmptyApps: false, opacity: 0.2)
+                let plateStop = BlockPlateView(content: rowStop, isVertical: false, isEmptyApps: false, opacity: 0.2)
+                plateRun.applyMetrics(iconSize: sz, opacity: 0.2)
+                plateStop.applyMetrics(iconSize: sz, opacity: 0.2)
+                plateRun.layoutSubtreeIfNeeded()
+                plateStop.layoutSubtreeIfNeeded()
+                if abs(builtRun.container.fittingSize.height - builtStop.container.fittingSize.height) > 0.5
+                    || abs(plateRun.fittingSize.height - plateStop.fittingSize.height) > 0.5 {
+                    alignmentOK = false
+                }
+            }
+        }
+    }
+    check("리뷰 5 must 1·should 4: 앱 공용 buildTileContainerView(네 위치 × 24/32/44pt) 예외 없음 및 폭 내 수납",
+          allTileContainersOK)
+    check("리뷰 5 must 2: 가로 배치 실행 중·미실행 타일 높이 및 판 높이 완전 일치",
+          alignmentOK)
 }
 
 check("셸을 거치지 않음", try runCommand(["/bin/echo", "$HOME;", "a b"]) == Data("$HOME; a b\n".utf8))

@@ -1,6 +1,7 @@
 // 화면과 무관한 로직. test.sh 가 검사한다.
 import CoreGraphics
 import AppKit
+import Darwin
 import Foundation
 
 // MARK: 설정
@@ -167,7 +168,7 @@ struct Appearance: Codable, Equatable, Sendable {
     static func opacity(fromTransparencyPercent percent: Double) -> Double {
         let maxTransparent = (1.0 - minOpacity) * 100.0
         let clamped = min(max(0.0, percent), maxTransparent)
-        return clampOpacity(((100.0 - clamped) / 100.0 * 100.0).rounded() / 100.0)
+        return clampOpacity((100.0 - clamped).rounded() / 100.0)
     }
 
     init(iconSize: CGFloat = Self.defaultIconSize,
@@ -1897,6 +1898,380 @@ func visibleRecentApps(_ recent: [String], running: Set<String>, pinnedIDs: Set<
     Array(recent.filter { !running.contains($0) && !pinnedIDs.contains($0) && installed($0) }.prefix(maxCount))
 }
 
+/// 유리 판 위 글자·실행 표시가 배경 밝기·투명도·라이트/다크 모드와 무관하게 3:1 이상 대비를 유지하도록 쓰는 고정 색·바탕.
+enum BarContrastStyle {
+    static var scrimColor: NSColor { NSColor(calibratedRed: 0.07, green: 0.08, blue: 0.10, alpha: 0.72) }
+    static var primaryTextColor: NSColor { .white }
+    static var secondaryTextColor: NSColor { NSColor(calibratedWhite: 1.0, alpha: 0.84) }
+    static var runningDotColor: NSColor { .white }
+}
+
+/// Dock 판 위 글자 바로 뒤에 최소 어두운 바탕을 깔아 밝은·어두운 배경 모두에서 대비를 보장한다.
+@MainActor
+func wrapWithContrastBacking(_ content: NSView, cornerRadius: CGFloat = 10, x: CGFloat = 8, y: CGFloat = 4) -> NSBox {
+    let box = NSBox()
+    box.boxType = .custom
+    box.borderWidth = 0
+    box.cornerRadius = cornerRadius
+    box.fillColor = BarContrastStyle.scrimColor
+    box.contentViewMargins = .zero
+    box.translatesAutoresizingMaskIntoConstraints = false
+    content.translatesAutoresizingMaskIntoConstraints = false
+    box.addSubview(content)
+    NSLayoutConstraint.activate([
+        content.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: x),
+        content.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -x),
+        content.topAnchor.constraint(equalTo: box.topAnchor, constant: y),
+        content.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -y),
+    ])
+    return box
+}
+
+/// 실행 중 표시 점(지름 5pt 원). 흰 중심 + 어두운 1pt 테두리로 네 위치·밝은/어두운 배경 모두에서 대비를 확보한다.
+@MainActor
+func makeRunningMarkView(visible: Bool) -> NSBox {
+    let dot = NSBox()
+    dot.boxType = .custom
+    dot.setAccessibilityElement(false)
+    dot.cornerRadius = 2.5
+    dot.borderWidth = visible ? 1.0 : 0
+    dot.borderColor = visible ? BarContrastStyle.scrimColor : .clear
+    dot.fillColor = visible ? BarContrastStyle.runningDotColor : .clear
+    dot.contentViewMargins = .zero
+    dot.translatesAutoresizingMaskIntoConstraints = false
+    dot.widthAnchor.constraint(equalToConstant: 5).isActive = true
+    dot.heightAnchor.constraint(equalToConstant: 5).isActive = true
+    return dot
+}
+
+// MARK: 실행 중 앱별 CPU·RAM 점유율 (libproc)
+
+struct AppResourceUsage: Equatable, Sendable {
+    let cpuPct: Double?
+    let ramPct: Double?
+}
+
+struct RunningAppProcessRoot: Equatable, Sendable {
+    let appID: String
+    let mainPID: Int32
+    let bundlePathPrefix: String
+}
+
+/// CPU/RAM % 표기 규칙: nil 이면 "-", 1% 미만은 "<1%", 1% 이상은 반올림 정수 "%".
+func formatResourcePercent(_ pct: Double?) -> String {
+    guard let pct, pct.isFinite, pct >= 0 else { return "-" }
+    if pct < 1.0 { return "<1%" }
+    return "\(min(100, Int(pct.rounded())))%"
+}
+
+func formatAppResourceLines(_ usage: AppResourceUsage?, compact: Bool = false) -> (cpu: String, ram: String) {
+    let sep = compact ? "" : " "
+    return ("C\(sep)\(formatResourcePercent(usage?.cpuPct))", "M\(sep)\(formatResourcePercent(usage?.ramPct))")
+}
+
+/// 아이콘 크기에 맞춰 C/M 두 줄 글자 크기를 조절한다(24pt 자동 축소에서도 % 가 잘리지 않게).
+func resourceLabelFontSize(forIconSize iconSize: CGFloat) -> CGFloat {
+    if iconSize <= 28 { return 6.0 }
+    if iconSize <= 34 { return 7.0 }
+    return 8.5
+}
+
+/// 가로 배치에서 모든 타일(실행 중/미실행/서랍/휴지통/폴더)이 같은 기준선·판 높이를 쓰도록 C/M 자리 높이를 계산한다.
+func resourceSlotHeight(forIconSize iconSize: CGFloat) -> CGFloat {
+    let lineH = ceil(resourceLabelFontSize(forIconSize: iconSize) * 1.25)
+    return lineH * 2 + 2
+}
+
+/// 가로 배치 막대 판의 공통 높이(아이콘 + 원 + C/M 자리 + 상하 여백).
+func uniformHorizontalPlateHeight(forIconSize iconSize: CGFloat) -> CGFloat {
+    iconSize + 2 + 5 + 2 + resourceSlotHeight(forIconSize: iconSize) + 12
+}
+
+/// 직전 수집에서 최소 간격(기본 1.5초)이 안 지났으면 중복 수집을 건너뛴다(앱 전환 시 CPU 튐 방지).
+func shouldSkipResourceSample(now: TimeInterval, lastSample: TimeInterval?, minInterval: TimeInterval = 1.5) -> Bool {
+    guard let lastSample else { return false }
+    return (now - lastSample) < minInterval
+}
+
+/// 아이콘 + 5pt 원형 실행 표시 + (실행 중 앱일 때) C/M % 알약을 한 타일 컨테이너로 조립한다.
+/// 가로 배치에서는 미실행·서랍·휴지통·폴더 타일에도 같은 높이의 빈 자리를 두어 모든 아이콘 중심선을 한 줄로 맞춘다.
+@MainActor
+func buildTileContainerView(
+    button: NSView,
+    running: Bool,
+    position: DockPosition,
+    iconSize: CGFloat,
+    showResources: Bool,
+    usage: AppResourceUsage?
+) -> (container: NSStackView, cpuLabel: NSTextField?, ramLabel: NSTextField?, resourceSlotHeightConstraint: NSLayoutConstraint?) {
+    button.wantsLayer = true
+    let mark = makeRunningMarkView(visible: running)
+    var parts: [NSView] = [button, mark]
+    var backedRef: NSView?
+    var cpuLbl: NSTextField?
+    var ramLbl: NSTextField?
+    var slotHConstraint: NSLayoutConstraint?
+
+    let slotH = resourceSlotHeight(forIconSize: iconSize)
+    if showResources && running {
+        let fontSize = resourceLabelFontSize(forIconSize: iconSize)
+        let lines = formatAppResourceLines(usage, compact: iconSize <= 28)
+        let font = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .medium)
+        let c = NSTextField(labelWithString: lines.cpu)
+        c.font = font
+        c.textColor = BarContrastStyle.primaryTextColor
+        c.alignment = .center
+        let r = NSTextField(labelWithString: lines.ram)
+        r.font = font
+        r.textColor = BarContrastStyle.secondaryTextColor
+        r.alignment = .center
+        cpuLbl = c
+        ramLbl = r
+
+        let metricsStack = NSStackView(views: [c, r])
+        metricsStack.orientation = .vertical
+        metricsStack.spacing = 0
+        metricsStack.alignment = .centerX
+        let padX: CGFloat = iconSize <= 28 ? 1 : 2
+        let backed = wrapWithContrastBacking(metricsStack, cornerRadius: 5, x: padX, y: 1)
+        let hCon = backed.heightAnchor.constraint(equalToConstant: slotH)
+        hCon.isActive = true
+        slotHConstraint = hCon
+        backedRef = backed
+        parts.append(backed)
+    } else if !position.isVertical {
+        let spacer = NSView()
+        spacer.translatesAutoresizingMaskIntoConstraints = false
+        spacer.widthAnchor.constraint(equalToConstant: 1).isActive = true
+        let hCon = spacer.heightAnchor.constraint(equalToConstant: slotH)
+        hCon.isActive = true
+        slotHConstraint = hCon
+        parts.append(spacer)
+    }
+
+    let container = NSStackView(views: parts)
+    container.orientation = .vertical
+    container.spacing = 2
+    container.alignment = .centerX
+    container.wantsLayer = true
+    container.clipsToBounds = false
+    if let backedRef {
+        backedRef.widthAnchor.constraint(lessThanOrEqualTo: button.widthAnchor).isActive = true
+    }
+    return (container, cpuLbl, ramLbl, slotHConstraint)
+}
+
+/// 전체 코어 대비 CPU % 와 물리 메모리 대비 RAM(phys_footprint) % 를 계산한다.
+func computeAppResourcePercents(
+    deltaCPUNs: UInt64?,
+    elapsedNs: UInt64,
+    coreCount: Int,
+    totalFootprintBytes: UInt64,
+    physicalMemoryBytes: UInt64
+) -> AppResourceUsage {
+    let cpuPct: Double?
+    if let deltaCPUNs, elapsedNs > 0, coreCount > 0 {
+        let denom = Double(elapsedNs) * Double(coreCount)
+        cpuPct = min(100.0, max(0.0, (Double(deltaCPUNs) / denom) * 100.0))
+    } else {
+        cpuPct = nil
+    }
+    let ramPct: Double?
+    if physicalMemoryBytes > 0 {
+        ramPct = min(100.0, max(0.0, (Double(totalFootprintBytes) / Double(physicalMemoryBytes)) * 100.0))
+    } else {
+        ramPct = nil
+    }
+    return AppResourceUsage(cpuPct: cpuPct, ramPct: ramPct)
+}
+
+/// 프로세스 귀속용 사전(PID 맵 + 가장 긴 번들 경로 우선 정렬)을 수집 1회당 한 번만 만든다.
+struct ProcessAppIndex: Sendable {
+    let byPID: [Int32: String]
+    let rootsByLongestPath: [RunningAppProcessRoot]
+
+    init(appRoots: [RunningAppProcessRoot]) {
+        let valid = appRoots.filter { $0.mainPID > 0 }
+        self.byPID = Dictionary(valid.map { ($0.mainPID, $0.appID) }, uniquingKeysWith: { first, _ in first })
+        self.rootsByLongestPath = appRoots
+            .filter { !$0.bundlePathPrefix.isEmpty }
+            .sorted { $0.bundlePathPrefix.count > $1.bundlePathPrefix.count }
+    }
+
+    func matchByPath(_ path: String) -> String? {
+        guard !path.isEmpty else { return nil }
+        for root in rootsByLongestPath {
+            if path == root.bundlePathPrefix || path.hasPrefix(root.bundlePathPrefix + "/") {
+                return root.appID
+            }
+        }
+        return nil
+    }
+}
+
+/// 개별 프로세스(pid/실행경로/책임 PID/부모 사슬)가 어느 실행 중 앱에 속하는지 찾는다.
+func matchProcessToApp(
+    pid: Int32,
+    path: String,
+    index: ProcessAppIndex,
+    parentMap: [Int32: Int32],
+    pathMap: [Int32: String] = [:],
+    responsiblePID: Int32? = nil
+) -> String? {
+    if pid > 0, let direct = index.byPID[pid] { return direct }
+    if let byPath = index.matchByPath(path) { return byPath }
+    if let rpid = responsiblePID, rpid > 0, rpid != pid {
+        if let hit = index.byPID[rpid] { return hit }
+        if let rPath = pathMap[rpid], let hit = index.matchByPath(rPath) { return hit }
+    }
+    var cur = parentMap[pid] ?? 0
+    var hops = 0
+    while cur > 1 && hops < 12 {
+        if let hit = index.byPID[cur] { return hit }
+        if let ancPath = pathMap[cur], let hit = index.matchByPath(ancPath) { return hit }
+        let next = parentMap[cur] ?? 0
+        if next == cur { break }
+        cur = next
+        hops += 1
+    }
+    return nil
+}
+
+func matchProcessToApp(
+    pid: Int32,
+    path: String,
+    appRoots: [RunningAppProcessRoot],
+    parentMap: [Int32: Int32],
+    pathMap: [Int32: String] = [:],
+    responsiblePID: Int32? = nil
+) -> String? {
+    matchProcessToApp(pid: pid, path: path, index: ProcessAppIndex(appRoots: appRoots),
+                      parentMap: parentMap, pathMap: pathMap, responsiblePID: responsiblePID)
+}
+
+/// WebKit 도우미 등 launchd 산하 XPC 프로세스의 책임 PID 를 런타임 dlsym 으로만 조회한다(링크 의존 없음).
+private let responsiblePIDLookup: (@convention(c) (pid_t) -> pid_t)? = {
+    guard let handle = dlopen(nil, RTLD_LAZY),
+          let sym = dlsym(handle, "responsibility_get_pid_responsible_for_pid") else { return nil }
+    return unsafeBitCast(sym, to: (@convention(c) (pid_t) -> pid_t).self)
+}()
+
+/// libproc(proc_listallpids·proc_pidpath·proc_pidinfo·proc_pid_rusage) 만으로 실행 중 앱별 CPU·RAM % 를 수집한다.
+final class ProcessResourceSampler: @unchecked Sendable {
+    private var prevCPUTimeNs: [Int32: UInt64] = [:]
+    private var prevTimestampNs: UInt64?
+    private let timebaseNumer: UInt64
+    private let timebaseDenom: UInt64
+    private let coreCount: Int
+    private let physicalMemory: UInt64
+    let useResponsibilityAPI: Bool
+
+    init(useResponsibilityAPI: Bool = true) {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        self.timebaseNumer = UInt64(max(1, info.numer))
+        self.timebaseDenom = UInt64(max(1, info.denom))
+        self.coreCount = max(1, ProcessInfo.processInfo.processorCount)
+        self.physicalMemory = ProcessInfo.processInfo.physicalMemory
+        self.useResponsibilityAPI = useResponsibilityAPI
+    }
+
+    func resetBaseline() {
+        prevCPUTimeNs = [:]
+        prevTimestampNs = nil
+    }
+
+    private func machTicksToNs(_ ticks: UInt64) -> UInt64 {
+        let (hi, lo) = ticks.multipliedFullWidth(by: timebaseNumer)
+        if hi == 0 { return lo / timebaseDenom }
+        return (ticks / timebaseDenom) &* timebaseNumer
+    }
+
+    func sample(appRoots: [RunningAppProcessRoot]) -> [String: AppResourceUsage] {
+        let validRoots = appRoots.filter { $0.mainPID > 0 }
+        guard !validRoots.isEmpty else {
+            resetBaseline()
+            return [:]
+        }
+        let appIndex = ProcessAppIndex(appRoots: validRoots)
+        let nowNs = machTicksToNs(mach_absolute_time())
+        let estimatedCount = proc_listallpids(nil, 0)
+        guard estimatedCount > 0 else { return [:] }
+        let cap = Int(estimatedCount) + 64
+        var pids = [pid_t](repeating: 0, count: cap)
+        let count = Int(proc_listallpids(&pids, Int32(cap * MemoryLayout<pid_t>.size)))
+        guard count > 0 else { return [:] }
+
+        var parentMap: [Int32: Int32] = [:]
+        var pathMap: [Int32: String] = [:]
+        var pathBuf = [CChar](repeating: 0, count: 4096)
+
+        for i in 0..<count {
+            let pid = pids[i]
+            guard pid > 0 else { continue }
+            var bsd = proc_bsdinfo()
+            let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+            if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSize) == bsdSize {
+                parentMap[pid] = Int32(bsd.pbi_ppid)
+            }
+            let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+            if pathLen > 0 {
+                let bytes = pathBuf.prefix(Int(pathLen)).map { UInt8(bitPattern: $0) }
+                pathMap[pid] = String(decoding: bytes, as: UTF8.self)
+            }
+        }
+
+        var cpuByApp: [String: UInt64] = [:]
+        var ramByApp: [String: UInt64] = [:]
+        var hasDeltaByApp: Set<String> = []
+        var nextCPUTimeNs: [Int32: UInt64] = [:]
+        let elapsedNs: UInt64 = prevTimestampNs.map { nowNs > $0 ? nowNs - $0 : 0 } ?? 0
+
+        for i in 0..<count {
+            let pid = pids[i]
+            guard pid > 0 else { continue }
+            let respPID: Int32? = (useResponsibilityAPI ? responsiblePIDLookup?(pid) : nil)
+            guard let appID = matchProcessToApp(pid: pid, path: pathMap[pid] ?? "", index: appIndex,
+                                                parentMap: parentMap, pathMap: pathMap, responsiblePID: respPID) else {
+                continue
+            }
+            var rusage = rusage_info_v4()
+            let ok = withUnsafeMutablePointer(to: &rusage) { ptr in
+                ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rptr in
+                    proc_pid_rusage(pid, RUSAGE_INFO_V4, rptr) == 0
+                }
+            }
+            guard ok else { continue }
+            ramByApp[appID, default: 0] &+= rusage.ri_phys_footprint
+            let totalTicks = rusage.ri_user_time &+ rusage.ri_system_time
+            let totalNs = machTicksToNs(totalTicks)
+            nextCPUTimeNs[pid] = totalNs
+            if elapsedNs > 0, let prev = prevCPUTimeNs[pid], totalNs >= prev {
+                cpuByApp[appID, default: 0] &+= (totalNs - prev)
+                hasDeltaByApp.insert(appID)
+            }
+        }
+
+        prevCPUTimeNs = nextCPUTimeNs
+        prevTimestampNs = nowNs
+
+        var result: [String: AppResourceUsage] = [:]
+        for root in validRoots {
+            let id = root.appID
+            guard let ramBytes = ramByApp[id] else { continue }
+            let delta: UInt64? = (elapsedNs > 0 && hasDeltaByApp.contains(id)) ? (cpuByApp[id] ?? 0) : nil
+            result[id] = computeAppResourcePercents(
+                deltaCPUNs: delta,
+                elapsedNs: elapsedNs,
+                coreCount: coreCount,
+                totalFootprintBytes: ramBytes,
+                physicalMemoryBytes: physicalMemory
+            )
+        }
+        return result
+    }
+}
+
 final class FlippedDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
@@ -1978,14 +2353,16 @@ final class BlockPlateView: NSView {
     let glass = NSGlassEffectView()
     let contentStack: NSStackView
     let bodyView: NSView
+    let isVertical: Bool
     private var thicknessConstraint: NSLayoutConstraint?
     private var minLengthConstraint: NSLayoutConstraint?
     let isEmptyApps: Bool
 
     init(content: NSStackView, isVertical: Bool, isEmptyApps: Bool, opacity: Double) {
         self.contentStack = content
+        self.isVertical = isVertical
         self.isEmptyApps = isEmptyApps
-        let body = inset(content, x: isVertical ? 0 : 12, y: isVertical ? 12 : 0)
+        let body = inset(content, x: isVertical ? 6 : 12, y: isVertical ? 12 : 6)
         self.bodyView = body
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
@@ -2017,8 +2394,8 @@ final class BlockPlateView: NSView {
         ])
 
         let thickness = isVertical
-            ? widthAnchor.constraint(equalToConstant: 64)
-            : heightAnchor.constraint(equalToConstant: 64)
+            ? widthAnchor.constraint(greaterThanOrEqualToConstant: 64)
+            : heightAnchor.constraint(equalToConstant: uniformHorizontalPlateHeight(forIconSize: Appearance.defaultIconSize))
         thickness.isActive = true
         thicknessConstraint = thickness
 
@@ -2033,10 +2410,10 @@ final class BlockPlateView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     func applyMetrics(iconSize: CGFloat, opacity: Double) {
-        let thickness = iconSize + 20
+        let thickness = isVertical ? (iconSize + 20) : uniformHorizontalPlateHeight(forIconSize: iconSize)
         thicknessConstraint?.constant = thickness
         minLengthConstraint?.constant = iconSize + 24
-        glass.cornerRadius = min(32, max(14, (thickness * 0.3125).rounded()))
+        glass.cornerRadius = min(32, max(14, ((iconSize + 20) * 0.3125).rounded()))
         glass.alphaValue = CGFloat(opacity)
     }
 }
