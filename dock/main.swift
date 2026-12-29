@@ -584,10 +584,11 @@ final class CircularGaugeView: NSView {
     }
 }
 
-/// 위젯 페이지가 2쪽 이상일 때 끝에 놓는 Liquid Glass 점 표시기.
+/// 위젯 페이지가 2쪽 이상일 때 끝에 놓는 Liquid Glass 점 표시기(밝은 배경 대비용 어두운 바탕 포함).
 @MainActor
 final class WidgetPagerView: NSView {
     let glass = NSGlassEffectView()
+    let scrimBox = NSBox()
     var onSelectPage: ((Int) -> Void)?
     var onScroll: ((NSEvent) -> Void)?
     private let pageCount: Int
@@ -601,10 +602,18 @@ final class WidgetPagerView: NSView {
         wantsLayer = true
 
         glass.style = .regular
-        glass.cornerRadius = 10
+        glass.cornerRadius = 11
         glass.alphaValue = CGFloat(opacity)
         glass.translatesAutoresizingMaskIntoConstraints = false
         addSubview(glass)
+
+        scrimBox.boxType = .custom
+        scrimBox.borderWidth = 0
+        scrimBox.cornerRadius = 9
+        scrimBox.fillColor = BarContrastStyle.scrimColor
+        scrimBox.contentViewMargins = .zero
+        scrimBox.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(scrimBox)
 
         var dots: [NSView] = []
         for idx in 0..<pageCount {
@@ -617,7 +626,7 @@ final class WidgetPagerView: NSView {
             btn.image = NSImage(size: NSSize(width: 10, height: 10), flipped: false) { rect in
                 let r: CGFloat = isCurrent ? 3.3 : 2.6
                 let dotRect = NSRect(x: rect.midX - r, y: rect.midY - r, width: r * 2, height: r * 2)
-                NSColor.white.withAlphaComponent(isCurrent ? 0.95 : 0.34).setFill()
+                NSColor.white.withAlphaComponent(isCurrent ? 0.96 : 0.38).setFill()
                 NSBezierPath(ovalIn: dotRect).fill()
                 return true
             }
@@ -634,12 +643,16 @@ final class WidgetPagerView: NSView {
         addSubview(dotsStack)
 
         let mainLen = widgetPagerOuterLength(pageCount: pageCount, isVertical: isVertical)
-        let crossLen = max(36, min(crossThickness, CGFloat(pageCount) * 15 + 14))
+        let crossLen = max(38, min(crossThickness, CGFloat(pageCount) * 15 + 16))
         NSLayoutConstraint.activate([
             glass.leadingAnchor.constraint(equalTo: leadingAnchor),
             glass.trailingAnchor.constraint(equalTo: trailingAnchor),
             glass.topAnchor.constraint(equalTo: topAnchor),
             glass.bottomAnchor.constraint(equalTo: bottomAnchor),
+            scrimBox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            scrimBox.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+            scrimBox.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            scrimBox.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
             dotsStack.centerXAnchor.constraint(equalTo: centerXAnchor),
             dotsStack.centerYAnchor.constraint(equalTo: centerYAnchor),
             widthAnchor.constraint(equalToConstant: isVertical ? crossLen : mainLen),
@@ -921,8 +934,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var currentCalendarDisplay: CalendarWidgetDisplay = .permissionNeeded
     var clockTimer: Timer?
     weak var liveClockTimeLabel: NSTextField?
+    weak var liveClockSecondsLabel: NSTextField?
     weak var liveClockDateLabel: NSTextField?
     var liveClockSize: WidgetDisplaySize = .compact
+    var liveClockIsVertical = false
     var settingsWindowController: SettingsWindowController?
     var isBarAutoHidden = false
     var autoHideTransitionToken = 0
@@ -1296,22 +1311,37 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         applyIconMetrics(preferred)
         let maxLen = maxBarLength(screen: screen.frame, visible: screen.visibleFrame,
                                   position: position, replaceSystemDock: config.replaceSystemDock)
+        let hasLeading = !nonWidgetArrangedSubviews().isEmpty
         let initialHeadroom = barHeadroomInsets(iconSize: preferred,
                                                 position: position,
                                                 magnification: config.appearance.magnification,
                                                 reduceMotion: currentMotion.reduceMotion)
-        let measured = nonWidgetBarMeasuredLength(position: position, headroom: initialHeadroom)
+        let initialWidgetReserve = minimumSingleWidgetBudget(
+            enabled: config.enabledWidgets,
+            hasLeadingPlates: hasLeading,
+            iconSize: preferred,
+            isVertical: position.isVertical,
+            spacing: bar.spacing
+        )
+        let measured = nonWidgetBarMeasuredLength(position: position, headroom: initialHeadroom) + initialWidgetReserve
         var effective = fittedIconSize(base: preferred, count: max(scalableCount, 1), measuredLength: measured,
                                        screen: screen.frame, visible: screen.visibleFrame,
                                        position: position, replaceSystemDock: config.replaceSystemDock)
-        if effective != preferred {
-            for _ in 0..<8 {
+        if effective != preferred || measured > maxLen {
+            for _ in 0..<10 {
                 applyIconMetrics(effective)
                 let loopHeadroom = barHeadroomInsets(iconSize: effective,
                                                      position: position,
                                                      magnification: config.appearance.magnification,
                                                      reduceMotion: currentMotion.reduceMotion)
-                let remeasured = nonWidgetBarMeasuredLength(position: position, headroom: loopHeadroom)
+                let loopReserve = minimumSingleWidgetBudget(
+                    enabled: config.enabledWidgets,
+                    hasLeadingPlates: hasLeading,
+                    iconSize: effective,
+                    isVertical: position.isVertical,
+                    spacing: bar.spacing
+                )
+                let remeasured = nonWidgetBarMeasuredLength(position: position, headroom: loopHeadroom) + loopReserve
                 guard remeasured > maxLen, effective > Appearance.minDisplayIconSize else { break }
                 let next = iconSize(base: effective, count: max(scalableCount, 1), overflow: remeasured - maxLen)
                 if next >= effective { break }
@@ -1320,10 +1350,45 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             applyIconMetrics(effective)
         }
 
-        let finalHeadroom = barHeadroomInsets(iconSize: effective,
+        var finalHeadroom = barHeadroomInsets(iconSize: effective,
                                               position: position,
                                               magnification: config.appearance.magnification,
                                               reduceMotion: currentMotion.reduceMotion)
+        if !config.enabledWidgets.isEmpty {
+            let finalNonWidget = nonWidgetBarMeasuredLength(position: position, headroom: finalHeadroom)
+            let minNeeded = minimumSingleWidgetBudget(
+                enabled: config.enabledWidgets,
+                hasLeadingPlates: hasLeading,
+                iconSize: effective,
+                isVertical: position.isVertical,
+                spacing: bar.spacing
+            )
+            // 아이콘을 최소 크기까지 줄여도 위젯 1개 자리가 안 나오면 위젯은 숨겨지므로 아이콘만 불필요하게 작아지지 않게 위젯 예약 없이 다시 맞춘다.
+            if maxLen - finalNonWidget < minNeeded && effective < preferred {
+                applyIconMetrics(preferred)
+                let unreservedMeasured = nonWidgetBarMeasuredLength(position: position, headroom: initialHeadroom)
+                var restored = fittedIconSize(base: preferred, count: max(scalableCount, 1), measuredLength: unreservedMeasured,
+                                              screen: screen.frame, visible: screen.visibleFrame,
+                                              position: position, replaceSystemDock: config.replaceSystemDock)
+                if restored != preferred || unreservedMeasured > maxLen {
+                    for _ in 0..<10 {
+                        applyIconMetrics(restored)
+                        let h = barHeadroomInsets(iconSize: restored, position: position, magnification: config.appearance.magnification, reduceMotion: currentMotion.reduceMotion)
+                        let rem = nonWidgetBarMeasuredLength(position: position, headroom: h)
+                        guard rem > maxLen, restored > Appearance.minDisplayIconSize else { break }
+                        let next = iconSize(base: restored, count: max(scalableCount, 1), overflow: rem - maxLen)
+                        if next >= restored { break }
+                        restored = next
+                    }
+                }
+                effective = restored
+                applyIconMetrics(effective)
+                finalHeadroom = barHeadroomInsets(iconSize: effective,
+                                                  position: position,
+                                                  magnification: config.appearance.magnification,
+                                                  reduceMotion: currentMotion.reduceMotion)
+            }
+        }
         bar.edgeInsets = finalHeadroom
         updateWidgetsForLayout(maxBarLen: maxLen, effectiveIconSize: effective, position: position, headroom: finalHeadroom)
 
@@ -5147,17 +5212,18 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             }
             applySyncAction(outcome.syncAction, alertOnFailure: !isStartup)
             syncStartAtLogin()
-            syncWidgetControllers()
             if posChanged {
                 transitionBarPosition(from: oldPosition, to: loaded.appearance.position) {
                     self.refreshApps()
                     self.showUsage()
+                    self.syncWidgetControllers()
                     self.applyOpacity()
                     self.syncSmartHideTimer()
                 }
             } else {
                 refreshApps()
                 showUsage()
+                syncWidgetControllers()
                 applyOpacity()
                 performLayoutBar(animatedDuration: sizeChanged ? currentMotion.sizeTransitionDuration : 0)
                 if !isStartup {
@@ -5611,7 +5677,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let nonWidgetLen = nonWidgetBarMeasuredLength(position: position, headroom: headroom)
         let remaining = max(0, maxBarLen - nonWidgetLen)
         let enabled = config.enabledWidgets
-        let plan = planWidgetLayout(
+        var plan = planWidgetLayout(
             enabled: enabled,
             remainingLength: remaining,
             hasLeadingPlates: !nonWidgetViews.isEmpty,
@@ -5622,53 +5688,83 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         )
         widgetPageIndex = plan.activePage
 
+        func renderPlan(_ targetPlan: WidgetLayoutPlan) {
+            for plate in widgetPlates {
+                bar.removeArrangedSubview(plate)
+                plate.removeFromSuperview()
+            }
+            widgetPlates = []
+            if let pager = widgetPagerView {
+                bar.removeArrangedSubview(pager)
+                pager.removeFromSuperview()
+                widgetPagerView = nil
+            }
+            liveClockTimeLabel = nil
+            liveClockSecondsLabel = nil
+            liveClockDateLabel = nil
+
+            guard !targetPlan.visibleWidgets.isEmpty else { return }
+
+            let crossThickness = position.isVertical
+                ? (effectiveIconSize + 20)
+                : uniformHorizontalPlateHeight(forIconSize: effectiveIconSize, style: resourceStyle)
+
+            widgetPlates = targetPlan.visibleWidgets.map { planned in
+                makeWidgetPlate(
+                    planned: planned,
+                    iconSize: effectiveIconSize,
+                    position: position,
+                    crossThickness: crossThickness,
+                    pageCount: targetPlan.pageCount
+                )
+            }
+            if targetPlan.showsPager {
+                let pager = WidgetPagerView(
+                    pageCount: targetPlan.pageCount,
+                    activePage: targetPlan.activePage,
+                    isVertical: position.isVertical,
+                    opacity: config.appearance.opacity,
+                    crossThickness: crossThickness
+                )
+                pager.menu = menu
+                pager.onSelectPage = { [weak self] target in
+                    self?.selectWidgetPage(target, pageCount: targetPlan.pageCount)
+                }
+                pager.onScroll = { [weak self] event in
+                    self?.handleWidgetScrollEvent(event, pageCount: targetPlan.pageCount)
+                }
+                widgetPagerView = pager
+            }
+
+            positionAuxiliaryPlates()
+            for plate in widgetPlates {
+                plate.applyMetrics(iconSize: effectiveIconSize, opacity: config.appearance.opacity, resourceStyle: resourceStyle)
+            }
+        }
+
         let sig = widgetRenderSignature(plan: plan, iconSize: effectiveIconSize, position: position)
-        guard sig != renderedWidgetPlanSignature else { return }
-        renderedWidgetPlanSignature = sig
-
-        for plate in widgetPlates {
-            bar.removeArrangedSubview(plate)
-            plate.removeFromSuperview()
+        if sig != renderedWidgetPlanSignature {
+            renderedWidgetPlanSignature = sig
+            renderPlan(plan)
         }
-        widgetPlates = []
-        if let pager = widgetPagerView {
-            bar.removeArrangedSubview(pager)
-            pager.removeFromSuperview()
-            widgetPagerView = nil
-        }
-        liveClockTimeLabel = nil
-        liveClockDateLabel = nil
 
-        guard !plan.visibleWidgets.isEmpty else { return }
-
-        let crossThickness = position.isVertical
-            ? (effectiveIconSize + 20)
-            : uniformHorizontalPlateHeight(forIconSize: effectiveIconSize, style: resourceStyle)
-
-        widgetPlates = plan.visibleWidgets.map { planned in
-            makeWidgetPlate(planned: planned, iconSize: effectiveIconSize, position: position, crossThickness: crossThickness)
-        }
-        if plan.showsPager {
-            let pager = WidgetPagerView(
-                pageCount: plan.pageCount,
-                activePage: plan.activePage,
-                isVertical: position.isVertical,
-                opacity: config.appearance.opacity,
-                crossThickness: crossThickness
-            )
-            pager.menu = menu
-            pager.onSelectPage = { [weak self] target in
-                self?.selectWidgetPage(target, pageCount: plan.pageCount)
+        if !widgetPlates.isEmpty {
+            let actualBarLen = position.isVertical ? bar.fittingSize.height : bar.fittingSize.width
+            if actualBarLen > maxBarLen + 0.5 {
+                let tightened = max(0, remaining - (actualBarLen - maxBarLen) - 1)
+                plan = planWidgetLayout(
+                    enabled: enabled,
+                    remainingLength: tightened,
+                    hasLeadingPlates: !nonWidgetViews.isEmpty,
+                    iconSize: effectiveIconSize,
+                    isVertical: position.isVertical,
+                    spacing: bar.spacing,
+                    currentPage: widgetPageIndex
+                )
+                widgetPageIndex = plan.activePage
+                renderedWidgetPlanSignature = widgetRenderSignature(plan: plan, iconSize: effectiveIconSize, position: position)
+                renderPlan(plan)
             }
-            pager.onScroll = { [weak self] event in
-                self?.handleWidgetScrollEvent(event, pageCount: plan.pageCount)
-            }
-            widgetPagerView = pager
-        }
-
-        positionAuxiliaryPlates()
-        for plate in widgetPlates {
-            plate.applyMetrics(iconSize: effectiveIconSize, opacity: config.appearance.opacity, resourceStyle: resourceStyle)
         }
     }
 
@@ -5826,6 +5922,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         musicSnapshots = [:]
         musicScriptInFlight = []
+        deniedMusicAutomationBundleIDs.removeAll()
     }
 
     func applyMusicSnapshot(_ snapshot: MusicTrackSnapshot) {
@@ -5846,6 +5943,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func handleMusicPlayerAppTerminated(bundleID: String) {
+        deniedMusicAutomationBundleIDs.remove(bundleID)
         guard config.enabledWidgets.contains(.music) else { return }
         musicSnapshots.removeValue(forKey: bundleID)
         invalidateWidgetsAndRelayout()
@@ -5883,7 +5981,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         return "stopped\t\t"
         """
         musicScriptQueue.async { [weak self] in
-            let res = runOsascriptOffMain(source: script, timeout: 2.5)
+            let res = runOsascriptOffMain(source: script, timeout: 15.0)
             let parsed = parseMusicAppleScriptResult(
                 output: res.output,
                 errorText: res.errorText,
@@ -6132,15 +6230,19 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         clockTimer?.invalidate()
         clockTimer = nil
         liveClockTimeLabel = nil
+        liveClockSecondsLabel = nil
         liveClockDateLabel = nil
     }
 
     func refreshClockWidgetTick() {
         guard config.enabledWidgets.contains(.clock) else { return }
         guard let timeLbl = liveClockTimeLabel, let dateLbl = liveClockDateLabel else { return }
-        let display = formatClockWidget(now: Date(), size: liveClockSize)
+        let display = formatClockWidget(now: Date(), size: liveClockSize, isVertical: liveClockIsVertical)
         if timeLbl.stringValue != display.timeText {
             timeLbl.stringValue = display.timeText
+        }
+        if let secLbl = liveClockSecondsLabel, let sec = display.secondsText, secLbl.stringValue != sec {
+            secLbl.stringValue = sec
         }
         if dateLbl.stringValue != display.dateText {
             dateLbl.stringValue = display.dateText
@@ -6192,45 +6294,34 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         return box
     }
 
-    func makeWidgetPlate(planned: PlannedWidget, iconSize: CGFloat, position: DockPosition, crossThickness: CGFloat) -> BlockPlateView {
+    func makeWidgetPlate(planned: PlannedWidget, iconSize: CGFloat, position: DockPosition, crossThickness: CGFloat, pageCount: Int) -> BlockPlateView {
         let isVertical = position.isVertical
-        let innerMainLen = max(44, planned.mainAxisLength - 24)
-        let innerCrossLen = isVertical ? max(44, iconSize + 8) : max(36, crossThickness - 12)
-
-        let pageCountForScroll = { [weak self] () -> Int in
-            guard let self else { return 1 }
-            guard let screen = NSScreen.screens.first else { return 1 }
-            let maxLen = maxBarLength(screen: screen.frame, visible: screen.visibleFrame, position: position, replaceSystemDock: self.config.replaceSystemDock)
-            let headroom = self.bar.edgeInsets
-            let remaining = max(0, maxLen - self.nonWidgetBarMeasuredLength(position: position, headroom: headroom))
-            return planWidgetLayout(
-                enabled: self.config.enabledWidgets,
-                remainingLength: remaining,
-                hasLeadingPlates: !self.nonWidgetArrangedSubviews().isEmpty,
-                iconSize: iconSize,
-                isVertical: isVertical,
-                spacing: self.bar.spacing,
-                currentPage: self.widgetPageIndex
-            ).pageCount
-        }
+        // BlockPlateView 패딩(주축 24·교차축 12) + wrapWithContrastBacking 패딩(가로: x=8·y=4 → 16·8 / 세로: x=4·y=5 → 8·10)
+        let backingX: CGFloat = isVertical ? 4 : 8
+        let backingY: CGFloat = isVertical ? 5 : 4
+        let totalMainPad: CGFloat = 24 + (isVertical ? backingY * 2 : backingX * 2)
+        let totalCrossPad: CGFloat = 12 + (isVertical ? backingX * 2 : backingY * 2)
+        let innerMainLen = max(32, planned.mainAxisLength - totalMainPad)
+        let innerCrossLen = isVertical
+            ? max(36, crossThickness - totalCrossPad)
+            : max(32, crossThickness - totalCrossPad)
 
         let box = WidgetScrollBoxView()
         box.translatesAutoresizingMaskIntoConstraints = false
         box.onScroll = { [weak self] event in
-            guard let self else { return }
-            self.handleWidgetScrollEvent(event, pageCount: pageCountForScroll())
+            self?.handleWidgetScrollEvent(event, pageCount: pageCount)
         }
 
         let content: NSView
         switch planned.kind {
         case .music:
-            content = buildMusicWidgetContent(size: planned.size, isVertical: isVertical, box: box)
+            content = buildMusicWidgetContent(size: planned.size, isVertical: isVertical, innerCrossLen: innerCrossLen, box: box)
         case .battery:
-            content = buildBatteryWidgetContent(size: planned.size, isVertical: isVertical)
+            content = buildBatteryWidgetContent(size: planned.size, isVertical: isVertical, innerCrossLen: innerCrossLen)
         case .calendar:
-            content = buildCalendarWidgetContent(size: planned.size, isVertical: isVertical, box: box)
+            content = buildCalendarWidgetContent(size: planned.size, isVertical: isVertical, innerCrossLen: innerCrossLen, box: box)
         case .clock:
-            content = buildClockWidgetContent(size: planned.size, isVertical: isVertical)
+            content = buildClockWidgetContent(size: planned.size, isVertical: isVertical, innerCrossLen: innerCrossLen)
         }
         content.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(content)
@@ -6248,18 +6339,20 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             box.heightAnchor.constraint(equalToConstant: innerMainLen).isActive = true
         }
 
-        let wrapper = stack([box], isVertical ? .vertical : .horizontal, spacing: 0, align: isVertical ? .centerX : .centerY)
+        let backed = wrapWithContrastBacking(box, cornerRadius: isVertical ? 10 : 12, x: backingX, y: backingY)
+        let wrapper = stack([backed], isVertical ? .vertical : .horizontal, spacing: 0, align: isVertical ? .centerX : .centerY)
         let plate = BlockPlateView(content: wrapper, isVertical: isVertical, opacity: config.appearance.opacity, resourceStyle: resourceStyle)
         let wMenu = WidgetContextMenu(kind: planned.kind)
         wMenu.delegate = self
         plate.menu = wMenu
+        backed.menu = wMenu
         box.menu = wMenu
         return plate
     }
 
-    private func buildMusicWidgetContent(size: WidgetDisplaySize, isVertical: Bool, box: WidgetScrollBoxView) -> NSView {
+    private func buildMusicWidgetContent(size: WidgetDisplaySize, isVertical: Bool, innerCrossLen: CGFloat, box: WidgetScrollBoxView) -> NSView {
         let display = currentMusicDisplay()
-        let badge = makeWidgetLeadingBadge(symbol: "music.note", tint: .systemPink, diameter: isVertical ? 26 : 32)
+        let badgeDiameter = min(32, max(24, innerCrossLen - 4))
 
         var activeBundle: String?
         let primaryStr: String
@@ -6284,11 +6377,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             self?.activateRunningMusicPlayer(activeBundle)
         }
 
-        let titleLbl = label(primaryStr, size: isVertical ? 10 : 12, weight: .semibold, color: BarContrastStyle.primaryTextColor)
+        let compactVertical = isVertical || innerCrossLen < 38
+        let titleLbl = label(primaryStr, size: isVertical ? 9.5 : (compactVertical ? 11 : 12), weight: .semibold, color: BarContrastStyle.primaryTextColor)
         titleLbl.lineBreakMode = .byTruncatingTail
         titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let subLbl = label(secondaryStr, size: isVertical ? 9 : 10.5, weight: .regular, color: BarContrastStyle.secondaryTextColor)
+        let subLbl = label(secondaryStr, size: isVertical ? 8.5 : (compactVertical ? 9.5 : 10.5), weight: .regular, color: BarContrastStyle.secondaryTextColor)
         subLbl.lineBreakMode = .byTruncatingTail
         subLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -6302,16 +6396,18 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         playBtn.isEnabled = (activeBundle != nil) || !currentRunningMusicPlayerBundleIDs().isEmpty
 
         if isVertical {
+            // 세로 막대에서는 배지를 생략해 작은 아이콘(32~39pt)에서도 제목과 재생 버튼이 판 밖으로 나가지 않게 한다.
             titleLbl.alignment = .center
-            var rows: [NSView] = [badge, titleLbl, playBtn]
+            var rows: [NSView] = [titleLbl, playBtn]
             if size == .wide {
                 subLbl.alignment = .center
-                rows.insert(subLbl, at: 2)
+                rows.insert(subLbl, at: 1)
             }
             return stack(rows, .vertical, spacing: 3, align: .centerX)
         }
 
-        let textCol = stack([titleLbl, subLbl], .vertical, spacing: 2, align: .leading)
+        let badge = makeWidgetLeadingBadge(symbol: "music.note", tint: .systemPink, diameter: badgeDiameter)
+        let textCol = stack([titleLbl, subLbl], .vertical, spacing: compactVertical ? 0 : 2, align: .leading)
         var controls: [NSView] = [playBtn]
         if size == .wide {
             let prevBtn = makeSymbolIconButton(symbol: "backward.fill", pointSize: 10.5, action: #selector(musicPrevClicked(_:)), identifier: activeBundle, accessibility: "이전 곡")
@@ -6327,17 +6423,19 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         return row
     }
 
-    private func buildBatteryWidgetContent(size: WidgetDisplaySize, isVertical: Bool) -> NSView {
+    private func buildBatteryWidgetContent(size: WidgetDisplaySize, isVertical: Bool, innerCrossLen: CGFloat) -> NSView {
         let b = currentBatteryDisplay
+        let ringDiameter: CGFloat = isVertical ? 22 : min(34, max(24, innerCrossLen - 4))
         let ring = CircularGaugeView(
             percent: b.percent,
             isCharging: b.isCharging,
             symbolName: "laptopcomputer",
-            diameter: isVertical ? 28 : 34
+            diameter: ringDiameter
         )
+        let compactCross = !isVertical && innerCrossLen < 38
         let pctStr = b.percent.map { "\($0)%" } ?? "AC"
-        let pctLbl = label(pctStr, size: isVertical ? 11 : 14, weight: .bold, color: BarContrastStyle.primaryTextColor)
-        let statusLbl = label(b.statusText, size: isVertical ? 9 : 10.5, weight: .regular, color: BarContrastStyle.secondaryTextColor)
+        let pctLbl = label(pctStr, size: isVertical ? 10.5 : (compactCross ? 12.5 : 14), weight: .bold, color: BarContrastStyle.primaryTextColor)
+        let statusLbl = label(b.statusText, size: isVertical ? 8.5 : (compactCross ? 9.5 : 10.5), weight: .regular, color: BarContrastStyle.secondaryTextColor)
         statusLbl.lineBreakMode = .byTruncatingTail
         statusLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -6346,22 +6444,22 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             statusLbl.alignment = .center
             var rows: [NSView] = [ring, pctLbl]
             if size == .wide {
-                rows.append(statusLbl)
                 if let firstAcc = b.accessories.first {
-                    let accLbl = label("\(firstAcc.percent)%", size: 9, weight: .medium, color: BarContrastStyle.secondaryTextColor)
-                    rows.append(accLbl)
+                    statusLbl.stringValue = "\(firstAcc.percent)% · \(b.statusText)"
                 }
+                rows.append(statusLbl)
             }
             return stack(rows, .vertical, spacing: 2, align: .centerX)
         }
 
-        let textCol = stack([pctLbl, statusLbl], .vertical, spacing: 1, align: .leading)
+        let textCol = stack([pctLbl, statusLbl], .vertical, spacing: compactCross ? 0 : 1, align: .leading)
         var cols: [NSView] = [ring, textCol]
         if size == .wide && !b.accessories.isEmpty {
+            let accDiameter = min(22, max(18, innerCrossLen - 16))
             for acc in b.accessories.prefix(2) {
-                let miniRing = CircularGaugeView(percent: acc.percent, isCharging: false, symbolName: "dot.radiowaves.left.and.right", diameter: 22)
-                let accPct = label("\(acc.percent)%", size: 9.5, weight: .medium, color: BarContrastStyle.secondaryTextColor)
-                let accCol = stack([miniRing, accPct], .vertical, spacing: 1, align: .centerX)
+                let miniRing = CircularGaugeView(percent: acc.percent, isCharging: false, symbolName: "dot.radiowaves.left.and.right", diameter: accDiameter)
+                let accPct = label("\(acc.percent)%", size: 9, weight: .medium, color: BarContrastStyle.secondaryTextColor)
+                let accCol = stack([miniRing, accPct], .vertical, spacing: 0, align: .centerX)
                 accCol.toolTip = "\(acc.name): \(acc.percent)%"
                 cols.append(accCol)
             }
@@ -6371,7 +6469,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         return row
     }
 
-    private func buildCalendarWidgetContent(size: WidgetDisplaySize, isVertical: Bool, box: WidgetScrollBoxView) -> NSView {
+    private func buildCalendarWidgetContent(size: WidgetDisplaySize, isVertical: Bool, innerCrossLen: CGFloat, box: WidgetScrollBoxView) -> NSView {
         box.onPrimaryClick = { [weak self] in
             self?.openCalendarAppFromWidget()
         }
@@ -6395,18 +6493,19 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             timeStr = "시스템 설정에서 허용"
         }
 
-        let badgeSize: CGFloat = isVertical ? 28 : 34
+        let badgeSize: CGFloat = isVertical ? 24 : min(34, max(24, innerCrossLen - 4))
+        let compactCross = !isVertical && innerCrossLen < 38
         let badge = NSView()
         badge.translatesAutoresizingMaskIntoConstraints = false
         badge.wantsLayer = true
         badge.layer?.cornerRadius = (badgeSize * 0.28).rounded()
-        badge.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        badge.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
         NSLayoutConstraint.activate([
             badge.widthAnchor.constraint(equalToConstant: badgeSize),
             badge.heightAnchor.constraint(equalToConstant: badgeSize),
         ])
-        let wLbl = label(weekStr, size: isVertical ? 8 : 9, weight: .bold, color: .systemRed)
-        let dLbl = label(dayStr, size: isVertical ? 11 : 13, weight: .bold, color: BarContrastStyle.primaryTextColor)
+        let wLbl = label(weekStr, size: (isVertical || compactCross) ? 7.5 : 9, weight: .bold, color: NSColor(calibratedRed: 1.0, green: 0.45, blue: 0.42, alpha: 1.0))
+        let dLbl = label(dayStr, size: (isVertical || compactCross) ? 10.5 : 13, weight: .bold, color: BarContrastStyle.primaryTextColor)
         let badgeStack = stack([wLbl, dLbl], .vertical, spacing: -1, align: .centerX)
         badgeStack.translatesAutoresizingMaskIntoConstraints = false
         badge.addSubview(badgeStack)
@@ -6415,11 +6514,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             badgeStack.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
         ])
 
-        let titleLbl = label(titleStr, size: isVertical ? 10 : 12, weight: .semibold, color: BarContrastStyle.primaryTextColor)
+        let titleLbl = label(titleStr, size: isVertical ? 9.5 : (compactCross ? 11 : 12), weight: .semibold, color: BarContrastStyle.primaryTextColor)
         titleLbl.lineBreakMode = .byTruncatingTail
         titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let subLbl = label(timeStr, size: isVertical ? 9 : 10.5, weight: .regular, color: BarContrastStyle.secondaryTextColor)
+        let subLbl = label(timeStr, size: isVertical ? 8.5 : (compactCross ? 9.5 : 10.5), weight: .regular, color: BarContrastStyle.secondaryTextColor)
         subLbl.lineBreakMode = .byTruncatingTail
         subLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -6428,35 +6527,40 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             subLbl.alignment = .center
             var rows: [NSView] = [badge, titleLbl]
             if size == .wide { rows.append(subLbl) }
-            return stack(rows, .vertical, spacing: 3, align: .centerX)
+            return stack(rows, .vertical, spacing: 2, align: .centerX)
         }
 
-        let textCol = stack([titleLbl, subLbl], .vertical, spacing: 2, align: .leading)
+        let textCol = stack([titleLbl, subLbl], .vertical, spacing: compactCross ? 0 : 2, align: .leading)
         textCol.setContentHuggingPriority(.defaultLow, for: .horizontal)
         return stack([badge, textCol], .horizontal, spacing: 8, align: .centerY)
     }
 
-    private func buildClockWidgetContent(size: WidgetDisplaySize, isVertical: Bool) -> NSView {
-        let display = formatClockWidget(now: Date(), size: size)
-        let timeFontSize: CGFloat = isVertical ? (size == .wide ? 11.5 : 12.5) : (size == .wide ? 16.5 : 17.5)
+    private func buildClockWidgetContent(size: WidgetDisplaySize, isVertical: Bool, innerCrossLen: CGFloat) -> NSView {
+        let display = formatClockWidget(now: Date(), size: size, isVertical: isVertical)
+        let compactCross = !isVertical && innerCrossLen < 38
+        let timeFontSize: CGFloat = isVertical ? 11.0 : (compactCross ? 14.5 : (size == .wide ? 16.5 : 17.5))
         let timeLbl = label(display.timeText, size: timeFontSize, weight: .semibold, color: BarContrastStyle.primaryTextColor)
-        let dateLbl = label(display.dateText, size: isVertical ? 9 : 10.5, weight: .regular, color: BarContrastStyle.secondaryTextColor)
+        let dateLbl = label(display.dateText, size: isVertical ? 8.5 : (compactCross ? 9.5 : 10.5), weight: .regular, color: BarContrastStyle.secondaryTextColor)
         dateLbl.lineBreakMode = .byTruncatingTail
 
         liveClockTimeLabel = timeLbl
+        liveClockSecondsLabel = nil
         liveClockDateLabel = dateLbl
         liveClockSize = size
+        liveClockIsVertical = isVertical
 
         if isVertical {
             timeLbl.alignment = .center
             dateLbl.alignment = .center
+            if let sec = display.secondsText {
+                let secLbl = label(sec, size: 9.0, weight: .medium, color: BarContrastStyle.secondaryTextColor)
+                secLbl.alignment = .center
+                liveClockSecondsLabel = secLbl
+                return stack([timeLbl, secLbl, dateLbl], .vertical, spacing: 1, align: .centerX)
+            }
             return stack([timeLbl, dateLbl], .vertical, spacing: 2, align: .centerX)
         }
-        let col = stack([timeLbl, dateLbl], .vertical, spacing: 1, align: .centerX)
-        let outer = stack([col], .horizontal, spacing: 0, align: .centerY)
-        outer.distribution = .gravityAreas
-        col.translatesAutoresizingMaskIntoConstraints = false
-        return col
+        return stack([timeLbl, dateLbl], .vertical, spacing: compactCross ? 0 : 1, align: .centerX)
     }
 
     // MARK: 위젯 설정 변경 액션 (메뉴·설정 창 공용)

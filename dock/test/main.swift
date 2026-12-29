@@ -2152,32 +2152,58 @@ do {
     check("0.9 위젯 설정: 미지원 위젯 종류 거부 및 파일 보존",
           badErr != nil && untouched == badContent)
 
-    // 4. 위젯 배치: 빈 목록 / 넉넉한 자리(모두 넓은) / 중간 자리(넓은+작은 혼합) / 좁은 자리(세트 분할 + 점 표시기) / 세로 막대
+    // 4. 위젯 배치: 빈 목록 / 넉넉한 자리(모두 넓은) / 중간 자리(넓은+작은 혼합) / 좁은 자리(세트 분할 + 점 표시기) / 자리 미달 숨김 / 세로 막대
     let allFour: [WidgetKind] = [.music, .battery, .calendar, .clock]
-    let emptyPlan = planWidgetLayout(enabled: [], remainingLength: 900)
-    let widePlan = planWidgetLayout(enabled: allFour, remainingLength: 950)
-    // compact 합(가로 44pt 기준): 10 + 152 + 10 + 136 + 10 + 152 + 10 + 118 = 598
-    // 첫 위젯(music)만 wide(232, +80)로 올리면 678. remaining=700 이면 [wide, compact, compact, compact]
-    let mixedPlan = planWidgetLayout(enabled: allFour, remainingLength: 700)
-    // remaining=360 이면 한 페이지 수용 불가 → pager(20+10=30) 제외 예산 330 으로 2쪽 분할
-    let pagedPlan0 = planWidgetLayout(enabled: allFour, remainingLength: 360, currentPage: 0)
-    let pagedPlan1 = planWidgetLayout(enabled: allFour, remainingLength: 360, currentPage: 1)
-    let clampedPlan = planWidgetLayout(enabled: allFour, remainingLength: 360, currentPage: 99)
+    let emptyPlan = planWidgetLayout(enabled: [], remainingLength: 1050)
+    let widePlan = planWidgetLayout(enabled: allFour, remainingLength: 1050)
+    // compact 합(가로 44pt 기준): 10 + 176 + 10 + 164 + 10 + 176 + 10 + 140 = 696
+    // 첫 위젯(music)만 wide(268, +92)로 올리면 788, 둘째까지 올리면 856 → remaining=800 이면 [wide, compact, compact, compact]
+    let mixedPlan = planWidgetLayout(enabled: allFour, remainingLength: 800)
+    // remaining=420 이면 한 페이지 수용 불가 → pager(22+10=32) 확보 후 2쪽 분할
+    let pagedPlan0 = planWidgetLayout(enabled: allFour, remainingLength: 420, currentPage: 0)
+    let pagedPlan1 = planWidgetLayout(enabled: allFour, remainingLength: 420, currentPage: 1)
+    let clampedPlan = planWidgetLayout(enabled: allFour, remainingLength: 420, currentPage: 99)
+    // 최소 위젯 1개 + 점 자리(218pt) 미만이면 화면 밖으로 나가지 않도록 위젯을 숨김
     let tinyPlan = planWidgetLayout(enabled: allFour, remainingLength: 40)
     let verticalPlan = planWidgetLayout(enabled: [.battery, .clock], remainingLength: 260, isVertical: true)
 
-    check("0.9 위젯 배치: 자동 크기(넓은·작은 혼합) 및 자리 부족 시 세트(페이지) 분할",
+    check("0.9 위젯 배치: 자동 크기(넓은·작은 혼합)·세트 분할·자리 부족 시 위젯 숨김",
           emptyPlan.pages.isEmpty && !emptyPlan.showsPager
           && widePlan.pageCount == 1 && !widePlan.showsPager
           && widePlan.visibleWidgets.allSatisfy { $0.size == .wide }
           && mixedPlan.pageCount == 1 && !mixedPlan.showsPager
           && mixedPlan.visibleWidgets.map(\.size) == [.wide, .compact, .compact, .compact]
-          && pagedPlan0.pageCount == 2 && pagedPlan0.showsPager && pagedPlan0.pagerMainAxisLength == 20
+          && pagedPlan0.pageCount == 2 && pagedPlan0.showsPager && pagedPlan0.pagerMainAxisLength == 22
           && pagedPlan0.visibleWidgets.map(\.kind) == [.music, .battery]
           && pagedPlan1.visibleWidgets.map(\.kind) == [.calendar, .clock]
           && clampedPlan.activePage == 1
-          && tinyPlan.pageCount == 4
+          && tinyPlan.pages.isEmpty && !tinyPlan.showsPager
           && verticalPlan.pageCount == 1 && verticalPlan.visibleWidgets.count == 2)
+
+    // 4-b. 리뷰 1 must 2 & should 1·3: 모든 페이지의 총 길이가 남은 자리를 절대 넘지 않으며, 32pt 가로/세로 최소 길이 보장
+    var noOverflow = true
+    for isVert in [false, true] {
+        for iconSz in [CGFloat(24), 32, 39, 44, 64, 96] {
+            for rem in [CGFloat(0), 37, 120, 217, 218, 280, 420, 700, 1200] {
+                let p = planWidgetLayout(enabled: allFour, remainingLength: rem, hasLeadingPlates: true, iconSize: iconSz, isVertical: isVert, spacing: 10)
+                for page in p.pages {
+                    let pageCost = 10 + page.map(\.mainAxisLength).reduce(0, +)
+                        + CGFloat(max(0, page.count - 1)) * 10
+                        + (p.showsPager ? (10 + p.pagerMainAxisLength) : 0)
+                    if pageCost > rem { noOverflow = false }
+                }
+            }
+        }
+    }
+    let musicWideAt32 = widgetOuterLength(kind: .music, size: .wide, iconSize: 32, isVertical: false)
+    let musicVertCompactAt39 = widgetOuterLength(kind: .music, size: .compact, iconSize: 39, isVertical: true)
+    let musicVertWideAt32 = widgetOuterLength(kind: .music, size: .wide, iconSize: 32, isVertical: true)
+    check("0.9 위젯 한계 불변식: 모든 페이지 비용 <= 남은 길이 및 32pt 가로·세로 최소 크기 보장",
+          noOverflow
+          && minimumSingleWidgetBudget(enabled: allFour, hasLeadingPlates: true, iconSize: 96, isVertical: false, spacing: 10) > 200
+          && musicWideAt32 >= 268
+          && musicVertCompactAt39 >= 78
+          && musicVertWideAt32 >= 98)
 
     // 5. 점/스크롤 페이지 넘김(관성 무시, 트랙패드 제스처당 1쪽, 일반 휠 클릭당 1쪽)
     var pager = WidgetScrollPager()
@@ -2250,10 +2276,10 @@ do {
     // 8. 배터리 위젯 판정 (IOPowerSources · 남은 시간 미상 시 숫자 지어내지 않음 · 연결 기기 추출)
     let battDischargingKnown = parsePowerSourceDescriptions([
         ["Type": "InternalBattery", "Transport Type": "Internal", "Is Present": 1,
-         "Current Capacity": 82, "Max Capacity": 100, "Power Source State": "Battery Power",
-         "Is Charging": 0, "Is Charged": 0, "Time to Empty": 320],
+         "Current Capacity": 67, "Max Capacity": 100, "Power Source State": "Battery Power",
+         "Is Charging": 0, "Is Charged": 0, "Time to Empty": 215],
         ["Type": "Accessory Source", "Transport Type": "Bluetooth", "Is Present": 1,
-         "Name": "Magic Keyboard", "Current Capacity": 64, "Max Capacity": 100],
+         "Name": "Trackpad", "Current Capacity": 41, "Max Capacity": 100],
         ["Type": "Accessory Source", "Transport Type": "Bluetooth", "Is Present": 0,
          "Name": "Disconnected Mouse", "Current Capacity": 50, "Max Capacity": 100],
     ])
@@ -2269,9 +2295,9 @@ do {
     ])
     let desktopNoBatt = parsePowerSourceDescriptions([])
     check("0.9 배터리 위젯: 잔량·남은 시간(미상 시 숫자 생성 금지)·연결 기기 필터링",
-          battDischargingKnown.percent == 82
-          && battDischargingKnown.statusText == "5시간 20분 남음"
-          && battDischargingKnown.accessories == [BatteryDeviceReading(name: "Magic Keyboard", percent: 64)]
+          battDischargingKnown.percent == 67
+          && battDischargingKnown.statusText == "3시간 35분 남음"
+          && battDischargingKnown.accessories == [BatteryDeviceReading(name: "Trackpad", percent: 41)]
           && battDischargingUnknown.percent == 75
           && battDischargingUnknown.statusText == "배터리 사용 중"
           && battChargingUnknown.isCharging
@@ -2300,24 +2326,142 @@ do {
           && calDenied == .permissionNeeded
           && calEmpty == .empty(dayNumber: "29", weekday: "화"))
 
-    // 10. 시계 위젯 판정 (작은 크기 HH:mm vs 넓은 크기 HH:mm:ss)
-    let compactClock = formatClockWidget(now: baseNow.addingTimeInterval(34), size: .compact, calendar: calUTC)
-    let wideClock = formatClockWidget(now: baseNow.addingTimeInterval(34), size: .wide, calendar: calUTC)
-    check("0.9 시계 위젯: 작은 크기(시:분)·넓은 크기(시:분:초 및 요일)",
+    // 10. 시계 위젯 판정 (가로·세로 작은 크기 vs 넓은 크기)
+    let compactClock = formatClockWidget(now: baseNow.addingTimeInterval(34), size: .compact, isVertical: false, calendar: calUTC)
+    let wideClock = formatClockWidget(now: baseNow.addingTimeInterval(34), size: .wide, isVertical: false, calendar: calUTC)
+    let vertCompactClock = formatClockWidget(now: baseNow.addingTimeInterval(34), size: .compact, isVertical: true, calendar: calUTC)
+    let vertWideClock = formatClockWidget(now: baseNow.addingTimeInterval(34), size: .wide, isVertical: true, calendar: calUTC)
+    check("0.9 시계 위젯: 가로(시:분 / 시:분:초)·세로(좁은 폭 맞춤 3줄 초·요일) 표기",
           compactClock == ClockWidgetDisplay(timeText: "11:00", dateText: "12월 29일 (화)")
-          && wideClock == ClockWidgetDisplay(timeText: "11:00:34", dateText: "12월 29일 화요일"))
+          && wideClock == ClockWidgetDisplay(timeText: "11:00:34", dateText: "12월 29일 화요일")
+          && vertCompactClock == ClockWidgetDisplay(timeText: "11:00", dateText: "12/29")
+          && vertWideClock == ClockWidgetDisplay(timeText: "11:00", dateText: "12/29 화", secondsText: ":34"))
 
-    // 11. 꺼진 위젯 감시·타이머 중단 연결 잠금
+    // 11. 리뷰 1 must 1 & must 3 & should 2 & nit 1·4: 함수 본문 단위 호출부 회귀 잠금 (주석 제외)
     let mainSwiftURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
         .appending(path: "main.swift")
     let mainSrc = (try? String(contentsOf: mainSwiftURL, encoding: .utf8)) ?? ""
-    check("0.9 위젯 생명주기: syncWidgetControllers 에서 꺼진 위젯 4종 모두 stop 호출",
-          mainSrc.contains("stopMusicWidgetController()")
-          && mainSrc.contains("stopBatteryWidgetController()")
-          && mainSrc.contains("stopCalendarWidgetController()")
-          && mainSrc.contains("stopClockWidgetController()"))
+
+    func stripComments09(_ source: Substring) -> String {
+        source.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+            if let commentRange = line.range(of: "//") {
+                return String(line[..<commentRange.lowerBound])
+            }
+            return String(line)
+        }.joined(separator: "\n")
+    }
+
+    func extractBody09(_ signaturePrefix: String) -> String {
+        guard let start = mainSrc.range(of: signaturePrefix)?.lowerBound else { return "" }
+        let after = mainSrc[start...]
+        let tail = after.dropFirst(signaturePrefix.count)
+        let markers = [
+            "\n    func ", "\n    @objc func ", "\n    private func ", "\n    @objc private func ",
+            "\n    private var ", "\n    var ", "\n}"
+        ]
+        let end = markers.compactMap { tail.range(of: $0)?.lowerBound }.min() ?? after.endIndex
+        return stripComments09(after[..<end])
+    }
+
+    let syncWidgetsBody = extractBody09("func syncWidgetControllers() {")
+    check("0.9 회귀 잠금 1: syncWidgetControllers() 안의 4종 start·stop 호출",
+          syncWidgetsBody.contains("startMusicWidgetControllerIfNeeded()")
+          && syncWidgetsBody.contains("stopMusicWidgetController()")
+          && syncWidgetsBody.contains("startBatteryWidgetControllerIfNeeded()")
+          && syncWidgetsBody.contains("stopBatteryWidgetController()")
+          && syncWidgetsBody.contains("startCalendarWidgetControllerIfNeeded()")
+          && syncWidgetsBody.contains("stopCalendarWidgetController()")
+          && syncWidgetsBody.contains("startClockWidgetControllerIfNeeded()")
+          && syncWidgetsBody.contains("stopClockWidgetController()"))
+
+    let stopMusicBody = extractBody09("func stopMusicWidgetController() {")
+    let termMusicBody = extractBody09("func handleMusicPlayerAppTerminated(")
+    check("0.9 회귀 잠금 2: 음악 위젯 끄기·앱 종료 시 자동화 권한 거부 캐시 초기화",
+          stopMusicBody.contains("deniedMusicAutomationBundleIDs.removeAll()")
+          && termMusicBody.contains("deniedMusicAutomationBundleIDs.remove(bundleID)"))
+
+    let layoutBarBody = extractBody09("func performLayoutBar(")
+    let reserveIdx = layoutBarBody.range(of: "let initialWidgetReserve = minimumSingleWidgetBudget(")?.lowerBound
+    let addInitialReserveIdx = layoutBarBody.range(of: "+ initialWidgetReserve")?.lowerBound
+    let addLoopReserveIdx = layoutBarBody.range(of: "+ loopReserve")?.lowerBound
+    let updateWidgetsIdx = layoutBarBody.range(of: "updateWidgetsForLayout(")?.lowerBound
+    let fittingIdx = layoutBarBody.range(of: "let size = bar.fittingSize")?.lowerBound
+    check("0.9 회귀 잠금 3: performLayoutBar() 에서 최소 위젯 자리 예약 합산 후 updateWidgetsForLayout 호출",
+          reserveIdx != nil && addInitialReserveIdx != nil && addLoopReserveIdx != nil
+          && updateWidgetsIdx != nil && fittingIdx != nil
+          && layoutBarBody.contains("let loopReserve = minimumSingleWidgetBudget(")
+          && reserveIdx! < addInitialReserveIdx!
+          && addInitialReserveIdx! < addLoopReserveIdx!
+          && addLoopReserveIdx! < updateWidgetsIdx!
+          && updateWidgetsIdx! < fittingIdx!)
+
+    let applyLoadBody = extractBody09("func applyConfigLoad(")
+    let posIfIdx = applyLoadBody.range(of: "if posChanged {")?.lowerBound
+    let syncInTransIdx = applyLoadBody.range(of: "self.syncWidgetControllers()")?.lowerBound
+    let syncInElseIdx = applyLoadBody.range(of: "\n                syncWidgetControllers()")?.lowerBound
+    let prePosSyncIdx = posIfIdx.flatMap { applyLoadBody[..<$0].range(of: "syncWidgetControllers()")?.lowerBound }
+    check("0.9 회귀 잠금 4: applyConfigLoad() 의 위치 전환 안·밖 모두 syncWidgetControllers 호출(전환 전 조기 호출 없음)",
+          posIfIdx != nil && syncInTransIdx != nil && syncInElseIdx != nil
+          && prePosSyncIdx == nil && posIfIdx! < syncInTransIdx! && syncInTransIdx! < syncInElseIdx!)
+
+    let updateWidgetsBody = extractBody09("func updateWidgetsForLayout(")
+    let makePlateBody = extractBody09("func makeWidgetPlate(")
+    let pagerInitBody = extractBody09("init(pageCount: Int, activePage: Int")
+    check("0.9 회귀 잠금 5: 위젯·페이지 점 대비 바탕(wrapWithContrastBacking/scrimColor) 및 점 클릭·스크롤 연결",
+          updateWidgetsBody.contains("self?.selectWidgetPage(target, pageCount: targetPlan.pageCount)")
+          && updateWidgetsBody.contains("self?.handleWidgetScrollEvent(event, pageCount: targetPlan.pageCount)")
+          && makePlateBody.contains("self?.handleWidgetScrollEvent(event, pageCount: pageCount)")
+          && makePlateBody.contains("wrapWithContrastBacking(box,")
+          && pagerInitBody.contains("scrimBox.fillColor = BarContrastStyle.scrimColor"))
+
+    let queryMusicBody = extractBody09("func queryMusicPlayerViaAppleScriptIfRunning(")
+    let controlMusicBody = extractBody09("func sendMusicControlAction(")
+    let startCalBody = extractBody09("func startCalendarWidgetControllerIfNeeded() {")
+    check("0.9 회귀 잠금 6: 음악 실행·권한 가드(타임아웃 15초) 및 캘린더 1회 권한 요청 가드",
+          queryMusicBody.contains("guard shouldQueryMusicPlayerWithAppleScript(\n")
+          && !queryMusicBody.contains("true ||")
+          && queryMusicBody.contains("timeout: 15.0)")
+          && controlMusicBody.contains("shouldQueryMusicPlayerWithAppleScript(\n")
+          && !controlMusicBody.contains("true ||")
+          && startCalBody.contains("if shouldRequestCalendarAccess(\n")
+          && !startCalBody.contains("true ||"))
+
+    let usageTableBody = extractBody09("func usageTable(")
+    check("0.9 회귀 잠금 7: 팝오버 usageTable 한도 초기화 헤더 및 cycleEnd 행 연결",
+          usageTableBody.contains(#"if showBilling { headers.append("한도 초기화") }"#)
+          && usageTableBody.contains("if showBilling { row.append(label(billingResetText(provider))) }"))
+
+    let posActionBody = extractBody09("@objc private func positionChanged(")
+    let hideActionBody = extractBody09("@objc private func hideModeChanged(")
+    let magActionBody = extractBody09("@objc private func magnificationToggled(")
+    let resActionBody = extractBody09("@objc private func resourceStyleChanged(")
+    let wCheckBody = extractBody09("@objc private func widgetCheckToggled(")
+    let wUpBody = extractBody09("@objc private func widgetMoveUpClicked(")
+    let wDownBody = extractBody09("@objc private func widgetMoveDownClicked(")
+    let sSortBody = extractBody09("@objc private func stackSortPopupChanged(")
+    let sViewBody = extractBody09("@objc private func stackViewPopupChanged(")
+    let sRemBody = extractBody09("@objc private func stackRemoveClicked(")
+    let pCheckBody = extractBody09("@objc private func providerCheckToggled(")
+    let loginClickBody = extractBody09("@objc private func startAtLoginClicked()")
+    let replaceClickBody = extractBody09("@objc private func replaceDockClicked()")
+    let setupSettingsBody = extractBody09("private func setupUI() {")
+    check("0.9 회귀 잠금 8: 설정 창 모든 컨트롤 액션이 메뉴와 동일 적용 함수로 연결",
+          posActionBody.contains("delegate?.applyPositionFromSettings(")
+          && hideActionBody.contains("delegate?.applyHideModeFromSettings(")
+          && magActionBody.contains("delegate?.toggleMagnification()")
+          && resActionBody.contains("delegate?.applyResourceStyleFromSettings(")
+          && wCheckBody.contains("delegate?.commitWidgets")
+          && wUpBody.contains("delegate?.commitWidgets")
+          && wDownBody.contains("delegate?.commitWidgets")
+          && sSortBody.contains("delegate?.editStacks")
+          && sViewBody.contains("delegate?.editStacks")
+          && sRemBody.contains("delegate?.editStacks")
+          && pCheckBody.contains("delegate?.setProviderHidden(")
+          && loginClickBody.contains("delegate?.toggleStartAtLogin()")
+          && replaceClickBody.contains("delegate?.toggleReplaceSystemDock()")
+          && setupSettingsBody.contains("d.commitAppearance("))
 
     // 12. 설정 창 스냅샷: 우클릭 메뉴와 표시·안전 조건 일치 및 깨진 설정 파일 덮어쓰기 차단
     var sampleCfg = Config()

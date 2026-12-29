@@ -4033,33 +4033,59 @@ struct WidgetLayoutPlan: Equatable, Sendable {
 }
 
 func widgetOuterLength(kind: WidgetKind, size: WidgetDisplaySize, iconSize: CGFloat, isVertical: Bool) -> CGFloat {
-    let scale = min(1.30, max(0.85, iconSize / Appearance.defaultIconSize))
     if isVertical {
+        let vScale = min(1.25, max(0.92, iconSize / Appearance.defaultIconSize))
         switch (kind, size) {
-        case (.clock, .compact): return (64 * scale).rounded()
-        case (.clock, .wide):    return (94 * scale).rounded()
-        case (_, .compact):      return (72 * scale).rounded()
-        case (_, .wide):         return (108 * scale).rounded()
+        case (.clock, .compact): return max(68, (70 * vScale).rounded())
+        case (.clock, .wide):    return max(86, (94 * vScale).rounded())
+        case (_, .compact):      return max(78, (82 * vScale).rounded())
+        case (_, .wide):         return max(98, (110 * vScale).rounded())
         }
     }
+    // 가로 위젯은 글자·버튼·어두운 대비 바탕(40pt 여백)이 들어가므로 32pt 작은 아이콘에서도 1.0 미만으로 줄이지 않는다.
+    let hScale = min(1.25, max(1.0, iconSize / Appearance.defaultIconSize))
     switch (kind, size) {
-    case (.music, .compact):    return (152 * scale).rounded()
-    case (.music, .wide):       return (232 * scale).rounded()
-    case (.battery, .compact):  return (136 * scale).rounded()
-    case (.battery, .wide):     return (206 * scale).rounded()
-    case (.calendar, .compact): return (152 * scale).rounded()
-    case (.calendar, .wide):    return (228 * scale).rounded()
-    case (.clock, .compact):    return (118 * scale).rounded()
-    case (.clock, .wide):       return (174 * scale).rounded()
+    case (.music, .compact):    return (176 * hScale).rounded()
+    case (.music, .wide):       return (268 * hScale).rounded()
+    case (.battery, .compact):  return (164 * hScale).rounded()
+    case (.battery, .wide):     return (232 * hScale).rounded()
+    case (.calendar, .compact): return (176 * hScale).rounded()
+    case (.calendar, .wide):    return (248 * hScale).rounded()
+    case (.clock, .compact):    return (140 * hScale).rounded()
+    case (.clock, .wide):       return (196 * hScale).rounded()
     }
 }
 
 func widgetPagerOuterLength(pageCount: Int, isVertical: Bool) -> CGFloat {
     guard pageCount > 1 else { return 0 }
-    return isVertical ? 22 : 20
+    return isVertical ? 24 : 22
+}
+
+/// 어느 페이지로 넘기더라도 막대가 화면 밖으로 나가지 않기 위해 확보해야 하는 최소 위젯 자리.
+/// - 위젯 1개: 그 위젯의 작은 크기 길이(+ 앞 간격)
+/// - 위젯 2개 이상: 한 페이지에 모두 들어가는 길이와 (가장 큰 작은 위젯 1개 + 페이지 점) 길이 중 작은 값
+func minimumSingleWidgetBudget(
+    enabled: [WidgetKind],
+    hasLeadingPlates: Bool = true,
+    iconSize: CGFloat = Appearance.defaultIconSize,
+    isVertical: Bool = false,
+    spacing: CGFloat = 10
+) -> CGFloat {
+    guard !enabled.isEmpty else { return 0 }
+    let leading = hasLeadingPlates ? spacing : 0
+    let compacts = enabled.map { widgetOuterLength(kind: $0, size: .compact, iconSize: iconSize, isVertical: isVertical) }
+    let allOnOnePage = leading + compacts.reduce(0, +) + CGFloat(max(0, compacts.count - 1)) * spacing
+    if enabled.count == 1 {
+        return allOnOnePage
+    }
+    let largestCompact = compacts.max() ?? 0
+    let pager = widgetPagerOuterLength(pageCount: 2, isVertical: isVertical)
+    let singlePaged = leading + largestCompact + spacing + pager
+    return min(allOnOnePage, singlePaged)
 }
 
 /// 남은 막대 길이에 맞춰 위젯 크기(작은·넓은)와 세트(페이지) 분할을 계산한다.
+/// - 최소 위젯 1개(+ 페이지 점) 자리도 남지 않으면 위젯을 숨겨 막대가 화면 밖으로 나가지 않게 한다.
 /// - 모두 작은 크기로도 한 페이지에 들어가지 않으면 한 세트씩 나누고 점 표시기 자리를 확보한다.
 /// - 한 세트 안에서는 남은 자리가 허락하는 만큼 앞쪽 위젯부터 넓은 크기로 키운다.
 func planWidgetLayout(
@@ -4072,6 +4098,16 @@ func planWidgetLayout(
     currentPage: Int = 0
 ) -> WidgetLayoutPlan {
     guard !enabled.isEmpty else {
+        return WidgetLayoutPlan(pages: [], activePage: 0, pagerMainAxisLength: 0)
+    }
+    let minRequired = minimumSingleWidgetBudget(
+        enabled: enabled,
+        hasLeadingPlates: hasLeadingPlates,
+        iconSize: iconSize,
+        isVertical: isVertical,
+        spacing: spacing
+    )
+    guard remainingLength >= minRequired else {
         return WidgetLayoutPlan(pages: [], activePage: 0, pagerMainAxisLength: 0)
     }
 
@@ -4544,11 +4580,19 @@ func resolveCalendarWidgetDisplay(
 struct ClockWidgetDisplay: Equatable, Sendable {
     let timeText: String
     let dateText: String
+    let secondsText: String?
+
+    init(timeText: String, dateText: String, secondsText: String? = nil) {
+        self.timeText = timeText
+        self.dateText = dateText
+        self.secondsText = secondsText
+    }
 }
 
 func formatClockWidget(
     now: Date,
     size: WidgetDisplaySize,
+    isVertical: Bool = false,
     calendar: Calendar = .current,
     locale: Locale = Locale(identifier: "ko_KR")
 ) -> ClockWidgetDisplay {
@@ -4556,14 +4600,37 @@ func formatClockWidget(
     timeFmt.calendar = calendar
     timeFmt.timeZone = calendar.timeZone
     timeFmt.locale = locale
-    timeFmt.dateFormat = (size == .wide) ? "HH:mm:ss" : "HH:mm"
 
     let dateFmt = DateFormatter()
     dateFmt.calendar = calendar
     dateFmt.timeZone = calendar.timeZone
     dateFmt.locale = locale
-    dateFmt.dateFormat = (size == .wide) ? "M월 d일 EEEE" : "M월 d일 (E)"
 
+    if isVertical {
+        timeFmt.dateFormat = "HH:mm"
+        if size == .wide {
+            let secFmt = DateFormatter()
+            secFmt.calendar = calendar
+            secFmt.timeZone = calendar.timeZone
+            secFmt.locale = locale
+            secFmt.dateFormat = ":ss"
+            dateFmt.dateFormat = "M/d E"
+            return ClockWidgetDisplay(
+                timeText: timeFmt.string(from: now),
+                dateText: dateFmt.string(from: now),
+                secondsText: secFmt.string(from: now)
+            )
+        } else {
+            dateFmt.dateFormat = "M/d"
+            return ClockWidgetDisplay(
+                timeText: timeFmt.string(from: now),
+                dateText: dateFmt.string(from: now)
+            )
+        }
+    }
+
+    timeFmt.dateFormat = (size == .wide) ? "HH:mm:ss" : "HH:mm"
+    dateFmt.dateFormat = (size == .wide) ? "M월 d일 EEEE" : "M월 d일 (E)"
     return ClockWidgetDisplay(
         timeText: timeFmt.string(from: now),
         dateText: dateFmt.string(from: now)
