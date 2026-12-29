@@ -2873,6 +2873,13 @@ func requestAccessibilityPermissionOnceIfNeeded(
     )
 }
 
+/// 격리 실행(`DOCKLAB_SUPPORT_DIR`) 시 손쉬운 사용 허용 여부를 환경변수에서 해석한다.
+/// 값이 없거나 비어 있으면 미허용(`false`)이다.
+func resolveIsolatedAccessibilityTrusted(env: [String: String]) -> Bool {
+    let raw = env["DOCKLAB_TEST_AX_TRUSTED"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return raw == "1" || raw.lowercased() == "true"
+}
+
 struct AppResourceUsage: Equatable, Sendable {
     let cpuPct: Double?
     let ramPct: Double?

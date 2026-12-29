@@ -1790,10 +1790,10 @@ do {
               && reloadedOff.startAtLogin == false)
 
         check("0.8 A: /Applications + DOCKLAB_SUPPORT_DIR 격리 경계",
-              canManageStartAtLogin(bundlePath: "/Applications/DockLab.app", env: [:]) == true
-              && canManageStartAtLogin(bundlePath: "/Applications/DockLab.app", env: ["DOCKLAB_SUPPORT_DIR": "/tmp/test"]) == false
-              && canManageStartAtLogin(bundlePath: "/Users/example/build/DockLab.app", env: [:]) == false
-              && canManageStartAtLogin(bundlePath: "/tmp/DockLab.app", env: [:]) == false)
+              canManageStartAtLogin(bundlePath: "/Applications/Snikt.app", env: [:]) == true
+              && canManageStartAtLogin(bundlePath: "/Applications/Snikt.app", env: ["DOCKLAB_SUPPORT_DIR": "/tmp/test"]) == false
+              && canManageStartAtLogin(bundlePath: "/Users/example/build/Snikt.app", env: [:]) == false
+              && canManageStartAtLogin(bundlePath: "/tmp/Snikt.app", env: [:]) == false)
 
         check("0.8 A: 로그인 자동 시작 동기화 판정(첫 등록·notFound 포함·사용자 해제 존중·승인 필요 재요청 금지)",
               evaluateStartAtLoginSync(canManage: false, configEnabled: true, status: .notRegistered, alreadyAttempted: false) == .noOp
@@ -2539,14 +2539,16 @@ do {
     check("0.9 설정 창: resourceStyle 격리 defaults 저장·재조회 및 환경변수 우선순위",
           defaultRes == .number && savedGauge == .gauge && envOverridden == .hybrid)
 
-    // 14. VERSION 0.9.2 및 README 갱신 확인
+    // 14. VERSION 0.10.0 및 README 갱신 확인
     let dockDirURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
     let versionText = (try? String(contentsOf: dockDirURL.appending(path: "VERSION"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
     let readmeText = (try? String(contentsOf: dockDirURL.appending(path: "README.md"), encoding: .utf8)) ?? ""
-    check("0.9.2 버전·문서: VERSION=0.9.2 및 README 예전 제한 문구 제거·막대 자동 숨김·손쉬운 사용 권한 안내 반영",
-          versionText == "0.9.2"
+    check("0.10.0 버전·문서: VERSION=0.10.0 및 README Snikt 이름·경로·막대 자동 숨김·손쉬운 사용 권한 안내 반영",
+          versionText == "0.10.0"
+          && readmeText.contains("# Snikt")
+          && readmeText.contains("Snikt.app")
           && !readmeText.contains("별도 설정 창은 없습니다")
           && !readmeText.contains("회사 로고 파일은 저장소에 없습니다")
           && !readmeText.contains("권한 창을 강제로 띄우지 않습니다")
@@ -2944,7 +2946,6 @@ do {
     defer { axDefaults.removePersistentDomain(forName: axSuiteName) }
     var fakeTrusted = true
     var promptCallCount = 0
-    var queryCallCount = 0
     var axEvents: [String] = []
 
     func trackedHasPrompted() -> Bool {
@@ -2960,14 +2961,8 @@ do {
         axEvents.append("requestPrompt")
         return fakeTrusted
     }
-    func trackedNonPromptQuery() -> Bool {
-        queryCallCount += 1
-        axEvents.append("isTrustedQuery")
-        return fakeTrusted
-    }
-    _ = trackedNonPromptQuery // 시작 요청 경로는 이 함수를 부르지 않아야 함(queryCallCount == 0)
 
-    // (1) 미기록 + 허용 → 요청 1회 · 조회 0회 · 기록 안 됨
+    // (1) 미기록 + 허용 → 요청 1회 · 기록 안 됨
     let askedWhenTrusted = requestAccessibilityPermissionOnceIfNeeded(
         hasPrompted: trackedHasPrompted,
         markPrompted: trackedMarkPrompted,
@@ -2975,11 +2970,10 @@ do {
     )
     let caseUnrecordedTrustedOK = !askedWhenTrusted
         && promptCallCount == 1
-        && queryCallCount == 0
         && !readPersistedAccessibilityPrompted(defaults: axDefaults)
         && axEvents == ["hasPrompted", "requestPrompt"]
 
-    // (2) 미기록 + 미허용 → 요청 1회 · 조회 0회 · 기록됨 (순서: hasPrompted → requestPrompt → markPrompted)
+    // (2) 미기록 + 미허용 → 요청 1회 · 기록됨 (순서: hasPrompted → requestPrompt → markPrompted)
     axEvents.removeAll()
     promptCallCount = 0
     fakeTrusted = false
@@ -2990,11 +2984,10 @@ do {
     )
     let caseUnrecordedUntrustedOK = askedFirstUntrusted
         && promptCallCount == 1
-        && queryCallCount == 0
         && readPersistedAccessibilityPrompted(defaults: axDefaults)
         && axEvents == ["hasPrompted", "requestPrompt", "markPrompted"]
 
-    // (3) 기록됨 → 요청 0회 · 조회 0회 (defaults 오버로드 포함)
+    // (3) 기록됨 → 요청 0회 (defaults 오버로드 포함)
     axEvents.removeAll()
     promptCallCount = 0
     let askedWhenRecorded1 = requestAccessibilityPermissionOnceIfNeeded(
@@ -3009,11 +3002,33 @@ do {
     let caseRecordedOK = !askedWhenRecorded1
         && !askedWhenRecorded2
         && promptCallCount == 0
-        && queryCallCount == 0
         && axEvents == ["hasPrompted"]
 
-    check("0.9.2 손쉬운 사용 권한 요청: 선조회 0회 · 미기록+허용(요청1·미기록) · 미기록+미허용(요청1·기록) · 기록됨(요청0·조회0)",
-          caseUnrecordedTrustedOK && caseUnrecordedUntrustedOK && caseRecordedOK)
+    let coreSwiftURL = dockDirURL.appending(path: "Core.swift")
+    let coreSrc = (try? String(contentsOf: coreSwiftURL, encoding: .utf8)) ?? ""
+    var coreRequestBodies: [String] = []
+    var searchStart = coreSrc.startIndex
+    while let fnRange = coreSrc.range(of: "func requestAccessibilityPermissionOnceIfNeeded(", range: searchStart..<coreSrc.endIndex) {
+        let after = coreSrc[fnRange.lowerBound...]
+        let end = after.range(of: "\n}")?.upperBound ?? after.endIndex
+        coreRequestBodies.append(stripComments09(after[..<end]))
+        searchStart = end
+    }
+    let coreHasNoAXQuery = coreRequestBodies.count == 2
+        && coreRequestBodies.allSatisfy { !$0.contains("AXIsProcessTrusted") }
+
+    check("0.9.2 손쉬운 사용 권한 요청: Core.swift 본문 선조회 0회 · 미기록+허용(요청1·미기록) · 미기록+미허용(요청1·기록) · 기록됨(요청0)",
+          caseUnrecordedTrustedOK && caseUnrecordedUntrustedOK && caseRecordedOK && coreHasNoAXQuery)
+
+    check("0.9.2 격리 기본값 순수 함수: 미지정·빈값·0·false 는 미허용, 1·true 만 허용",
+          resolveIsolatedAccessibilityTrusted(env: [:]) == false
+          && resolveIsolatedAccessibilityTrusted(env: ["DOCKLAB_TEST_AX_TRUSTED": ""]) == false
+          && resolveIsolatedAccessibilityTrusted(env: ["DOCKLAB_TEST_AX_TRUSTED": "   "]) == false
+          && resolveIsolatedAccessibilityTrusted(env: ["DOCKLAB_TEST_AX_TRUSTED": "0"]) == false
+          && resolveIsolatedAccessibilityTrusted(env: ["DOCKLAB_TEST_AX_TRUSTED": "false"]) == false
+          && resolveIsolatedAccessibilityTrusted(env: ["DOCKLAB_TEST_AX_TRUSTED": "1"]) == true
+          && resolveIsolatedAccessibilityTrusted(env: ["DOCKLAB_TEST_AX_TRUSTED": "true"]) == true
+          && resolveIsolatedAccessibilityTrusted(env: ["DOCKLAB_TEST_AX_TRUSTED": " TRUE \n"]) == true)
 
     // 22. 0.9.2 호출부 회귀 잠금: 두 화면 동일 enum 문구 · 되숨김 타이머 연결 · 권한 요청/설정 열기/앞으로 올 때 갱신
     let appInitBody = extractBody09("override init()")
@@ -3066,8 +3081,14 @@ do {
           && posIfIdx! < syncTimerInPosTransIdx! && syncTimerInPosTransIdx! < syncTimerInReloadElseIdx!
           && promptIdxInLaunch != nil && minWinIdxInLaunch != nil && promptIdxInLaunch! < minWinIdxInLaunch!
           && appFinishLaunchBody.contains("NSApplication.didBecomeActiveNotification")
-          && appInitBody.contains("let rawTrust = env[\"DOCKLAB_TEST_AX_TRUSTED\"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? \"\"")
-          && appInitBody.contains("isAccessibilityTrusted = { trusted }")
+          && appInitBody.contains("""
+        if isolatedSupport {
+            let trusted = resolveIsolatedAccessibilityTrusted(env: env)
+            isAccessibilityTrusted = { trusted }
+            requestAccessibilityPrompt = { trusted }
+            openAccessibilitySystemSettings = {}
+        }
+""")
           && promptLaunchBody.contains("requestAccessibilityPermissionOnceIfNeeded(")
           && !promptLaunchBody.contains("isAccessibilityTrusted")
           && !promptLaunchBody.contains("AXIsProcessTrusted")
@@ -3088,6 +3109,47 @@ do {
           && openAxBody.contains("openAccessibilitySystemSettings()")
           && winBecomeKeyBody.contains("refreshControls()")
           && appActiveBody.contains("refreshSettingsWindowIfOpen()"))
+
+    // 23. 0.10.0 Snikt 브랜딩: Info.plist 값(표시 이름·번들 ID·실행 파일·아이콘) · 아이콘 파일 · 보이는 문구 DockLab 부재
+    let buildSh = (try? String(contentsOf: dockDirURL.appending(path: "build.sh"), encoding: .utf8)) ?? ""
+    var plistDict: [String: Any] = [:]
+    if let xmlStart = buildSh.range(of: "<?xml")?.lowerBound,
+       let xmlEnd = buildSh.range(of: "</plist>")?.upperBound {
+        let plistXML = String(buildSh[xmlStart..<xmlEnd]).replacingOccurrences(of: "$version", with: versionText ?? "")
+        if let parsed = try? PropertyListSerialization.propertyList(from: Data(plistXML.utf8), format: nil) as? [String: Any] {
+            plistDict = parsed
+        }
+    }
+    let iconsDirURL = dockDirURL.deletingLastPathComponent().appending(path: "assets/icons")
+    let fm = FileManager.default
+    check("0.10.0 Snikt Info.plist 및 아이콘: 표시 이름·번들 ID·실행 파일·아이콘·버전",
+          (plistDict["CFBundleName"] as? String) == "Snikt"
+          && (plistDict["CFBundleDisplayName"] as? String) == "Snikt"
+          && (plistDict["CFBundleIdentifier"] as? String) == "lab.docklab"
+          && (plistDict["CFBundleExecutable"] as? String) == "DockLab"
+          && (plistDict["CFBundleIconFile"] as? String) == "Snikt"
+          && (plistDict["CFBundleShortVersionString"] as? String) == "0.10.0"
+          && (plistDict["CFBundleVersion"] as? String) == "0.10.0"
+          && buildSh.contains("Snikt.app")
+          && buildSh.contains("Snikt.icns")
+          && fm.fileExists(atPath: iconsDirURL.appending(path: "Snikt.icns").path)
+          && fm.fileExists(atPath: iconsDirURL.appending(path: "snikt.png").path)
+          && !fm.fileExists(atPath: iconsDirURL.appending(path: "DockLab.icns").path))
+
+    let strippedMainLines = stripComments09(mainSrc[...]).split(separator: "\n", omittingEmptySubsequences: false)
+    let strippedCoreLines = stripComments09(coreSrc[...]).split(separator: "\n", omittingEmptySubsequences: false)
+    let unexpectedMainDockLab = strippedMainLines.filter { line in
+        line.contains("\"DockLab")
+            && !line.contains("appending(path: \"DockLab\")")
+            && !line.contains("edgeSensorPanel.title = \"DockLabEdgeSensor\"")
+    }
+    let unexpectedCoreDockLab = strippedCoreLines.filter { $0.contains("\"DockLab") }
+    check("0.10.0 Snikt 보이는 문구: 창·메뉴가 Snikt 이고 사용자 표시 문자열에 DockLab 이 남지 않음",
+          mainSrc.contains("panel.title = \"Snikt\"")
+          && mainSrc.contains("win.title = \"Snikt 설정\"")
+          && mainSrc.contains("(\"Snikt 종료\", #selector(quit))")
+          && unexpectedMainDockLab.isEmpty
+          && unexpectedCoreDockLab.isEmpty)
 } catch {
     check("0.9 위젯 검사 블록", false)
 }

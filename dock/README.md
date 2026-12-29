@@ -1,4 +1,4 @@
-# DockLab (임시 이름)
+# Snikt
 
 화면 아래에 뜨는 앱 막대입니다. 막대는 사이를 띄운 Liquid Glass(`NSGlassEffectContainerView` · `NSGlassEffectView`) 블록 여러 개로 나뉘고, 그중 하나에 AI 서비스의 남은 사용량을 보여 줍니다.
 macOS 26 이상, Apple 실리콘에서 동작합니다. 기본값에서는 원래 Dock 을 건드리지 않으며, 원하면 대체 모드("원래 Dock 숨기기")를 켜서 원래 Dock 자리에 놓을 수 있습니다.
@@ -6,10 +6,12 @@ macOS 26 이상, Apple 실리콘에서 동작합니다. 기본값에서는 원�
 ## 빌드와 실행
 
 ```sh
-./build.sh          # DockLab.app 을 만든다 (Xcode 없이 명령줄 도구만 필요)
+./build.sh          # Snikt.app 을 만든다 (Xcode 없이 명령줄 도구만 필요)
 ./test.sh           # 화면과 무관한 로직 검사
-open -g DockLab.app
+open -g Snikt.app
 ```
+
+`/Applications/Snikt.app` 으로 설치·교체하려면 리포 루트에서 `./install.sh dock` 을 실행합니다(기존 `/Applications/DockLab.app` 이 있으면 백업 뒤 교체합니다).
 
 Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 클릭하면 **설정…** 창을 열거나 크기·투명도·위치·막대 자동 숨김·확대·위젯·원래 Dock 숨기기·사용량 갱신·설정 파일 열기·설정 다시 읽기·종료를 바로 고를 수 있습니다.
 
@@ -57,7 +59,7 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
 | `usageCommand` | 사용량 JSON 을 출력하는 명령. 첫 값은 절대경로이고 나머지는 인자입니다. |
 | `icons` | 공급자(`provider` 값)별 아이콘 파일. 선택 사항입니다. |
 | `replaceSystemDock` | `true` 면 원래 Dock 을 숨기고 가장자리 끝까지 사용해 배치합니다(위치를 바꿔도 숨김은 유지). 기본값 `false`. |
-| `startAtLogin` | 로그인할 때 DockLab 을 자동으로 시작할지 여부(`SMAppService.mainApp`). 기본값 `true`. `/Applications` 설치본에서만 등록·해제되며(우클릭 메뉴 체크 표시는 실제 등록 상태 기준), 시스템 설정에서 사용자가 끈 항목은 다시 켜지 않습니다(다시 켤 때는 우클릭 메뉴에서 켭니다). |
+| `startAtLogin` | 로그인할 때 Snikt 를 자동으로 시작할지 여부(`SMAppService.mainApp`). 기본값 `true`. `/Applications` 설치본에서만 등록·해제되며(우클릭 메뉴 체크 표시는 실제 등록 상태 기준), 시스템 설정에서 사용자가 끈 항목은 다시 켜지 않습니다(다시 켤 때는 우클릭 메뉴에서 켭니다). |
 | `hiddenProviders` | 사용량 영역과 팝오버에서 숨길 공급자(`provider` 값) 목록. 기본값 `[]` (새 공급자는 기본 표시). |
 | `appearance` | 막대 모양. `iconSize`(32~96, 기본 44), `opacity`(0.2~1.0, 배경 유리 판 불투명도, 기본 1.0 — 우클릭 메뉴의 "투명도" 0%~80% 로 조절하며 0% 가 가장 불투명하고 올릴수록 투명해집니다. 아이콘·글자는 항상 불투명), `position`(`bottom`·`top`·`left`·`right`, 기본 `bottom`), `hideMode`(막대 자동 숨김: `never` 항상 보임 — 막대를 숨기지 않음 · `smart` 스마트 — 주 화면 현재 공간의 일반 앱 창이 막대 자리와 겹칠 때만 숨김 · `always` 항상 가림 — 마우스가 벗어나면 숨기고 화면 끝에 대면 나타남, 막대가 나와 있는 동안에만 포인터 위치를 주기 확인해 이벤트 누락 시에도 되숨김. 없으면 기존 `autoHide` 를 `true=always`, `false=never` 로 해석해 보존. 숨은 동안 가장자리 2pt 진입 시 0.25s 슬라이드 등장, 이탈 0.4s 후 0.3s 슬라이드 퇴장), `magnification`(마우스 올릴 때 확대, 기본 `false`). 범위 밖 수는 가까운 끝값으로 맞추고, 모르는 `position` 은 오류로 처리합니다. 막대나 아이콘 우클릭 메뉴와 **설정…** 창(선택한 모드 설명 표시)에서 바로 조절할 수 있습니다. |
 | `stacks` | 막대에 둘 폴더 스택 목록(`path`, `sortBy`: `name`·`dateModified`·`dateAdded`·`kind`, `viewMode`: `grid`·`list`). 막대 빈 곳 우클릭 **폴더 스택 추가 (다운로드 등)…** 나 **설정…** 창에서 추가·정렬·보기 방식·제거를 바꿀 수 있습니다. 다운로드 폴더(`~/Downloads`) 타일이 있으면 받는 중 하단에 가는 진행 막대를 보여 주고 완료 시 한 번 살짝 튑니다(동작 줄이기 시 생략, 읽기 권한이 없으면 조용히 끔). |
@@ -100,15 +102,15 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
 
 1. 현재 `com.apple.dock` 의 `autohide`, `autohide-delay` 값(없던 키는 `null`)을 `~/Library/Application Support/DockLab/dock-restore.json` 에 먼저 저장합니다. 저장 파일이 이미 있으면 덮어쓰지 않습니다.
 2. `autohide=true`, `autohide-delay=1000` 으로 쓰고 `killall Dock` 으로 적용합니다.
-3. DockLab 막대가 화면 맨 아래(원래 Dock 자리)로 내려옵니다.
+3. Snikt 막대가 화면 맨 아래(원래 Dock 자리)로 내려옵니다.
 
 원래 Dock 은 아래 때 자동으로 복구됩니다(저장해 둔 값으로 되돌리고, 원래 없던 키는 삭제한 뒤 `killall Dock` 실행 후 `dock-restore.json` 삭제):
 
 - 오른쪽 클릭 메뉴에서 **원래 Dock 숨기기**를 끌 때
-- DockLab 을 정상 종료하거나 `SIGTERM`·`SIGINT` 로 종료할 때
-- 비정상 종료 뒤 `replaceSystemDock` 이 꺼져 있거나 설정 파일이 깨진 상태로 DockLab 을 다시 켤 때
+- Snikt 를 정상 종료하거나 `SIGTERM`·`SIGINT` 로 종료할 때
+- 비정상 종료 뒤 `replaceSystemDock` 이 꺼져 있거나 설정 파일이 깨진 상태로 Snikt 를 다시 켤 때
 
-앱이 떠 있는 동안 **설정 다시 읽기**에서 설정 파일 오류가 나면 직전의 올바른 설정과 대체 상태를 그대로 유지하고 오류만 알립니다. `replaceSystemDock` 이 켜진 채 DockLab 을 다시 켜면 기존 `dock-restore.json` 을 유지한 채 숨김 상태를 이어갑니다.
+앱이 떠 있는 동안 **설정 다시 읽기**에서 설정 파일 오류가 나면 직전의 올바른 설정과 대체 상태를 그대로 유지하고 오류만 알립니다. `replaceSystemDock` 이 켜진 채 Snikt 를 다시 켜면 기존 `dock-restore.json` 을 유지한 채 숨김 상태를 이어갑니다.
 
 앱 없이 원래 Dock 을 바로 되돌리려면 복구 스크립트를 실행하세요.
 

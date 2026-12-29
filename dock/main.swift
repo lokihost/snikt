@@ -1099,8 +1099,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         testPointerFilePath = env["DOCKLAB_TEST_POINTER_FILE"].flatMap { $0.isEmpty ? nil : $0 }
         let isolatedSupport = !(env["DOCKLAB_SUPPORT_DIR"] ?? "").isEmpty
         if isolatedSupport {
-            let rawTrust = env["DOCKLAB_TEST_AX_TRUSTED"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let trusted = (rawTrust == "1" || rawTrust.lowercased() == "true")
+            let trusted = resolveIsolatedAccessibilityTrusted(env: env)
             isAccessibilityTrusted = { trusted }
             requestAccessibilityPrompt = { trusted }
             openAccessibilitySystemSettings = {}
@@ -1309,7 +1308,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
         panel.allowsToolTipsWhenApplicationIsInactive = true
-        panel.title = "DockLab"
+        panel.title = "Snikt"
         popover.behavior = .transient
         popover.delegate = self
 
@@ -5709,7 +5708,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         settingsItem.target = self
         targetMenu.addItem(settingsItem)
         for (title, action) in [("사용량 지금 갱신", #selector(refreshUsage)), ("설정 파일 열기", #selector(openConfig)),
-                                ("설정 다시 읽기", #selector(reloadConfig)), ("DockLab 종료", #selector(quit))] {
+                                ("설정 다시 읽기", #selector(reloadConfig)), ("Snikt 종료", #selector(quit))] {
             targetMenu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
         }
     }
@@ -6846,7 +6845,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "DockLab 설정"
+        win.title = "Snikt 설정"
         win.minSize = NSSize(width: 500, height: 460)
         win.isReleasedWhenClosed = false
         win.center()
