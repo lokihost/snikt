@@ -292,6 +292,96 @@ struct FolderStack: Codable, Equatable, Sendable {
     }
 }
 
+enum WidgetKind: String, Codable, CaseIterable, Equatable, Sendable {
+    case music
+    case battery
+    case calendar
+    case clock
+
+    var label: String {
+        switch self {
+        case .music: "음악"
+        case .battery: "배터리"
+        case .calendar: "다음 일정"
+        case .clock: "시계"
+        }
+    }
+}
+
+struct WidgetItem: Codable, Equatable, Sendable {
+    var type: WidgetKind
+    var enabled: Bool
+
+    static let defaultItems: [WidgetItem] = WidgetKind.allCases.map {
+        WidgetItem(type: $0, enabled: false)
+    }
+
+    init(type: WidgetKind, enabled: Bool = false) {
+        self.type = type
+        self.enabled = enabled
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case type, enabled
+    }
+
+    init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(),
+           let raw = try? single.decode(String.self) {
+            guard let kind = WidgetKind(rawValue: raw) else {
+                throw DecodingError.dataCorruptedError(in: single, debugDescription: "알 수 없는 위젯 종류: \(raw)")
+            }
+            self.type = kind
+            self.enabled = true
+            return
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.type = try c.decode(WidgetKind.self, forKey: .type)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(type, forKey: .type)
+        try c.encode(enabled, forKey: .enabled)
+    }
+}
+
+/// 위젯 목록에서 중복을 제거하고 빠진 위젯은 끝에 꺼진 상태로 채워 항상 4개가 순서대로 있게 한다.
+func normalizeWidgetItems(_ items: [WidgetItem]) -> [WidgetItem] {
+    var seen: Set<WidgetKind> = []
+    var result: [WidgetItem] = []
+    for item in items where seen.insert(item.type).inserted {
+        result.append(item)
+    }
+    for kind in WidgetKind.allCases where seen.insert(kind).inserted {
+        result.append(WidgetItem(type: kind, enabled: false))
+    }
+    return result
+}
+
+func settingWidgetEnabled(_ kind: WidgetKind, enabled: Bool, in items: [WidgetItem]) -> [WidgetItem] {
+    normalizeWidgetItems(items).map { item in
+        item.type == kind ? WidgetItem(type: kind, enabled: enabled) : item
+    }
+}
+
+func togglingWidgetEnabled(_ kind: WidgetKind, in items: [WidgetItem]) -> [WidgetItem] {
+    let norm = normalizeWidgetItems(items)
+    let current = norm.first(where: { $0.type == kind })?.enabled ?? false
+    return settingWidgetEnabled(kind, enabled: !current, in: norm)
+}
+
+func movingWidget(_ kind: WidgetKind, by offset: Int, in items: [WidgetItem]) -> [WidgetItem] {
+    var norm = normalizeWidgetItems(items)
+    guard offset != 0, let idx = norm.firstIndex(where: { $0.type == kind }) else { return norm }
+    let dst = min(max(0, idx + offset), norm.count - 1)
+    guard dst != idx else { return norm }
+    let moved = norm.remove(at: idx)
+    norm.insert(moved, at: dst)
+    return norm
+}
+
 struct Config: Codable, Equatable {
     var blocks = [
         Block(type: .apps, apps: ["com.apple.finder", "com.apple.Safari", "com.apple.systempreferences"]),
@@ -305,6 +395,11 @@ struct Config: Codable, Equatable {
     var hiddenProviders: [String] = []
     var appearance = Appearance()
     var stacks: [FolderStack] = []
+    var widgets: [WidgetItem] = WidgetItem.defaultItems
+
+    var enabledWidgets: [WidgetKind] {
+        normalizeWidgetItems(widgets).filter(\.enabled).map(\.type)
+    }
 
     init() {}
 
@@ -318,6 +413,11 @@ struct Config: Codable, Equatable {
         hiddenProviders = try c.decodeIfPresent([String].self, forKey: .hiddenProviders) ?? hiddenProviders
         appearance = try c.decodeIfPresent(Appearance.self, forKey: .appearance) ?? appearance
         stacks = try c.decodeIfPresent([FolderStack].self, forKey: .stacks) ?? stacks
+        if let rawWidgets = try c.decodeIfPresent([WidgetItem].self, forKey: .widgets) {
+            widgets = normalizeWidgetItems(rawWidgets)
+        } else {
+            widgets = WidgetItem.defaultItems
+        }
     }
 
     enum Patch {
@@ -327,6 +427,7 @@ struct Config: Codable, Equatable {
         case blocks(([Block]) -> [Block])
         case appearance((Appearance) -> Appearance)
         case stacks(([FolderStack]) -> [FolderStack])
+        case widgets(([WidgetItem]) -> [WidgetItem])
     }
 
     static func resolvedBackupDirectory(
@@ -518,6 +619,12 @@ struct Config: Codable, Equatable {
             disk.stacks = next
             let encoded = try JSONEncoder().encode(next)
             raw["stacks"] = (try JSONSerialization.jsonObject(with: encoded) as? [[String: Any]]) ?? []
+        case .widgets(let transform):
+            let next = normalizeWidgetItems(transform(disk.widgets))
+            if existed && next == disk.widgets { return disk }
+            disk.widgets = next
+            let encoded = try JSONEncoder().encode(next)
+            raw["widgets"] = (try JSONSerialization.jsonObject(with: encoded) as? [[String: Any]]) ?? []
         }
         try writeJSON(raw, to: url)
         return disk
@@ -3865,4 +3972,567 @@ func applyMagnificationReset(to layer: CALayer,
     CATransaction.setDisableActions(true)
     layer.transform = CATransform3DIdentity
     CATransaction.commit()
+}
+
+// MARK: 위젯 배치 · 페이지 넘김 · 위젯별 판정 (0.9)
+
+enum WidgetDisplaySize: String, Equatable, Sendable {
+    case compact
+    case wide
+}
+
+struct PlannedWidget: Equatable, Sendable {
+    let kind: WidgetKind
+    let size: WidgetDisplaySize
+    let mainAxisLength: CGFloat
+}
+
+struct WidgetLayoutPlan: Equatable, Sendable {
+    let pages: [[PlannedWidget]]
+    let activePage: Int
+    let pagerMainAxisLength: CGFloat
+
+    var pageCount: Int { pages.count }
+    var showsPager: Bool { pages.count > 1 }
+    var visibleWidgets: [PlannedWidget] {
+        pages.indices.contains(activePage) ? pages[activePage] : []
+    }
+}
+
+func widgetOuterLength(kind: WidgetKind, size: WidgetDisplaySize, iconSize: CGFloat, isVertical: Bool) -> CGFloat {
+    let scale = min(1.30, max(0.85, iconSize / Appearance.defaultIconSize))
+    if isVertical {
+        switch (kind, size) {
+        case (.clock, .compact): return (64 * scale).rounded()
+        case (.clock, .wide):    return (94 * scale).rounded()
+        case (_, .compact):      return (72 * scale).rounded()
+        case (_, .wide):         return (108 * scale).rounded()
+        }
+    }
+    switch (kind, size) {
+    case (.music, .compact):    return (152 * scale).rounded()
+    case (.music, .wide):       return (232 * scale).rounded()
+    case (.battery, .compact):  return (136 * scale).rounded()
+    case (.battery, .wide):     return (206 * scale).rounded()
+    case (.calendar, .compact): return (152 * scale).rounded()
+    case (.calendar, .wide):    return (228 * scale).rounded()
+    case (.clock, .compact):    return (118 * scale).rounded()
+    case (.clock, .wide):       return (174 * scale).rounded()
+    }
+}
+
+func widgetPagerOuterLength(pageCount: Int, isVertical: Bool) -> CGFloat {
+    guard pageCount > 1 else { return 0 }
+    return isVertical ? 22 : 20
+}
+
+/// 남은 막대 길이에 맞춰 위젯 크기(작은·넓은)와 세트(페이지) 분할을 계산한다.
+/// - 모두 작은 크기로도 한 페이지에 들어가지 않으면 한 세트씩 나누고 점 표시기 자리를 확보한다.
+/// - 한 세트 안에서는 남은 자리가 허락하는 만큼 앞쪽 위젯부터 넓은 크기로 키운다.
+func planWidgetLayout(
+    enabled: [WidgetKind],
+    remainingLength: CGFloat,
+    hasLeadingPlates: Bool = true,
+    iconSize: CGFloat = Appearance.defaultIconSize,
+    isVertical: Bool = false,
+    spacing: CGFloat = 10,
+    currentPage: Int = 0
+) -> WidgetLayoutPlan {
+    guard !enabled.isEmpty else {
+        return WidgetLayoutPlan(pages: [], activePage: 0, pagerMainAxisLength: 0)
+    }
+
+    func totalCost(_ lengths: [CGFloat], pagerLen: CGFloat) -> CGFloat {
+        guard !lengths.isEmpty else { return 0 }
+        let leading = hasLeadingPlates ? spacing : 0
+        let internalGaps = CGFloat(max(0, lengths.count - 1)) * spacing
+        let pager = pagerLen > 0 ? (spacing + pagerLen) : 0
+        return leading + lengths.reduce(0, +) + internalGaps + pager
+    }
+
+    func upgradePage(_ kinds: [WidgetKind], budget: CGFloat, pagerLen: CGFloat) -> [PlannedWidget] {
+        var sizes = Array(repeating: WidgetDisplaySize.compact, count: kinds.count)
+        var lengths = kinds.map { widgetOuterLength(kind: $0, size: .compact, iconSize: iconSize, isVertical: isVertical) }
+        var used = totalCost(lengths, pagerLen: pagerLen)
+        for i in kinds.indices {
+            let wideLen = widgetOuterLength(kind: kinds[i], size: .wide, iconSize: iconSize, isVertical: isVertical)
+            let diff = wideLen - lengths[i]
+            if used + diff <= budget {
+                sizes[i] = .wide
+                lengths[i] = wideLen
+                used += diff
+            }
+        }
+        return zip(kinds, zip(sizes, lengths)).map { kind, pair in
+            PlannedWidget(kind: kind, size: pair.0, mainAxisLength: pair.1)
+        }
+    }
+
+    let allCompactLengths = enabled.map {
+        widgetOuterLength(kind: $0, size: .compact, iconSize: iconSize, isVertical: isVertical)
+    }
+    if totalCost(allCompactLengths, pagerLen: 0) <= remainingLength {
+        let singlePage = upgradePage(enabled, budget: remainingLength, pagerLen: 0)
+        return WidgetLayoutPlan(pages: [singlePage], activePage: 0, pagerMainAxisLength: 0)
+    }
+
+    let pagerLen = widgetPagerOuterLength(pageCount: 2, isVertical: isVertical)
+    var rawPages: [[WidgetKind]] = []
+    var index = 0
+    while index < enabled.count {
+        var chunk: [WidgetKind] = [enabled[index]]
+        var chunkLengths: [CGFloat] = [allCompactLengths[index]]
+        index += 1
+        while index < enabled.count {
+            let candidateLengths = chunkLengths + [allCompactLengths[index]]
+            if totalCost(candidateLengths, pagerLen: pagerLen) <= remainingLength {
+                chunk.append(enabled[index])
+                chunkLengths = candidateLengths
+                index += 1
+            } else {
+                break
+            }
+        }
+        rawPages.append(chunk)
+    }
+
+    let actualPagerLen = widgetPagerOuterLength(pageCount: rawPages.count, isVertical: isVertical)
+    let pages = rawPages.map { upgradePage($0, budget: remainingLength, pagerLen: actualPagerLen) }
+    let clampedPage = min(max(0, currentPage), max(0, pages.count - 1))
+    return WidgetLayoutPlan(pages: pages, activePage: clampedPage, pagerMainAxisLength: actualPagerLen)
+}
+
+func stepWidgetPage(current: Int, pageCount: Int, delta: Int) -> Int {
+    guard pageCount > 1 else { return 0 }
+    return min(max(0, current + delta), pageCount - 1)
+}
+
+/// 트랙패드·마우스 휠 스크롤로 위젯 세트를 한 쪽씩 넘긴다(관성 스크롤은 무시).
+struct WidgetScrollPager: Equatable, Sendable {
+    var accumulatedDelta: CGFloat = 0
+    var lockedInCurrentGesture = false
+    var lastEventTime: TimeInterval = 0
+    let threshold: CGFloat = 22
+    let idleResetInterval: TimeInterval = 0.35
+
+    mutating func consume(
+        deltaX: CGFloat,
+        deltaY: CGFloat,
+        hasPreciseDeltas: Bool,
+        isBegan: Bool,
+        isEnded: Bool,
+        isMomentum: Bool,
+        timestamp: TimeInterval
+    ) -> Int? {
+        if isMomentum { return nil }
+        if isBegan || (lastEventTime > 0 && timestamp - lastEventTime > idleResetInterval) {
+            accumulatedDelta = 0
+            lockedInCurrentGesture = false
+        }
+        lastEventTime = timestamp
+        if isEnded {
+            accumulatedDelta = 0
+            lockedInCurrentGesture = false
+            return nil
+        }
+        if lockedInCurrentGesture && hasPreciseDeltas {
+            return nil
+        }
+        let dominant = abs(deltaX) >= abs(deltaY) ? deltaX : deltaY
+        guard dominant != 0 else { return nil }
+        if !hasPreciseDeltas {
+            return dominant < 0 ? 1 : -1
+        }
+        accumulatedDelta += dominant
+        if abs(accumulatedDelta) >= threshold {
+            let step = accumulatedDelta < 0 ? 1 : -1
+            accumulatedDelta = 0
+            lockedInCurrentGesture = true
+            return step
+        }
+        return nil
+    }
+}
+
+// MARK: 음악 위젯 판정 (Music · Spotify)
+
+let musicAppBundleID = "com.apple.Music"
+let spotifyAppBundleID = "com.spotify.client"
+
+enum MusicPlaybackState: String, Equatable, Sendable {
+    case playing
+    case paused
+    case stopped
+}
+
+struct MusicTrackSnapshot: Equatable, Sendable {
+    let bundleID: String
+    let appName: String
+    let title: String
+    let artist: String
+    let state: MusicPlaybackState
+    let updatedAt: TimeInterval
+}
+
+enum MusicWidgetDisplay: Equatable, Sendable {
+    case track(bundleID: String, appName: String, title: String, artist: String, isPlaying: Bool)
+    case permissionNeeded
+    case idle
+}
+
+/// 앱이 꺼져 있을 때 AppleScript 로 그 앱이 실행되지 않도록 실행 중이고 권한 거부 기록이 없을 때만 허용한다.
+func shouldQueryMusicPlayerWithAppleScript(
+    widgetEnabled: Bool,
+    bundleID: String,
+    runningBundleIDs: Set<String>,
+    deniedBundleIDs: Set<String>
+) -> Bool {
+    guard widgetEnabled else { return false }
+    guard bundleID == musicAppBundleID || bundleID == spotifyAppBundleID else { return false }
+    return runningBundleIDs.contains(bundleID) && !deniedBundleIDs.contains(bundleID)
+}
+
+func musicSourceAppName(for bundleID: String) -> String {
+    switch bundleID {
+    case musicAppBundleID: "Music"
+    case spotifyAppBundleID: "Spotify"
+    default: bundleID
+    }
+}
+
+func parseMusicDistributedNotification(
+    bundleID: String,
+    userInfo: [AnyHashable: Any],
+    now: TimeInterval = 0
+) -> MusicTrackSnapshot? {
+    guard bundleID == musicAppBundleID || bundleID == spotifyAppBundleID else { return nil }
+    let rawState = (userInfo["Player State"] as? String)?.lowercased() ?? ""
+    let state: MusicPlaybackState
+    switch rawState {
+    case "playing": state = .playing
+    case "paused":  state = .paused
+    case "stopped": state = .stopped
+    default: return nil
+    }
+    let title = ((userInfo["Name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let artist = ((userInfo["Artist"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    return MusicTrackSnapshot(
+        bundleID: bundleID,
+        appName: musicSourceAppName(for: bundleID),
+        title: title,
+        artist: artist,
+        state: state,
+        updatedAt: now
+    )
+}
+
+enum MusicAppleScriptParseResult: Equatable, Sendable {
+    case snapshot(MusicTrackSnapshot)
+    case permissionDenied
+    case unavailable
+}
+
+func parseMusicAppleScriptResult(
+    output: String?,
+    errorText: String?,
+    bundleID: String,
+    now: TimeInterval = 0
+) -> MusicAppleScriptParseResult {
+    if let err = errorText?.lowercased(),
+       err.contains("-1743") || err.contains("not authorized to send apple events") || err.contains("not permitted") {
+        return .permissionDenied
+    }
+    guard let raw = output?.trimmingCharacters(in: .newlines), !raw.isEmpty else {
+        return .unavailable
+    }
+    let parts = raw.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+    guard let stateRaw = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+        return .unavailable
+    }
+    if stateRaw == "err:-1743" { return .permissionDenied }
+    let state: MusicPlaybackState
+    switch stateRaw {
+    case "playing": state = .playing
+    case "paused":  state = .paused
+    case "stopped": state = .stopped
+    default: return .unavailable
+    }
+    let title = (parts.count > 1 ? parts[1] : "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let artist = (parts.count > 2 ? parts[2] : "").trimmingCharacters(in: .whitespacesAndNewlines)
+    return .snapshot(MusicTrackSnapshot(
+        bundleID: bundleID,
+        appName: musicSourceAppName(for: bundleID),
+        title: title,
+        artist: artist,
+        state: state,
+        updatedAt: now
+    ))
+}
+
+func resolveMusicWidgetDisplay(
+    snapshots: [String: MusicTrackSnapshot],
+    runningBundleIDs: Set<String>,
+    deniedBundleIDs: Set<String>
+) -> MusicWidgetDisplay {
+    let active = snapshots.values
+        .filter { runningBundleIDs.contains($0.bundleID) && $0.state != .stopped && !$0.title.isEmpty }
+        .sorted { a, b in
+            if (a.state == .playing) != (b.state == .playing) {
+                return a.state == .playing
+            }
+            return a.updatedAt > b.updatedAt
+        }
+    if let top = active.first {
+        return .track(
+            bundleID: top.bundleID,
+            appName: top.appName,
+            title: top.title,
+            artist: top.artist,
+            isPlaying: top.state == .playing
+        )
+    }
+    let relevantRunning = runningBundleIDs.intersection([musicAppBundleID, spotifyAppBundleID])
+    if !relevantRunning.isEmpty && !relevantRunning.intersection(deniedBundleIDs).isEmpty {
+        return .permissionNeeded
+    }
+    return .idle
+}
+
+// MARK: 배터리 위젯 판정 (IOPowerSources)
+
+struct BatteryDeviceReading: Equatable, Sendable {
+    let name: String
+    let percent: Int
+}
+
+struct BatteryWidgetDisplay: Equatable, Sendable {
+    let hasInternalBattery: Bool
+    let percent: Int?
+    let isCharging: Bool
+    let isOnACPower: Bool
+    let statusText: String
+    let accessories: [BatteryDeviceReading]
+}
+
+func formatDurationMinutes(_ minutes: Int) -> String {
+    let h = minutes / 60
+    let m = minutes % 60
+    if h > 0 && m > 0 { return "\(h)시간 \(m)분" }
+    if h > 0 { return "\(h)시간" }
+    return "\(m)분"
+}
+
+private func powerBool(_ value: Any?) -> Bool {
+    if let b = value as? Bool { return b }
+    if let n = value as? NSNumber { return n.intValue != 0 }
+    return false
+}
+
+private func powerInt(_ value: Any?) -> Int? {
+    if let i = value as? Int { return i }
+    if let n = value as? NSNumber { return n.intValue }
+    return nil
+}
+
+/// IOPowerSources 사전 목록에서 내장 배터리·남은 시간·연결 기기를 해석한다.
+/// 남은 시간을 모르면(`<= 0` 또는 없음) 숫자를 지어내지 않고 상태 문구만 돌려준다.
+func parsePowerSourceDescriptions(_ sources: [[String: Any]]) -> BatteryWidgetDisplay {
+    var internalPercent: Int?
+    var hasInternal = false
+    var isCharging = false
+    var isOnAC = true
+    var statusText = "전원 연결"
+    var accessories: [BatteryDeviceReading] = []
+
+    for desc in sources {
+        if let present = desc["Is Present"], !powerBool(present) {
+            continue
+        }
+        let type = (desc["Type"] as? String) ?? ""
+        let transport = (desc["Transport Type"] as? String) ?? ""
+        let curCap = powerInt(desc["Current Capacity"])
+        let maxCap = powerInt(desc["Max Capacity"])
+        let computedPct: Int? = {
+            guard let cur = curCap, let maxC = maxCap, maxC > 0 else { return nil }
+            return min(100, max(0, Int((Double(cur) / Double(maxC) * 100.0).rounded())))
+        }()
+
+        if type == "InternalBattery" || (transport == "Internal" && !hasInternal && computedPct != nil) {
+            hasInternal = true
+            internalPercent = computedPct
+            let powerState = (desc["Power Source State"] as? String) ?? "AC Power"
+            isOnAC = (powerState == "AC Power")
+            isCharging = powerBool(desc["Is Charging"])
+            let isCharged = powerBool(desc["Is Charged"])
+            if isOnAC {
+                if isCharged || ((computedPct ?? 0) >= 100 && !isCharging) {
+                    statusText = "충전 완료"
+                } else if isCharging {
+                    if let mins = powerInt(desc["Time to Full Charge"]), mins > 0 {
+                        statusText = "완충까지 \(formatDurationMinutes(mins))"
+                    } else {
+                        statusText = "충전 중"
+                    }
+                } else {
+                    statusText = "전원 연결됨"
+                }
+            } else {
+                if let mins = powerInt(desc["Time to Empty"]), mins > 0 {
+                    statusText = "\(formatDurationMinutes(mins)) 남음"
+                } else {
+                    statusText = "배터리 사용 중"
+                }
+            }
+        } else if let pct = computedPct {
+            let rawName = ((desc["Name"] as? String) ?? "기기").trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = rawName.isEmpty ? "기기" : rawName
+            accessories.append(BatteryDeviceReading(name: name, percent: pct))
+        }
+    }
+
+    return BatteryWidgetDisplay(
+        hasInternalBattery: hasInternal,
+        percent: internalPercent,
+        isCharging: isCharging,
+        isOnACPower: isOnAC,
+        statusText: statusText,
+        accessories: accessories
+    )
+}
+
+// MARK: 다음 일정 위젯 판정 (EventKit)
+
+enum CalendarAccessState: Equatable, Sendable {
+    case notDetermined
+    case authorized
+    case denied
+}
+
+/// 위젯이 켜져 있고 아직 결정되지 않았으며 이번 실행에서 묻지 않았을 때만 권한을 요청한다.
+func shouldRequestCalendarAccess(
+    widgetEnabled: Bool,
+    accessState: CalendarAccessState,
+    alreadyRequestedInSession: Bool
+) -> Bool {
+    widgetEnabled && accessState == .notDetermined && !alreadyRequestedInSession
+}
+
+struct CalendarEventCandidate: Equatable, Sendable {
+    let title: String
+    let startDate: Date
+    let endDate: Date
+    let isAllDay: Bool
+}
+
+enum CalendarWidgetDisplay: Equatable, Sendable {
+    case event(dayNumber: String, weekday: String, title: String, timeText: String)
+    case empty(dayNumber: String, weekday: String)
+    case permissionNeeded
+}
+
+/// 끝난 일정과 조회 범위 밖 일정을 빼고, 진행 중이거나 가장 먼저 시작하는 시간 지정 일정을 우선 고른다(없으면 오늘 종일 일정).
+func selectNextCalendarEvent(
+    from candidates: [CalendarEventCandidate],
+    now: Date,
+    horizonHours: Double = 24
+) -> CalendarEventCandidate? {
+    let limit = now.addingTimeInterval(max(1, horizonHours) * 3600)
+    let valid = candidates.filter { $0.endDate > now && $0.startDate <= limit }
+    let timed = valid.filter { !$0.isAllDay }.sorted { a, b in
+        if a.startDate != b.startDate { return a.startDate < b.startDate }
+        return a.endDate < b.endDate
+    }
+    if let nextTimed = timed.first { return nextTimed }
+    return valid.filter(\.isAllDay).sorted { $0.startDate < $1.startDate }.first
+}
+
+func resolveCalendarWidgetDisplay(
+    accessState: CalendarAccessState,
+    candidates: [CalendarEventCandidate],
+    now: Date,
+    calendar: Calendar = .current,
+    locale: Locale = Locale(identifier: "ko_KR")
+) -> CalendarWidgetDisplay {
+    guard accessState == .authorized else {
+        return .permissionNeeded
+    }
+    let dayFmt = DateFormatter()
+    dayFmt.calendar = calendar
+    dayFmt.timeZone = calendar.timeZone
+    dayFmt.locale = locale
+    dayFmt.dateFormat = "d"
+
+    let weekFmt = DateFormatter()
+    weekFmt.calendar = calendar
+    weekFmt.timeZone = calendar.timeZone
+    weekFmt.locale = locale
+    weekFmt.dateFormat = "E"
+
+    guard let chosen = selectNextCalendarEvent(from: candidates, now: now) else {
+        return .empty(dayNumber: dayFmt.string(from: now), weekday: weekFmt.string(from: now))
+    }
+
+    let badgeDate = chosen.startDate > now ? chosen.startDate : now
+    let cleanTitle = chosen.title.trimmingCharacters(in: .whitespacesAndNewlines)
+    let displayTitle = cleanTitle.isEmpty ? "(제목 없음)" : cleanTitle
+
+    let hmFmt = DateFormatter()
+    hmFmt.calendar = calendar
+    hmFmt.timeZone = calendar.timeZone
+    hmFmt.locale = locale
+    hmFmt.dateFormat = "HH:mm"
+
+    let timeText: String
+    if chosen.isAllDay {
+        timeText = calendar.isDate(chosen.startDate, inSameDayAs: now) ? "오늘 종일" : "종일"
+    } else if chosen.startDate <= now {
+        timeText = "진행 중 · ~\(hmFmt.string(from: chosen.endDate))"
+    } else {
+        let diffMinutes = Int(ceil(chosen.startDate.timeIntervalSince(now) / 60.0))
+        if diffMinutes > 0 && diffMinutes <= 60 {
+            timeText = "\(hmFmt.string(from: chosen.startDate)) · \(diffMinutes)분 뒤"
+        } else if calendar.isDate(chosen.startDate, inSameDayAs: now) {
+            timeText = "\(hmFmt.string(from: chosen.startDate))–\(hmFmt.string(from: chosen.endDate))"
+        } else {
+            timeText = "내일 \(hmFmt.string(from: chosen.startDate))"
+        }
+    }
+
+    return .event(
+        dayNumber: dayFmt.string(from: badgeDate),
+        weekday: weekFmt.string(from: badgeDate),
+        title: displayTitle,
+        timeText: timeText
+    )
+}
+
+// MARK: 시계 위젯 판정
+
+struct ClockWidgetDisplay: Equatable, Sendable {
+    let timeText: String
+    let dateText: String
+}
+
+func formatClockWidget(
+    now: Date,
+    size: WidgetDisplaySize,
+    calendar: Calendar = .current,
+    locale: Locale = Locale(identifier: "ko_KR")
+) -> ClockWidgetDisplay {
+    let timeFmt = DateFormatter()
+    timeFmt.calendar = calendar
+    timeFmt.timeZone = calendar.timeZone
+    timeFmt.locale = locale
+    timeFmt.dateFormat = (size == .wide) ? "HH:mm:ss" : "HH:mm"
+
+    let dateFmt = DateFormatter()
+    dateFmt.calendar = calendar
+    dateFmt.timeZone = calendar.timeZone
+    dateFmt.locale = locale
+    dateFmt.dateFormat = (size == .wide) ? "M월 d일 EEEE" : "M월 d일 (E)"
+
+    return ClockWidgetDisplay(
+        timeText: timeFmt.string(from: now),
+        dateText: dateFmt.string(from: now)
+    )
 }

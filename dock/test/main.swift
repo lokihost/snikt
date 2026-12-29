@@ -2112,5 +2112,215 @@ check("TERM 을 무시해도 끝냄", message { _ = try runCommand(["/bin/sh", "
     && Date().timeIntervalSince(start) < 5)
 
 try? FileManager.default.removeItem(at: isolatedTestBackupRoot)
+
+// MARK: - 0.9 위젯 4개 (설정 호환·자동 크기/페이지 분할·스마트 가리기·위젯별 판정)
+
+do {
+    let tmp09w = FileManager.default.temporaryDirectory.appending(path: "docklab-09w-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmp09w, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp09w) }
+
+    // 1. 기존 config 에 widgets 키가 없으면 모두 꺼짐으로 해석
+    let legacyURL = tmp09w.appending(path: "legacy.json")
+    try #"{"replaceSystemDock": false, "extraKeep": "ok"}"#.write(to: legacyURL, atomically: true, encoding: .utf8)
+    let legacyCfg = try Config.load(from: legacyURL)
+    check("0.9 위젯 설정: 기존 config 에 widgets 없으면 4개 모두 꺼짐",
+          legacyCfg.enabledWidgets.isEmpty
+          && legacyCfg.widgets == WidgetItem.defaultItems)
+
+    // 2. 일부 목록·문자열 축약·순서 이동·토글·모르는 키 보존
+    let partialURL = tmp09w.appending(path: "partial.json")
+    try #"{"widgets": ["clock", "battery"], "customKey": 77}"#.write(to: partialURL, atomically: true, encoding: .utf8)
+    let shorthandCfg = try Config.load(from: partialURL)
+    let toggledCfg = try Config.update(at: partialURL, .widgets { togglingWidgetEnabled(.music, in: $0) })
+    let movedCfg = try Config.update(at: partialURL, .widgets { movingWidget(.music, by: -2, in: $0) })
+    let savedRaw = (try JSONSerialization.jsonObject(with: Data(contentsOf: partialURL)) as? [String: Any]) ?? [:]
+    check("0.9 위젯 설정: 문자열 축약 해석·켜기/끄기·순서 이동·모르는 키 보존",
+          shorthandCfg.enabledWidgets == [.clock, .battery]
+          && shorthandCfg.widgets.map(\.type) == [.clock, .battery, .music, .calendar]
+          && toggledCfg.enabledWidgets == [.clock, .battery, .music]
+          && movedCfg.widgets.map(\.type) == [.music, .clock, .battery, .calendar]
+          && movedCfg.enabledWidgets == [.music, .clock, .battery]
+          && (savedRaw["customKey"] as? Int) == 77)
+
+    // 3. 모르는 위젯 종류는 오류로 처리하고 원본 파일을 덮어쓰지 않음
+    let badWidgetURL = tmp09w.appending(path: "bad-widget.json")
+    let badContent = #"{"widgets": [{"type": "calculator", "enabled": true}]}"#
+    try badContent.write(to: badWidgetURL, atomically: true, encoding: .utf8)
+    let badErr = message { _ = try Config.load(from: badWidgetURL) }
+    let untouched = try String(contentsOf: badWidgetURL, encoding: .utf8)
+    check("0.9 위젯 설정: 미지원 위젯 종류 거부 및 파일 보존",
+          badErr != nil && untouched == badContent)
+
+    // 4. 위젯 배치: 빈 목록 / 넉넉한 자리(모두 넓은) / 중간 자리(넓은+작은 혼합) / 좁은 자리(세트 분할 + 점 표시기) / 세로 막대
+    let allFour: [WidgetKind] = [.music, .battery, .calendar, .clock]
+    let emptyPlan = planWidgetLayout(enabled: [], remainingLength: 900)
+    let widePlan = planWidgetLayout(enabled: allFour, remainingLength: 950)
+    // compact 합(가로 44pt 기준): 10 + 152 + 10 + 136 + 10 + 152 + 10 + 118 = 598
+    // 첫 위젯(music)만 wide(232, +80)로 올리면 678. remaining=700 이면 [wide, compact, compact, compact]
+    let mixedPlan = planWidgetLayout(enabled: allFour, remainingLength: 700)
+    // remaining=360 이면 한 페이지 수용 불가 → pager(20+10=30) 제외 예산 330 으로 2쪽 분할
+    let pagedPlan0 = planWidgetLayout(enabled: allFour, remainingLength: 360, currentPage: 0)
+    let pagedPlan1 = planWidgetLayout(enabled: allFour, remainingLength: 360, currentPage: 1)
+    let clampedPlan = planWidgetLayout(enabled: allFour, remainingLength: 360, currentPage: 99)
+    let tinyPlan = planWidgetLayout(enabled: allFour, remainingLength: 40)
+    let verticalPlan = planWidgetLayout(enabled: [.battery, .clock], remainingLength: 260, isVertical: true)
+
+    check("0.9 위젯 배치: 자동 크기(넓은·작은 혼합) 및 자리 부족 시 세트(페이지) 분할",
+          emptyPlan.pages.isEmpty && !emptyPlan.showsPager
+          && widePlan.pageCount == 1 && !widePlan.showsPager
+          && widePlan.visibleWidgets.allSatisfy { $0.size == .wide }
+          && mixedPlan.pageCount == 1 && !mixedPlan.showsPager
+          && mixedPlan.visibleWidgets.map(\.size) == [.wide, .compact, .compact, .compact]
+          && pagedPlan0.pageCount == 2 && pagedPlan0.showsPager && pagedPlan0.pagerMainAxisLength == 20
+          && pagedPlan0.visibleWidgets.map(\.kind) == [.music, .battery]
+          && pagedPlan1.visibleWidgets.map(\.kind) == [.calendar, .clock]
+          && clampedPlan.activePage == 1
+          && tinyPlan.pageCount == 4
+          && verticalPlan.pageCount == 1 && verticalPlan.visibleWidgets.count == 2)
+
+    // 5. 점/스크롤 페이지 넘김(관성 무시, 트랙패드 제스처당 1쪽, 일반 휠 클릭당 1쪽)
+    var pager = WidgetScrollPager()
+    let momentumIgnored = pager.consume(deltaX: -40, deltaY: 0, hasPreciseDeltas: true, isBegan: false, isEnded: false, isMomentum: true, timestamp: 1.0)
+    let halfSwipe = pager.consume(deltaX: -12, deltaY: 0, hasPreciseDeltas: true, isBegan: true, isEnded: false, isMomentum: false, timestamp: 1.1)
+    let fullSwipe = pager.consume(deltaX: -15, deltaY: 0, hasPreciseDeltas: true, isBegan: false, isEnded: false, isMomentum: false, timestamp: 1.15)
+    let lockedSameSwipe = pager.consume(deltaX: -40, deltaY: 0, hasPreciseDeltas: true, isBegan: false, isEnded: false, isMomentum: false, timestamp: 1.2)
+    _ = pager.consume(deltaX: 0, deltaY: 0, hasPreciseDeltas: true, isBegan: false, isEnded: true, isMomentum: false, timestamp: 1.25)
+    let mouseWheelBack = pager.consume(deltaX: 0, deltaY: 3, hasPreciseDeltas: false, isBegan: false, isEnded: false, isMomentum: false, timestamp: 2.0)
+    check("0.9 위젯 페이지 넘김: 관성 무시·제스처당 1쪽 잠금·마우스 휠 및 경계 클램프",
+          momentumIgnored == nil && halfSwipe == nil && fullSwipe == 1 && lockedSameSwipe == nil
+          && mouseWheelBack == -1
+          && stepWidgetPage(current: 0, pageCount: 3, delta: -1) == 0
+          && stepWidgetPage(current: 0, pageCount: 3, delta: 1) == 1
+          && stepWidgetPage(current: 2, pageCount: 3, delta: 1) == 2)
+
+    // 6. 스마트 가리기 겹침 판정에 위젯 판 포함 확인
+    let screenRect = CGRect(x: 0, y: 0, width: 1920, height: 1200)
+    let headroom = barHeadroomInsets(iconSize: 44, position: .bottom, magnification: true, reduceMotion: false)
+    // 앱 판만 있을 때(x: 400..800) vs 옆에 위젯 판이 붙어 확장됐을 때(x: 400..1240), 투명 여유 좌우 11·위 22 포함
+    let appOnlyDock = smartHideDockRect(visibleBarFrame: CGRect(x: 389, y: 8, width: 422, height: 95), headroom: headroom)
+    let withWidgetsDock = smartHideDockRect(visibleBarFrame: CGRect(x: 389, y: 8, width: 862, height: 95), headroom: headroom)
+    let winOverWidgetArea = SmartHideWindowInfo(
+        bounds: CGRect(x: 980, y: 30, width: 320, height: 500),
+        layer: 0, ownerPID: 4321, isMinimized: false, isHiddenApp: false, isRegularApp: true, isOnScreen: true
+    )
+    check("0.9 위젯 스마트 가리기: 위젯 판 영역과만 겹치는 창도 가리기 판정에 반영",
+          !smartHideHasOverlappingWindow(windows: [winOverWidgetArea], dockFrame: appOnlyDock, screen: screenRect, dockLabPID: 999)
+          && smartHideHasOverlappingWindow(windows: [winOverWidgetArea], dockFrame: withWidgetsDock, screen: screenRect, dockLabPID: 999))
+
+    // 7. 음악 위젯 판정 (꺼진 앱 실행 방지·권한 거부 시 재요청 금지·분산 알림/AppleScript 해석)
+    check("0.9 음악 위젯: 꺼진 위젯·미실행 앱·권한 거부된 앱에는 AppleScript 실행 안 함",
+          !shouldQueryMusicPlayerWithAppleScript(widgetEnabled: false, bundleID: musicAppBundleID, runningBundleIDs: [musicAppBundleID], deniedBundleIDs: [])
+          && !shouldQueryMusicPlayerWithAppleScript(widgetEnabled: true, bundleID: musicAppBundleID, runningBundleIDs: [], deniedBundleIDs: [])
+          && !shouldQueryMusicPlayerWithAppleScript(widgetEnabled: true, bundleID: spotifyAppBundleID, runningBundleIDs: [musicAppBundleID], deniedBundleIDs: [])
+          && !shouldQueryMusicPlayerWithAppleScript(widgetEnabled: true, bundleID: musicAppBundleID, runningBundleIDs: [musicAppBundleID], deniedBundleIDs: [musicAppBundleID])
+          && shouldQueryMusicPlayerWithAppleScript(widgetEnabled: true, bundleID: musicAppBundleID, runningBundleIDs: [musicAppBundleID], deniedBundleIDs: []))
+
+    let musicNote = parseMusicDistributedNotification(
+        bundleID: musicAppBundleID,
+        userInfo: ["Player State": "Paused", "Name": "Song A", "Artist": "Artist A"],
+        now: 10
+    )!
+    let spotifyNote = parseMusicDistributedNotification(
+        bundleID: spotifyAppBundleID,
+        userInfo: ["Player State": "Playing", "Name": "Song B", "Artist": "Artist B"],
+        now: 5
+    )!
+    let osaDenied = parseMusicAppleScriptResult(output: nil, errorText: "execution error: Not authorized to send Apple events to Music. (-1743)", bundleID: musicAppBundleID)
+    let osaOK = parseMusicAppleScriptResult(output: "playing\tTrack C\tArtist C\n", errorText: nil, bundleID: musicAppBundleID, now: 20)
+    check("0.9 음악 위젯: 재생 중 우선 선택·미실행 앱 제외·자동화 권한 거부(-1743) 안내",
+          osaDenied == .permissionDenied
+          && osaOK == .snapshot(MusicTrackSnapshot(bundleID: musicAppBundleID, appName: "Music", title: "Track C", artist: "Artist C", state: .playing, updatedAt: 20))
+          && resolveMusicWidgetDisplay(
+              snapshots: [musicAppBundleID: musicNote, spotifyAppBundleID: spotifyNote],
+              runningBundleIDs: [musicAppBundleID, spotifyAppBundleID],
+              deniedBundleIDs: []
+          ) == .track(bundleID: spotifyAppBundleID, appName: "Spotify", title: "Song B", artist: "Artist B", isPlaying: true)
+          && resolveMusicWidgetDisplay(
+              snapshots: [spotifyAppBundleID: spotifyNote],
+              runningBundleIDs: [],
+              deniedBundleIDs: []
+          ) == .idle
+          && resolveMusicWidgetDisplay(
+              snapshots: [:],
+              runningBundleIDs: [musicAppBundleID],
+              deniedBundleIDs: [musicAppBundleID]
+          ) == .permissionNeeded)
+
+    // 8. 배터리 위젯 판정 (IOPowerSources · 남은 시간 미상 시 숫자 지어내지 않음 · 연결 기기 추출)
+    let battDischargingKnown = parsePowerSourceDescriptions([
+        ["Type": "InternalBattery", "Transport Type": "Internal", "Is Present": 1,
+         "Current Capacity": 82, "Max Capacity": 100, "Power Source State": "Battery Power",
+         "Is Charging": 0, "Is Charged": 0, "Time to Empty": 320],
+        ["Type": "Accessory Source", "Transport Type": "Bluetooth", "Is Present": 1,
+         "Name": "Magic Keyboard", "Current Capacity": 64, "Max Capacity": 100],
+        ["Type": "Accessory Source", "Transport Type": "Bluetooth", "Is Present": 0,
+         "Name": "Disconnected Mouse", "Current Capacity": 50, "Max Capacity": 100],
+    ])
+    let battDischargingUnknown = parsePowerSourceDescriptions([
+        ["Type": "InternalBattery", "Transport Type": "Internal", "Is Present": 1,
+         "Current Capacity": 75, "Max Capacity": 100, "Power Source State": "Battery Power",
+         "Is Charging": 0, "Is Charged": 0, "Time to Empty": -1],
+    ])
+    let battChargingUnknown = parsePowerSourceDescriptions([
+        ["Type": "InternalBattery", "Transport Type": "Internal", "Is Present": 1,
+         "Current Capacity": 45, "Max Capacity": 100, "Power Source State": "AC Power",
+         "Is Charging": 1, "Is Charged": 0, "Time to Full Charge": 0],
+    ])
+    let desktopNoBatt = parsePowerSourceDescriptions([])
+    check("0.9 배터리 위젯: 잔량·남은 시간(미상 시 숫자 생성 금지)·연결 기기 필터링",
+          battDischargingKnown.percent == 82
+          && battDischargingKnown.statusText == "5시간 20분 남음"
+          && battDischargingKnown.accessories == [BatteryDeviceReading(name: "Magic Keyboard", percent: 64)]
+          && battDischargingUnknown.percent == 75
+          && battDischargingUnknown.statusText == "배터리 사용 중"
+          && battChargingUnknown.isCharging
+          && battChargingUnknown.statusText == "충전 중"
+          && !desktopNoBatt.hasInternalBattery && desktopNoBatt.percent == nil && desktopNoBatt.statusText == "전원 연결")
+
+    // 9. 다음 일정 위젯 판정 (켰을 때 1회만 요청·거부 시 되묻지 않음·진행 중/임박 일정 선택)
+    check("0.9 다음 일정 위젯: 켰을 때 미결정 상태에서만 1회 권한 요청(거부·꺼짐 시 되묻지 않음)",
+          shouldRequestCalendarAccess(widgetEnabled: true, accessState: .notDetermined, alreadyRequestedInSession: false)
+          && !shouldRequestCalendarAccess(widgetEnabled: true, accessState: .notDetermined, alreadyRequestedInSession: true)
+          && !shouldRequestCalendarAccess(widgetEnabled: false, accessState: .notDetermined, alreadyRequestedInSession: false)
+          && !shouldRequestCalendarAccess(widgetEnabled: true, accessState: .denied, alreadyRequestedInSession: false)
+          && !shouldRequestCalendarAccess(widgetEnabled: true, accessState: .authorized, alreadyRequestedInSession: false))
+
+    var calUTC = Calendar(identifier: .gregorian)
+    calUTC.timeZone = TimeZone(identifier: "UTC")!
+    let baseNow = Date(timeIntervalSince1970: 1_798_542_000) // 2026-12-29 11:00 UTC
+    let pastEv = CalendarEventCandidate(title: "끝난 회의", startDate: baseNow.addingTimeInterval(-3600), endDate: baseNow.addingTimeInterval(-600), isAllDay: false)
+    let allDayEv = CalendarEventCandidate(title: "휴가", startDate: baseNow.addingTimeInterval(-10000), endDate: baseNow.addingTimeInterval(40000), isAllDay: true)
+    let soonEv = CalendarEventCandidate(title: "제품 점검", startDate: baseNow.addingTimeInterval(25 * 60), endDate: baseNow.addingTimeInterval(85 * 60), isAllDay: false)
+    let calAuthorized = resolveCalendarWidgetDisplay(accessState: .authorized, candidates: [pastEv, allDayEv, soonEv], now: baseNow, calendar: calUTC)
+    let calDenied = resolveCalendarWidgetDisplay(accessState: .denied, candidates: [soonEv], now: baseNow, calendar: calUTC)
+    let calEmpty = resolveCalendarWidgetDisplay(accessState: .authorized, candidates: [pastEv], now: baseNow, calendar: calUTC)
+    check("0.9 다음 일정 위젯: 끝난 일정 제외·시간 일정 우선·남은 분 표기·권한 거부 안내",
+          calAuthorized == .event(dayNumber: "29", weekday: "화", title: "제품 점검", timeText: "11:25 · 25분 뒤")
+          && calDenied == .permissionNeeded
+          && calEmpty == .empty(dayNumber: "29", weekday: "화"))
+
+    // 10. 시계 위젯 판정 (작은 크기 HH:mm vs 넓은 크기 HH:mm:ss)
+    let compactClock = formatClockWidget(now: baseNow.addingTimeInterval(34), size: .compact, calendar: calUTC)
+    let wideClock = formatClockWidget(now: baseNow.addingTimeInterval(34), size: .wide, calendar: calUTC)
+    check("0.9 시계 위젯: 작은 크기(시:분)·넓은 크기(시:분:초 및 요일)",
+          compactClock == ClockWidgetDisplay(timeText: "11:00", dateText: "12월 29일 (화)")
+          && wideClock == ClockWidgetDisplay(timeText: "11:00:34", dateText: "12월 29일 화요일"))
+
+    // 11. 꺼진 위젯 감시·타이머 중단 연결 잠금
+    let mainSwiftURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appending(path: "main.swift")
+    let mainSrc = (try? String(contentsOf: mainSwiftURL, encoding: .utf8)) ?? ""
+    check("0.9 위젯 생명주기: syncWidgetControllers 에서 꺼진 위젯 4종 모두 stop 호출",
+          mainSrc.contains("stopMusicWidgetController()")
+          && mainSrc.contains("stopBatteryWidgetController()")
+          && mainSrc.contains("stopCalendarWidgetController()")
+          && mainSrc.contains("stopClockWidgetController()"))
+} catch {
+    check("0.9 위젯 검사 블록", false)
+}
+
 print("\(checks)개 검사, 실패 \(failures)개")
 exit(failures == 0 ? 0 : 1)

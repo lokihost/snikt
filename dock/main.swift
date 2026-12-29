@@ -1,5 +1,7 @@
 import AppKit
 import ApplicationServices
+import EventKit
+import IOKit.ps
 import QuartzCore
 import ServiceManagement
 
@@ -147,6 +149,64 @@ private func unminimizeAllAXWindowsOffMain(pid: pid_t, timeout: Float = 0.3) {
            (minRef as? NSNumber)?.boolValue == true {
             AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         }
+    }
+}
+
+private func runOsascriptOffMain(source: String, timeout: TimeInterval = 3.0) -> (output: String?, errorText: String?) {
+    let tempDir = FileManager.default.temporaryDirectory
+    let outURL = tempDir.appendingPathComponent("docklab-osa-out-\(UUID().uuidString)")
+    let errURL = tempDir.appendingPathComponent("docklab-osa-err-\(UUID().uuidString)")
+    guard FileManager.default.createFile(atPath: outURL.path, contents: nil, attributes: [.posixPermissions: 0o600]),
+          FileManager.default.createFile(atPath: errURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+        try? FileManager.default.removeItem(at: outURL)
+        try? FileManager.default.removeItem(at: errURL)
+        return (nil, nil)
+    }
+    let outRes = Result { try FileHandle(forUpdating: outURL) }
+    let errRes = Result { try FileHandle(forUpdating: errURL) }
+    try? FileManager.default.removeItem(at: outURL)
+    try? FileManager.default.removeItem(at: errURL)
+    guard let outHandle = try? outRes.get(), let errHandle = try? errRes.get() else {
+        return (nil, nil)
+    }
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    proc.arguments = ["-e", source]
+    proc.standardInput = FileHandle.nullDevice
+    proc.standardOutput = outHandle
+    proc.standardError = errHandle
+    let done = DispatchSemaphore(value: 0)
+    proc.terminationHandler = { _ in done.signal() }
+    do {
+        try proc.run()
+    } catch {
+        return (nil, nil)
+    }
+    if done.wait(timeout: .now() + timeout) == .timedOut {
+        proc.terminate()
+        if done.wait(timeout: .now() + 0.5) == .timedOut {
+            kill(proc.processIdentifier, SIGKILL)
+        }
+        return (nil, "timeout")
+    }
+    try? outHandle.seek(toOffset: 0)
+    try? errHandle.seek(toOffset: 0)
+    let outStr = (try? outHandle.readToEnd()).flatMap { String(data: $0, encoding: .utf8) }
+    let errStr = (try? errHandle.readToEnd()).flatMap { String(data: $0, encoding: .utf8) }
+    if proc.terminationReason == .exit && proc.terminationStatus == 0 {
+        return (outStr, nil)
+    }
+    return (outStr, errStr ?? "exit:\(proc.terminationStatus)")
+}
+
+private func readIOPowerSourceDescriptions() -> [[String: Any]] {
+    guard let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+          let list = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef] else {
+        return []
+    }
+    return list.compactMap { ps in
+        IOPSGetPowerSourceDescription(blob, ps)?.takeUnretainedValue() as? [String: Any]
     }
 }
 
@@ -422,6 +482,185 @@ final class StackIconMenu: NSMenu {
     required init(coder: NSCoder) { fatalError() }
 }
 
+/// 위젯 판 컨텍스트 메뉴.
+final class WidgetContextMenu: NSMenu {
+    let kind: WidgetKind
+    init(kind: WidgetKind) {
+        self.kind = kind
+        super.init(title: "")
+        autoenablesItems = false
+    }
+    required init(coder: NSCoder) { fatalError() }
+}
+
+/// 비활성 패널 안에서 첫 클릭을 바로 전달하는 위젯 제어용 버튼.
+final class FirstMouseButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// 위젯 판 내부 스크롤 이벤트를 받아 세트(페이지) 전환으로 전달하는 컨테이너 뷰.
+@MainActor
+final class WidgetScrollBoxView: NSView {
+    var onScroll: ((NSEvent) -> Void)?
+    var onPrimaryClick: (() -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func scrollWheel(with event: NSEvent) {
+        if let onScroll {
+            onScroll(event)
+        } else {
+            super.scrollWheel(with: event)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if !event.modifierFlags.contains(.control), let onPrimaryClick {
+            onPrimaryClick()
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+}
+
+/// 배터리 잔량 원형 링 게이지 뷰.
+@MainActor
+final class CircularGaugeView: NSView {
+    let percent: Int?
+    let isCharging: Bool
+    let symbolName: String?
+    let diameter: CGFloat
+
+    init(percent: Int?, isCharging: Bool, symbolName: String?, diameter: CGFloat) {
+        self.percent = percent
+        self.isCharging = isCharging
+        self.symbolName = symbolName
+        self.diameter = diameter
+        super.init(frame: NSRect(x: 0, y: 0, width: diameter, height: diameter))
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: diameter),
+            heightAnchor.constraint(equalToConstant: diameter),
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let lineW: CGFloat = diameter >= 30 ? 3.4 : 2.6
+        let ringRect = bounds.insetBy(dx: lineW / 2 + 0.5, dy: lineW / 2 + 0.5)
+        let center = NSPoint(x: bounds.midX, y: bounds.midY)
+        let radius = min(ringRect.width, ringRect.height) / 2
+
+        let track = NSBezierPath(ovalIn: ringRect)
+        track.lineWidth = lineW
+        NSColor(calibratedWhite: 1.0, alpha: 0.22).setStroke()
+        track.stroke()
+
+        if let pct = percent, pct > 0 {
+            let clamped = CGFloat(min(100, max(0, pct)))
+            let color: NSColor = isCharging
+                ? .systemGreen
+                : (pct < 10 ? .systemRed : (pct < 20 ? .systemOrange : .systemGreen))
+            let arc = NSBezierPath()
+            arc.lineWidth = lineW
+            arc.lineCapStyle = .round
+            let endAngle = 90.0 - (360.0 * clamped / 100.0)
+            arc.appendArc(withCenter: center, radius: radius, startAngle: 90.0, endAngle: endAngle, clockwise: true)
+            color.setStroke()
+            arc.stroke()
+        }
+
+        let chosenSymbol = isCharging ? "bolt.fill" : symbolName
+        if let sym = chosenSymbol,
+           let baseImg = NSImage(systemSymbolName: sym, accessibilityDescription: nil) {
+            let ptSize = max(9, (diameter * 0.36).rounded())
+            let cfg = NSImage.SymbolConfiguration(pointSize: ptSize, weight: .semibold)
+                .applying(.init(hierarchicalColor: BarContrastStyle.primaryTextColor))
+            let img = baseImg.withSymbolConfiguration(cfg) ?? baseImg
+            let sz = img.size
+            let dst = NSRect(x: center.x - sz.width / 2, y: center.y - sz.height / 2, width: sz.width, height: sz.height)
+            img.draw(in: dst)
+        }
+    }
+}
+
+/// 위젯 페이지가 2쪽 이상일 때 끝에 놓는 Liquid Glass 점 표시기.
+@MainActor
+final class WidgetPagerView: NSView {
+    let glass = NSGlassEffectView()
+    var onSelectPage: ((Int) -> Void)?
+    var onScroll: ((NSEvent) -> Void)?
+    private let pageCount: Int
+    private let activePage: Int
+
+    init(pageCount: Int, activePage: Int, isVertical: Bool, opacity: Double, crossThickness: CGFloat) {
+        self.pageCount = pageCount
+        self.activePage = activePage
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+
+        glass.style = .regular
+        glass.cornerRadius = 10
+        glass.alphaValue = CGFloat(opacity)
+        glass.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(glass)
+
+        var dots: [NSView] = []
+        for idx in 0..<pageCount {
+            let isCurrent = (idx == activePage)
+            let btn = FirstMouseButton(title: "", target: self, action: #selector(dotClicked(_:)))
+            btn.tag = idx
+            btn.isBordered = false
+            btn.imagePosition = .imageOnly
+            btn.setAccessibilityLabel("위젯 \(idx + 1)쪽")
+            btn.image = NSImage(size: NSSize(width: 10, height: 10), flipped: false) { rect in
+                let r: CGFloat = isCurrent ? 3.3 : 2.6
+                let dotRect = NSRect(x: rect.midX - r, y: rect.midY - r, width: r * 2, height: r * 2)
+                NSColor.white.withAlphaComponent(isCurrent ? 0.95 : 0.34).setFill()
+                NSBezierPath(ovalIn: dotRect).fill()
+                return true
+            }
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                btn.widthAnchor.constraint(equalToConstant: 12),
+                btn.heightAnchor.constraint(equalToConstant: 12),
+            ])
+            dots.append(btn)
+        }
+
+        let dotsStack = stack(dots, isVertical ? .horizontal : .vertical, spacing: 3, align: isVertical ? .centerY : .centerX)
+        dotsStack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(dotsStack)
+
+        let mainLen = widgetPagerOuterLength(pageCount: pageCount, isVertical: isVertical)
+        let crossLen = max(36, min(crossThickness, CGFloat(pageCount) * 15 + 14))
+        NSLayoutConstraint.activate([
+            glass.leadingAnchor.constraint(equalTo: leadingAnchor),
+            glass.trailingAnchor.constraint(equalTo: trailingAnchor),
+            glass.topAnchor.constraint(equalTo: topAnchor),
+            glass.bottomAnchor.constraint(equalTo: bottomAnchor),
+            dotsStack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            dotsStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            widthAnchor.constraint(equalToConstant: isVertical ? crossLen : mainLen),
+            heightAnchor.constraint(equalToConstant: isVertical ? mainLen : crossLen),
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func dotClicked(_ sender: NSButton) {
+        onSelectPage?(sender.tag)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if let onScroll {
+            onScroll(event)
+        } else {
+            super.scrollWheel(with: event)
+        }
+    }
+}
+
 /// 이름 편집과 Esc 닫기를 받을 수 있는 펼친 폴더 패널.
 final class FolderPanel: NSPanel {
     var onEscape: (() -> Void)?
@@ -655,6 +894,35 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var renderedStacks: [FolderStack] = []
     var renderedStacksPosition: DockPosition = .bottom
     var stackPopover: NSPopover?
+    var widgetPlates: [BlockPlateView] = []
+    var widgetPagerView: WidgetPagerView?
+    var widgetPageIndex = 0
+    var widgetScrollPager = WidgetScrollPager()
+    var renderedWidgetPlanSignature = ""
+    var musicDistributedObservers: [NSObjectProtocol] = []
+    var musicSnapshots: [String: MusicTrackSnapshot] = [:]
+    var deniedMusicAutomationBundleIDs: Set<String> = []
+    let musicScriptQueue = DispatchQueue(label: "lab.docklab.music", qos: .utility)
+    var musicScriptInFlight: Set<String> = []
+    var batteryRunLoopSource: CFRunLoopSource?
+    var batteryTimer: Timer?
+    var currentBatteryDisplay = BatteryWidgetDisplay(
+        hasInternalBattery: false,
+        percent: nil,
+        isCharging: false,
+        isOnACPower: true,
+        statusText: "전원 연결",
+        accessories: []
+    )
+    var calendarEventStore: EKEventStore?
+    var calendarChangedObserver: NSObjectProtocol?
+    var calendarTimer: Timer?
+    var didRequestCalendarAccessInSession = false
+    var currentCalendarDisplay: CalendarWidgetDisplay = .permissionNeeded
+    var clockTimer: Timer?
+    weak var liveClockTimeLabel: NSTextField?
+    weak var liveClockDateLabel: NSTextField?
+    var liveClockSize: WidgetDisplaySize = .compact
     var isBarAutoHidden = false
     var autoHideTransitionToken = 0
     var visibleBarFrame: NSRect = .zero
@@ -880,6 +1148,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         autoHideShowTimer?.invalidate()
         smartHidePollTimer?.invalidate()
         stopDownloadMonitoring()
+        stopAllWidgetControllers()
         dockController.restoreIfNeeded()
     }
 
@@ -975,6 +1244,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         for plate in blockPlates() {
             plate.glass.alphaValue = alpha
         }
+        widgetPagerView?.glass.alphaValue = alpha
         folderGlassView?.alphaValue = alpha
     }
 
@@ -1021,14 +1291,22 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         applyIconMetrics(preferred)
         let maxLen = maxBarLength(screen: screen.frame, visible: screen.visibleFrame,
                                   position: position, replaceSystemDock: config.replaceSystemDock)
-        let measured = position.isVertical ? bar.fittingSize.height : bar.fittingSize.width
+        let initialHeadroom = barHeadroomInsets(iconSize: preferred,
+                                                position: position,
+                                                magnification: config.appearance.magnification,
+                                                reduceMotion: currentMotion.reduceMotion)
+        let measured = nonWidgetBarMeasuredLength(position: position, headroom: initialHeadroom)
         var effective = fittedIconSize(base: preferred, count: max(scalableCount, 1), measuredLength: measured,
                                        screen: screen.frame, visible: screen.visibleFrame,
                                        position: position, replaceSystemDock: config.replaceSystemDock)
         if effective != preferred {
             for _ in 0..<8 {
                 applyIconMetrics(effective)
-                let remeasured = position.isVertical ? bar.fittingSize.height : bar.fittingSize.width
+                let loopHeadroom = barHeadroomInsets(iconSize: effective,
+                                                     position: position,
+                                                     magnification: config.appearance.magnification,
+                                                     reduceMotion: currentMotion.reduceMotion)
+                let remeasured = nonWidgetBarMeasuredLength(position: position, headroom: loopHeadroom)
                 guard remeasured > maxLen, effective > Appearance.minDisplayIconSize else { break }
                 let next = iconSize(base: effective, count: max(scalableCount, 1), overflow: remeasured - maxLen)
                 if next >= effective { break }
@@ -1037,10 +1315,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             applyIconMetrics(effective)
         }
 
-        bar.edgeInsets = barHeadroomInsets(iconSize: effective,
-                                           position: position,
-                                           magnification: config.appearance.magnification,
-                                           reduceMotion: currentMotion.reduceMotion)
+        let finalHeadroom = barHeadroomInsets(iconSize: effective,
+                                              position: position,
+                                              magnification: config.appearance.magnification,
+                                              reduceMotion: currentMotion.reduceMotion)
+        bar.edgeInsets = finalHeadroom
+        updateWidgetsForLayout(maxBarLen: maxLen, effectiveIconSize: effective, position: position, headroom: finalHeadroom)
 
         let size = bar.fittingSize
         let visibleOrigin = barOrigin(size: size, screen: screen.frame, visible: screen.visibleFrame,
@@ -1109,15 +1389,23 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             if activeLaunchBounces[id] != nil {
                 activeLaunchBounces[id]?.finishedLaunching = true
             }
+            if id == musicAppBundleID || id == spotifyAppBundleID {
+                handleMusicPlayerAppLaunched(bundleID: id)
+            }
         }
         appsChanged()
     }
 
     @objc func appTerminated(_ notification: Notification) {
         if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-           let id = app.bundleIdentifier, canPinApp(id) {
-            let pinned = allPinnedAppIDs(in: config.blocks)
-            recentAppIDs = updateRecentApps(recentAppIDs, terminatedID: id, pinnedIDs: pinned)
+           let id = app.bundleIdentifier {
+            if canPinApp(id) {
+                let pinned = allPinnedAppIDs(in: config.blocks)
+                recentAppIDs = updateRecentApps(recentAppIDs, terminatedID: id, pinnedIDs: pinned)
+            }
+            if id == musicAppBundleID || id == spotifyAppBundleID {
+                handleMusicPlayerAppTerminated(bundleID: id)
+            }
         }
         appsChanged()
     }
@@ -1165,10 +1453,13 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             minimizedSignature = []
             stacksPlate = nil
             renderedStacks = []
+            widgetPlates = []
+            widgetPagerView = nil
+            renderedWidgetPlanSignature = ""
         }
 
-        // 방향이 같으면 바뀐 블록만 새로 만든다(최근 앱·최소화 창·폴더 스택 판은 분리 관리).
-        let auxiliaryPlates: [NSView?] = [recentPlate, minimizedPlate, stacksPlate]
+        // 방향이 같으면 바뀐 블록만 새로 만든다(최근 앱·최소화 창·폴더 스택·위젯 판은 분리 관리).
+        let auxiliaryPlates: [NSView?] = [recentPlate, minimizedPlate, stacksPlate, widgetPagerView] + widgetPlates.map { Optional($0 as NSView) }
         let currentBlockViews = bar.arrangedSubviews.filter { view in
             !auxiliaryPlates.contains(where: { $0 === view })
         }
@@ -1262,7 +1553,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func positionAuxiliaryPlates() {
-        let aux: [BlockPlateView] = [recentPlate, minimizedPlate, stacksPlate].compactMap { $0 }
+        let aux: [NSView] = ([recentPlate, minimizedPlate, stacksPlate].compactMap { $0 as NSView? })
+            + widgetPlates.map { $0 as NSView }
+            + ([widgetPagerView].compactMap { $0 as NSView? })
         for plate in aux where plate.superview === bar {
             bar.removeArrangedSubview(plate)
             plate.removeFromSuperview()
@@ -4825,6 +5118,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 minimizedSignature = []
                 stacksPlate = nil
                 renderedStacks = []
+                widgetPlates = []
+                widgetPagerView = nil
+                renderedWidgetPlanSignature = ""
                 shown = []
             }
             (config, configError, lastError) = (loaded, nil, nil)
@@ -4833,6 +5129,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             }
             applySyncAction(outcome.syncAction, alertOnFailure: !isStartup)
             syncStartAtLogin()
+            syncWidgetControllers()
             if posChanged {
                 transitionBarPosition(from: oldPosition, to: loaded.appearance.position) {
                     self.refreshApps()
@@ -4999,6 +5296,30 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             targetMenu.addItem(removeItem)
             targetMenu.addItem(.separator())
         }
+        if let widgetMenu = targetMenu as? WidgetContextMenu {
+            let kind = widgetMenu.kind
+            let norm = normalizeWidgetItems(config.widgets)
+            let idx = norm.firstIndex(where: { $0.type == kind }) ?? 0
+
+            let hideItem = NSMenuItem(title: "\(kind.label) 위젯 끄기", action: #selector(toggleWidgetFromMenu(_:)), keyEquivalent: "")
+            hideItem.target = self
+            hideItem.representedObject = kind.rawValue
+            hideItem.isEnabled = configError == nil
+            targetMenu.addItem(hideItem)
+
+            let earlierItem = NSMenuItem(title: "앞으로 이동", action: #selector(moveWidgetEarlierFromMenu(_:)), keyEquivalent: "")
+            earlierItem.target = self
+            earlierItem.representedObject = kind.rawValue
+            earlierItem.isEnabled = configError == nil && idx > 0
+            targetMenu.addItem(earlierItem)
+
+            let laterItem = NSMenuItem(title: "뒤로 이동", action: #selector(moveWidgetLaterFromMenu(_:)), keyEquivalent: "")
+            laterItem.target = self
+            laterItem.representedObject = kind.rawValue
+            laterItem.isEnabled = configError == nil && idx < norm.count - 1
+            targetMenu.addItem(laterItem)
+            targetMenu.addItem(.separator())
+        }
         if targetMenu is TrashIconMenu {
             let openItem = NSMenuItem(title: "열기", action: #selector(openTrash), keyEquivalent: "")
             openItem.target = self
@@ -5088,7 +5409,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             }
             targetMenu.addItem(.separator())
         }
-        if !(targetMenu is AppIconMenu) && !(targetMenu is FolderIconMenu) && !(targetMenu is TrashIconMenu) && !(targetMenu is StackIconMenu) {
+        if !(targetMenu is AppIconMenu) && !(targetMenu is FolderIconMenu) && !(targetMenu is TrashIconMenu) && !(targetMenu is StackIconMenu) && !(targetMenu is WidgetContextMenu) {
             let snapshot = config
             let sizeItem = makeSliderMenuItem(
                 title: "크기",
@@ -5165,6 +5486,21 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             magItem.isEnabled = configError == nil
             targetMenu.addItem(magItem)
 
+            let widgetsItem = NSMenuItem(title: "위젯", action: nil, keyEquivalent: "")
+            let widgetsSubmenu = NSMenu(title: "위젯")
+            widgetsSubmenu.autoenablesItems = false
+            for entry in normalizeWidgetItems(config.widgets) {
+                let sub = NSMenuItem(title: entry.type.label, action: #selector(toggleWidgetFromMenu(_:)), keyEquivalent: "")
+                sub.target = self
+                sub.representedObject = entry.type.rawValue
+                sub.state = entry.enabled ? .on : .off
+                sub.isEnabled = configError == nil
+                widgetsSubmenu.addItem(sub)
+            }
+            widgetsItem.submenu = widgetsSubmenu
+            widgetsItem.isEnabled = configError == nil
+            targetMenu.addItem(widgetsItem)
+
             let addStackItem = NSMenuItem(title: "폴더 스택 추가 (다운로드 등)…", action: #selector(addFolderStack), keyEquivalent: "")
             addStackItem.target = self
             addStackItem.isEnabled = configError == nil
@@ -5222,6 +5558,917 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             return true
         }
         return false
+    }
+}
+
+// MARK: 위젯 4개 (음악 · 배터리 · 다음 일정 · 시계)
+
+@MainActor extension AppDelegate {
+    func isWidgetAuxiliaryView(_ view: NSView) -> Bool {
+        if view === widgetPagerView { return true }
+        return widgetPlates.contains { $0 === view }
+    }
+
+    func nonWidgetArrangedSubviews() -> [NSView] {
+        bar.arrangedSubviews.filter { !$0.isHidden && !isWidgetAuxiliaryView($0) }
+    }
+
+    func nonWidgetBarMeasuredLength(position: DockPosition, headroom: NSEdgeInsets) -> CGFloat {
+        let views = nonWidgetArrangedSubviews()
+        let contentSum = views.reduce(CGFloat(0)) { acc, v in
+            let sz = v.fittingSize
+            return acc + (position.isVertical ? sz.height : sz.width)
+        }
+        let gaps = CGFloat(max(0, views.count - 1)) * bar.spacing
+        let pad = position.isVertical ? (headroom.top + headroom.bottom) : (headroom.left + headroom.right)
+        return contentSum + gaps + pad
+    }
+
+    func updateWidgetsForLayout(maxBarLen: CGFloat, effectiveIconSize: CGFloat, position: DockPosition, headroom: NSEdgeInsets) {
+        let nonWidgetViews = nonWidgetArrangedSubviews()
+        let nonWidgetLen = nonWidgetBarMeasuredLength(position: position, headroom: headroom)
+        let remaining = max(0, maxBarLen - nonWidgetLen)
+        let enabled = config.enabledWidgets
+        let plan = planWidgetLayout(
+            enabled: enabled,
+            remainingLength: remaining,
+            hasLeadingPlates: !nonWidgetViews.isEmpty,
+            iconSize: effectiveIconSize,
+            isVertical: position.isVertical,
+            spacing: bar.spacing,
+            currentPage: widgetPageIndex
+        )
+        widgetPageIndex = plan.activePage
+
+        let sig = widgetRenderSignature(plan: plan, iconSize: effectiveIconSize, position: position)
+        guard sig != renderedWidgetPlanSignature else { return }
+        renderedWidgetPlanSignature = sig
+
+        for plate in widgetPlates {
+            bar.removeArrangedSubview(plate)
+            plate.removeFromSuperview()
+        }
+        widgetPlates = []
+        if let pager = widgetPagerView {
+            bar.removeArrangedSubview(pager)
+            pager.removeFromSuperview()
+            widgetPagerView = nil
+        }
+        liveClockTimeLabel = nil
+        liveClockDateLabel = nil
+
+        guard !plan.visibleWidgets.isEmpty else { return }
+
+        let crossThickness = position.isVertical
+            ? (effectiveIconSize + 20)
+            : uniformHorizontalPlateHeight(forIconSize: effectiveIconSize, style: resourceStyle)
+
+        widgetPlates = plan.visibleWidgets.map { planned in
+            makeWidgetPlate(planned: planned, iconSize: effectiveIconSize, position: position, crossThickness: crossThickness)
+        }
+        if plan.showsPager {
+            let pager = WidgetPagerView(
+                pageCount: plan.pageCount,
+                activePage: plan.activePage,
+                isVertical: position.isVertical,
+                opacity: config.appearance.opacity,
+                crossThickness: crossThickness
+            )
+            pager.menu = menu
+            pager.onSelectPage = { [weak self] target in
+                self?.selectWidgetPage(target, pageCount: plan.pageCount)
+            }
+            pager.onScroll = { [weak self] event in
+                self?.handleWidgetScrollEvent(event, pageCount: plan.pageCount)
+            }
+            widgetPagerView = pager
+        }
+
+        positionAuxiliaryPlates()
+        for plate in widgetPlates {
+            plate.applyMetrics(iconSize: effectiveIconSize, opacity: config.appearance.opacity, resourceStyle: resourceStyle)
+        }
+    }
+
+    private func widgetRenderSignature(plan: WidgetLayoutPlan, iconSize: CGFloat, position: DockPosition) -> String {
+        let items = plan.visibleWidgets.map { "\($0.kind.rawValue):\($0.size.rawValue):\(Int($0.mainAxisLength))" }.joined(separator: ",")
+        let musicDisplay = currentMusicDisplay()
+        let musicKey: String = switch musicDisplay {
+        case .idle: "idle"
+        case .permissionNeeded: "perm"
+        case .track(let bid, _, let t, let a, let p): "\(bid)|\(p)|\(t)|\(a)"
+        }
+        let battKey = "\(currentBatteryDisplay.hasInternalBattery)|\(currentBatteryDisplay.percent ?? -1)|\(currentBatteryDisplay.isCharging)|\(currentBatteryDisplay.statusText)|\(currentBatteryDisplay.accessories.map { "\($0.name):\($0.percent)" }.joined(separator: ";"))"
+        let calKey: String = switch currentCalendarDisplay {
+        case .permissionNeeded: "perm"
+        case .empty(let d, let w): "empty|\(d)|\(w)"
+        case .event(let d, let w, let t, let tm): "ev|\(d)|\(w)|\(t)|\(tm)"
+        }
+        return "\(position.rawValue)|\(Int(iconSize))|\(resourceStyle.rawValue)|p\(plan.activePage)/\(plan.pageCount)|[\(items)]|m(\(musicKey))|b(\(battKey))|c(\(calKey))"
+    }
+
+    func selectWidgetPage(_ targetPage: Int, pageCount: Int) {
+        let clamped = min(max(0, targetPage), max(0, pageCount - 1))
+        guard clamped != widgetPageIndex else { return }
+        widgetPageIndex = clamped
+        renderedWidgetPlanSignature = ""
+        layoutBar()
+    }
+
+    func handleWidgetScrollEvent(_ event: NSEvent, pageCount: Int) {
+        guard pageCount > 1 else { return }
+        let isMomentum = !event.momentumPhase.isEmpty
+        let isBegan = event.phase.contains(.began)
+        let isEnded = event.phase.contains(.ended) || event.phase.contains(.cancelled)
+        if let step = widgetScrollPager.consume(
+            deltaX: event.scrollingDeltaX,
+            deltaY: event.scrollingDeltaY,
+            hasPreciseDeltas: event.hasPreciseScrollingDeltas,
+            isBegan: isBegan,
+            isEnded: isEnded,
+            isMomentum: isMomentum,
+            timestamp: event.timestamp
+        ) {
+            let next = stepWidgetPage(current: widgetPageIndex, pageCount: pageCount, delta: step)
+            selectWidgetPage(next, pageCount: pageCount)
+        }
+    }
+
+    func invalidateWidgetsAndRelayout() {
+        renderedWidgetPlanSignature = ""
+        layoutBar()
+        if config.appearance.hideMode == .smart {
+            refreshSmartHideOverlapAndEvaluate()
+        }
+    }
+
+    // MARK: 위젯 생명주기 (꺼진 위젯은 타이머·감시·알림 구독 0)
+
+    func syncWidgetControllers() {
+        let enabledSet = Set(config.enabledWidgets)
+        if enabledSet.contains(.music) {
+            startMusicWidgetControllerIfNeeded()
+        } else {
+            stopMusicWidgetController()
+        }
+        if enabledSet.contains(.battery) {
+            startBatteryWidgetControllerIfNeeded()
+        } else {
+            stopBatteryWidgetController()
+        }
+        if enabledSet.contains(.calendar) {
+            startCalendarWidgetControllerIfNeeded()
+        } else {
+            stopCalendarWidgetController()
+        }
+        if enabledSet.contains(.clock) {
+            startClockWidgetControllerIfNeeded()
+        } else {
+            stopClockWidgetController()
+        }
+        invalidateWidgetsAndRelayout()
+    }
+
+    func stopAllWidgetControllers() {
+        stopMusicWidgetController()
+        stopBatteryWidgetController()
+        stopCalendarWidgetController()
+        stopClockWidgetController()
+    }
+
+    // MARK: 1) 음악 위젯 (Music · Spotify 분산 알림 + 실행 중일 때만 AppleScript)
+
+    func currentRunningMusicPlayerBundleIDs() -> Set<String> {
+        var ids: Set<String> = []
+        for app in NSWorkspace.shared.runningApplications where !app.isTerminated && app.isFinishedLaunching {
+            if let bid = app.bundleIdentifier, (bid == musicAppBundleID || bid == spotifyAppBundleID) {
+                ids.insert(bid)
+            }
+        }
+        return ids
+    }
+
+    func currentMusicDisplay() -> MusicWidgetDisplay {
+        resolveMusicWidgetDisplay(
+            snapshots: musicSnapshots,
+            runningBundleIDs: currentRunningMusicPlayerBundleIDs(),
+            deniedBundleIDs: deniedMusicAutomationBundleIDs
+        )
+    }
+
+    func startMusicWidgetControllerIfNeeded() {
+        if musicDistributedObservers.isEmpty {
+            let dnc = DistributedNotificationCenter.default()
+            let musicObs = dnc.addObserver(
+                forName: NSNotification.Name("com.apple.Music.playerInfo"),
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let parsed = parseMusicDistributedNotification(
+                    bundleID: musicAppBundleID,
+                    userInfo: note.userInfo ?? [:],
+                    now: ProcessInfo.processInfo.systemUptime
+                )
+                guard let parsed else { return }
+                Task { @MainActor [weak self] in
+                    self?.applyMusicSnapshot(parsed)
+                }
+            }
+            let spotifyObs = dnc.addObserver(
+                forName: NSNotification.Name("com.spotify.client.PlaybackStateChanged"),
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let parsed = parseMusicDistributedNotification(
+                    bundleID: spotifyAppBundleID,
+                    userInfo: note.userInfo ?? [:],
+                    now: ProcessInfo.processInfo.systemUptime
+                )
+                guard let parsed else { return }
+                Task { @MainActor [weak self] in
+                    self?.applyMusicSnapshot(parsed)
+                }
+            }
+            musicDistributedObservers = [musicObs, spotifyObs]
+            refreshRunningMusicPlayersViaAppleScript()
+        }
+    }
+
+    func stopMusicWidgetController() {
+        if !musicDistributedObservers.isEmpty {
+            let dnc = DistributedNotificationCenter.default()
+            for obs in musicDistributedObservers {
+                dnc.removeObserver(obs)
+            }
+            musicDistributedObservers = []
+        }
+        musicSnapshots = [:]
+        musicScriptInFlight = []
+    }
+
+    func applyMusicSnapshot(_ snapshot: MusicTrackSnapshot) {
+        guard config.enabledWidgets.contains(.music) else { return }
+        if snapshot.state == .stopped {
+            musicSnapshots.removeValue(forKey: snapshot.bundleID)
+        } else {
+            musicSnapshots[snapshot.bundleID] = snapshot
+        }
+        invalidateWidgetsAndRelayout()
+    }
+
+    func handleMusicPlayerAppLaunched(bundleID: String) {
+        guard config.enabledWidgets.contains(.music) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            self?.queryMusicPlayerViaAppleScriptIfRunning(bundleID: bundleID)
+        }
+    }
+
+    func handleMusicPlayerAppTerminated(bundleID: String) {
+        guard config.enabledWidgets.contains(.music) else { return }
+        musicSnapshots.removeValue(forKey: bundleID)
+        invalidateWidgetsAndRelayout()
+    }
+
+    func refreshRunningMusicPlayersViaAppleScript() {
+        for bid in [musicAppBundleID, spotifyAppBundleID] {
+            queryMusicPlayerViaAppleScriptIfRunning(bundleID: bid)
+        }
+    }
+
+    func queryMusicPlayerViaAppleScriptIfRunning(bundleID: String) {
+        let running = currentRunningMusicPlayerBundleIDs()
+        guard shouldQueryMusicPlayerWithAppleScript(
+            widgetEnabled: config.enabledWidgets.contains(.music),
+            bundleID: bundleID,
+            runningBundleIDs: running,
+            deniedBundleIDs: deniedMusicAutomationBundleIDs
+        ) else { return }
+        guard musicScriptInFlight.insert(bundleID).inserted else { return }
+
+        let script = """
+        if application id "\(bundleID)" is running then
+            tell application id "\(bundleID)"
+                set st to (player state as string)
+                if st is "playing" or st is "paused" then
+                    set tName to (name of current track as string)
+                    set tArtist to (artist of current track as string)
+                    return st & "\t" & tName & "\t" & tArtist
+                else
+                    return "stopped\t\t"
+                end if
+            end tell
+        end if
+        return "stopped\t\t"
+        """
+        musicScriptQueue.async { [weak self] in
+            let res = runOsascriptOffMain(source: script, timeout: 2.5)
+            let parsed = parseMusicAppleScriptResult(
+                output: res.output,
+                errorText: res.errorText,
+                bundleID: bundleID,
+                now: ProcessInfo.processInfo.systemUptime
+            )
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.musicScriptInFlight.remove(bundleID)
+                guard self.config.enabledWidgets.contains(.music) else { return }
+                switch parsed {
+                case .snapshot(let snap):
+                    self.applyMusicSnapshot(snap)
+                case .permissionDenied:
+                    self.deniedMusicAutomationBundleIDs.insert(bundleID)
+                    self.invalidateWidgetsAndRelayout()
+                case .unavailable:
+                    break
+                }
+            }
+        }
+    }
+
+    func sendMusicControlAction(_ command: String, preferredBundleID: String?) {
+        let running = currentRunningMusicPlayerBundleIDs()
+        let targetID: String? = {
+            if let pref = preferredBundleID, running.contains(pref) { return pref }
+            if running.contains(musicAppBundleID) { return musicAppBundleID }
+            if running.contains(spotifyAppBundleID) { return spotifyAppBundleID }
+            return nil
+        }()
+        guard let bundleID = targetID,
+              shouldQueryMusicPlayerWithAppleScript(
+                  widgetEnabled: config.enabledWidgets.contains(.music),
+                  bundleID: bundleID,
+                  runningBundleIDs: running,
+                  deniedBundleIDs: deniedMusicAutomationBundleIDs
+              ) else { return }
+
+        let script = """
+        if application id "\(bundleID)" is running then
+            tell application id "\(bundleID)"
+                \(command)
+            end tell
+        end if
+        """
+        musicScriptQueue.async { [weak self] in
+            let res = runOsascriptOffMain(source: script, timeout: 2.5)
+            let parsedErr = parseMusicAppleScriptResult(output: nil, errorText: res.errorText, bundleID: bundleID)
+            Task { @MainActor [weak self] in
+                guard let self, self.config.enabledWidgets.contains(.music) else { return }
+                if parsedErr == .permissionDenied {
+                    self.deniedMusicAutomationBundleIDs.insert(bundleID)
+                    self.invalidateWidgetsAndRelayout()
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                        self?.queryMusicPlayerViaAppleScriptIfRunning(bundleID: bundleID)
+                    }
+                }
+            }
+        }
+    }
+
+    @objc func musicPlayPauseClicked(_ sender: NSButton) {
+        let target = sender.identifier?.rawValue
+        sendMusicControlAction("playpause", preferredBundleID: target)
+    }
+
+    @objc func musicPrevClicked(_ sender: NSButton) {
+        let target = sender.identifier?.rawValue
+        sendMusicControlAction("previous track", preferredBundleID: target)
+    }
+
+    @objc func musicNextClicked(_ sender: NSButton) {
+        let target = sender.identifier?.rawValue
+        sendMusicControlAction("next track", preferredBundleID: target)
+    }
+
+    func activateRunningMusicPlayer(_ bundleID: String?) {
+        guard let bid = bundleID else { return }
+        if let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bid && !$0.isTerminated }) {
+            if app.isHidden { app.unhide() }
+            app.activate(options: [.activateAllWindows])
+        }
+    }
+
+    // MARK: 2) 배터리 위젯 (IOPowerSources 공개 API)
+
+    func startBatteryWidgetControllerIfNeeded() {
+        if batteryRunLoopSource == nil {
+            let ptrBits = Int(bitPattern: Unmanaged.passUnretained(self).toOpaque())
+            let cb: IOPowerSourceCallbackType = { ctx in
+                guard let ctx else { return }
+                let rawBits = Int(bitPattern: ctx)
+                Task { @MainActor in
+                    guard let ptr = UnsafeMutableRawPointer(bitPattern: rawBits) else { return }
+                    let me = Unmanaged<AppDelegate>.fromOpaque(ptr).takeUnretainedValue()
+                    me.refreshBatteryWidgetData()
+                }
+            }
+            if let rawPtr = UnsafeMutableRawPointer(bitPattern: ptrBits),
+               let src = IOPSNotificationCreateRunLoopSource(cb, rawPtr)?.takeRetainedValue() {
+                CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+                batteryRunLoopSource = src
+            }
+        }
+        if batteryTimer == nil {
+            let t = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.refreshBatteryWidgetData() }
+            }
+            t.tolerance = 10
+            RunLoop.main.add(t, forMode: .common)
+            batteryTimer = t
+        }
+        refreshBatteryWidgetData()
+    }
+
+    func stopBatteryWidgetController() {
+        if let src = batteryRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
+            batteryRunLoopSource = nil
+        }
+        batteryTimer?.invalidate()
+        batteryTimer = nil
+    }
+
+    func refreshBatteryWidgetData() {
+        guard config.enabledWidgets.contains(.battery) else { return }
+        let next = parsePowerSourceDescriptions(readIOPowerSourceDescriptions())
+        if next != currentBatteryDisplay {
+            currentBatteryDisplay = next
+            invalidateWidgetsAndRelayout()
+        }
+    }
+
+    // MARK: 3) 다음 일정 위젯 (EventKit · 켰을 때 1회만 권한 요청)
+
+    func currentCalendarAccessState() -> CalendarAccessState {
+        switch EKEventStore.authorizationStatus(for: .event) {
+        case .fullAccess, .authorized:
+            return .authorized
+        case .notDetermined:
+            return .notDetermined
+        case .denied, .restricted, .writeOnly:
+            return .denied
+        @unknown default:
+            return .denied
+        }
+    }
+
+    func startCalendarWidgetControllerIfNeeded() {
+        if calendarEventStore == nil {
+            calendarEventStore = EKEventStore()
+        }
+        if calendarChangedObserver == nil, let store = calendarEventStore {
+            calendarChangedObserver = NotificationCenter.default.addObserver(
+                forName: .EKEventStoreChanged,
+                object: store,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.refreshCalendarWidgetData() }
+            }
+        }
+        if calendarTimer == nil {
+            let t = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.refreshCalendarWidgetData() }
+            }
+            t.tolerance = 10
+            RunLoop.main.add(t, forMode: .common)
+            calendarTimer = t
+        }
+
+        let access = currentCalendarAccessState()
+        if shouldRequestCalendarAccess(
+            widgetEnabled: config.enabledWidgets.contains(.calendar),
+            accessState: access,
+            alreadyRequestedInSession: didRequestCalendarAccessInSession
+        ) {
+            didRequestCalendarAccessInSession = true
+            calendarEventStore?.requestFullAccessToEvents { [weak self] granted, _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.config.enabledWidgets.contains(.calendar) else { return }
+                    _ = granted
+                    self.refreshCalendarWidgetData()
+                }
+            }
+        }
+        refreshCalendarWidgetData()
+    }
+
+    func stopCalendarWidgetController() {
+        if let obs = calendarChangedObserver {
+            NotificationCenter.default.removeObserver(obs)
+            calendarChangedObserver = nil
+        }
+        calendarTimer?.invalidate()
+        calendarTimer = nil
+        calendarEventStore = nil
+    }
+
+    func refreshCalendarWidgetData() {
+        guard config.enabledWidgets.contains(.calendar) else { return }
+        let access = currentCalendarAccessState()
+        let now = Date()
+        var candidates: [CalendarEventCandidate] = []
+        if access == .authorized, let store = calendarEventStore {
+            let pred = store.predicateForEvents(
+                withStart: now.addingTimeInterval(-12 * 3600),
+                end: now.addingTimeInterval(25 * 3600),
+                calendars: nil
+            )
+            candidates = store.events(matching: pred).map { ev in
+                CalendarEventCandidate(
+                    title: ev.title ?? "",
+                    startDate: ev.startDate,
+                    endDate: ev.endDate,
+                    isAllDay: ev.isAllDay
+                )
+            }
+        }
+        let next = resolveCalendarWidgetDisplay(accessState: access, candidates: candidates, now: now)
+        if next != currentCalendarDisplay {
+            currentCalendarDisplay = next
+            invalidateWidgetsAndRelayout()
+        }
+    }
+
+    func openCalendarAppFromWidget() {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.iCal") else { return }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+    }
+
+    // MARK: 4) 시계 위젯 (권한 없음)
+
+    func startClockWidgetControllerIfNeeded() {
+        guard clockTimer == nil else { return }
+        let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.refreshClockWidgetTick() }
+        }
+        t.tolerance = 0.2
+        RunLoop.main.add(t, forMode: .common)
+        clockTimer = t
+    }
+
+    func stopClockWidgetController() {
+        clockTimer?.invalidate()
+        clockTimer = nil
+        liveClockTimeLabel = nil
+        liveClockDateLabel = nil
+    }
+
+    func refreshClockWidgetTick() {
+        guard config.enabledWidgets.contains(.clock) else { return }
+        guard let timeLbl = liveClockTimeLabel, let dateLbl = liveClockDateLabel else { return }
+        let display = formatClockWidget(now: Date(), size: liveClockSize)
+        if timeLbl.stringValue != display.timeText {
+            timeLbl.stringValue = display.timeText
+        }
+        if dateLbl.stringValue != display.dateText {
+            dateLbl.stringValue = display.dateText
+        }
+    }
+
+    // MARK: 위젯 판 렌더링
+
+    private func makeSymbolIconButton(symbol: String, pointSize: CGFloat = 12, action: Selector, identifier: String?, accessibility: String) -> FirstMouseButton {
+        let btn = FirstMouseButton(title: "", target: self, action: action)
+        btn.isBordered = false
+        btn.imagePosition = .imageOnly
+        if let identifier { btn.identifier = NSUserInterfaceItemIdentifier(identifier) }
+        btn.setAccessibilityLabel(accessibility)
+        if let base = NSImage(systemSymbolName: symbol, accessibilityDescription: accessibility) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
+                .applying(.init(hierarchicalColor: BarContrastStyle.primaryTextColor))
+            btn.image = base.withSymbolConfiguration(cfg) ?? base
+        }
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            btn.widthAnchor.constraint(equalToConstant: 22),
+            btn.heightAnchor.constraint(equalToConstant: 22),
+        ])
+        return btn
+    }
+
+    private func makeWidgetLeadingBadge(symbol: String, tint: NSColor, diameter: CGFloat = 32) -> NSView {
+        let box = NSView()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.wantsLayer = true
+        box.layer?.cornerRadius = (diameter * 0.30).rounded()
+        box.layer?.backgroundColor = tint.withAlphaComponent(0.24).cgColor
+        NSLayoutConstraint.activate([
+            box.widthAnchor.constraint(equalToConstant: diameter),
+            box.heightAnchor.constraint(equalToConstant: diameter),
+        ])
+        if let base = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: (diameter * 0.46).rounded(), weight: .semibold)
+                .applying(.init(hierarchicalColor: BarContrastStyle.primaryTextColor))
+            let iv = NSImageView(image: base.withSymbolConfiguration(cfg) ?? base)
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            box.addSubview(iv)
+            NSLayoutConstraint.activate([
+                iv.centerXAnchor.constraint(equalTo: box.centerXAnchor),
+                iv.centerYAnchor.constraint(equalTo: box.centerYAnchor),
+            ])
+        }
+        return box
+    }
+
+    func makeWidgetPlate(planned: PlannedWidget, iconSize: CGFloat, position: DockPosition, crossThickness: CGFloat) -> BlockPlateView {
+        let isVertical = position.isVertical
+        let innerMainLen = max(44, planned.mainAxisLength - 24)
+        let innerCrossLen = isVertical ? max(44, iconSize + 8) : max(36, crossThickness - 12)
+
+        let pageCountForScroll = { [weak self] () -> Int in
+            guard let self else { return 1 }
+            guard let screen = NSScreen.screens.first else { return 1 }
+            let maxLen = maxBarLength(screen: screen.frame, visible: screen.visibleFrame, position: position, replaceSystemDock: self.config.replaceSystemDock)
+            let headroom = self.bar.edgeInsets
+            let remaining = max(0, maxLen - self.nonWidgetBarMeasuredLength(position: position, headroom: headroom))
+            return planWidgetLayout(
+                enabled: self.config.enabledWidgets,
+                remainingLength: remaining,
+                hasLeadingPlates: !self.nonWidgetArrangedSubviews().isEmpty,
+                iconSize: iconSize,
+                isVertical: isVertical,
+                spacing: self.bar.spacing,
+                currentPage: self.widgetPageIndex
+            ).pageCount
+        }
+
+        let box = WidgetScrollBoxView()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.onScroll = { [weak self] event in
+            guard let self else { return }
+            self.handleWidgetScrollEvent(event, pageCount: pageCountForScroll())
+        }
+
+        let content: NSView
+        switch planned.kind {
+        case .music:
+            content = buildMusicWidgetContent(size: planned.size, isVertical: isVertical, box: box)
+        case .battery:
+            content = buildBatteryWidgetContent(size: planned.size, isVertical: isVertical)
+        case .calendar:
+            content = buildCalendarWidgetContent(size: planned.size, isVertical: isVertical, box: box)
+        case .clock:
+            content = buildClockWidgetContent(size: planned.size, isVertical: isVertical)
+        }
+        content.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(content)
+
+        NSLayoutConstraint.activate([
+            box.widthAnchor.constraint(equalToConstant: isVertical ? innerCrossLen : innerMainLen),
+            box.heightAnchor.constraint(lessThanOrEqualToConstant: isVertical ? innerMainLen : innerCrossLen),
+            content.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+            content.centerYAnchor.constraint(equalTo: box.centerYAnchor),
+            content.topAnchor.constraint(greaterThanOrEqualTo: box.topAnchor),
+            content.bottomAnchor.constraint(lessThanOrEqualTo: box.bottomAnchor),
+        ])
+        if isVertical {
+            box.heightAnchor.constraint(equalToConstant: innerMainLen).isActive = true
+        }
+
+        let wrapper = stack([box], isVertical ? .vertical : .horizontal, spacing: 0, align: isVertical ? .centerX : .centerY)
+        let plate = BlockPlateView(content: wrapper, isVertical: isVertical, opacity: config.appearance.opacity, resourceStyle: resourceStyle)
+        let wMenu = WidgetContextMenu(kind: planned.kind)
+        wMenu.delegate = self
+        plate.menu = wMenu
+        box.menu = wMenu
+        return plate
+    }
+
+    private func buildMusicWidgetContent(size: WidgetDisplaySize, isVertical: Bool, box: WidgetScrollBoxView) -> NSView {
+        let display = currentMusicDisplay()
+        let badge = makeWidgetLeadingBadge(symbol: "music.note", tint: .systemPink, diameter: isVertical ? 26 : 32)
+
+        var activeBundle: String?
+        let primaryStr: String
+        let secondaryStr: String
+        var isPlaying = false
+
+        switch display {
+        case .track(let bid, let appName, let title, let artist, let playing):
+            activeBundle = bid
+            primaryStr = title
+            secondaryStr = artist.isEmpty ? appName : "\(artist) · \(appName)"
+            isPlaying = playing
+        case .permissionNeeded:
+            primaryStr = "자동화 권한 필요"
+            secondaryStr = "시스템 설정에서 허용"
+        case .idle:
+            primaryStr = "재생 중인 음악 없음"
+            secondaryStr = "Music · Spotify"
+        }
+
+        box.onPrimaryClick = { [weak self] in
+            self?.activateRunningMusicPlayer(activeBundle)
+        }
+
+        let titleLbl = label(primaryStr, size: isVertical ? 10 : 12, weight: .semibold, color: BarContrastStyle.primaryTextColor)
+        titleLbl.lineBreakMode = .byTruncatingTail
+        titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let subLbl = label(secondaryStr, size: isVertical ? 9 : 10.5, weight: .regular, color: BarContrastStyle.secondaryTextColor)
+        subLbl.lineBreakMode = .byTruncatingTail
+        subLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let playBtn = makeSymbolIconButton(
+            symbol: isPlaying ? "pause.fill" : "play.fill",
+            pointSize: 12,
+            action: #selector(musicPlayPauseClicked(_:)),
+            identifier: activeBundle,
+            accessibility: isPlaying ? "일시정지" : "재생"
+        )
+        playBtn.isEnabled = (activeBundle != nil) || !currentRunningMusicPlayerBundleIDs().isEmpty
+
+        if isVertical {
+            titleLbl.alignment = .center
+            var rows: [NSView] = [badge, titleLbl, playBtn]
+            if size == .wide {
+                subLbl.alignment = .center
+                rows.insert(subLbl, at: 2)
+            }
+            return stack(rows, .vertical, spacing: 3, align: .centerX)
+        }
+
+        let textCol = stack([titleLbl, subLbl], .vertical, spacing: 2, align: .leading)
+        var controls: [NSView] = [playBtn]
+        if size == .wide {
+            let prevBtn = makeSymbolIconButton(symbol: "backward.fill", pointSize: 10.5, action: #selector(musicPrevClicked(_:)), identifier: activeBundle, accessibility: "이전 곡")
+            let nextBtn = makeSymbolIconButton(symbol: "forward.fill", pointSize: 10.5, action: #selector(musicNextClicked(_:)), identifier: activeBundle, accessibility: "다음 곡")
+            prevBtn.isEnabled = playBtn.isEnabled
+            nextBtn.isEnabled = playBtn.isEnabled
+            controls = [prevBtn, playBtn, nextBtn]
+        }
+        let controlRow = stack(controls, .horizontal, spacing: 2, align: .centerY)
+        let row = stack([badge, textCol, controlRow], .horizontal, spacing: 8, align: .centerY)
+        row.distribution = .fill
+        textCol.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return row
+    }
+
+    private func buildBatteryWidgetContent(size: WidgetDisplaySize, isVertical: Bool) -> NSView {
+        let b = currentBatteryDisplay
+        let ring = CircularGaugeView(
+            percent: b.percent,
+            isCharging: b.isCharging,
+            symbolName: "laptopcomputer",
+            diameter: isVertical ? 28 : 34
+        )
+        let pctStr = b.percent.map { "\($0)%" } ?? "AC"
+        let pctLbl = label(pctStr, size: isVertical ? 11 : 14, weight: .bold, color: BarContrastStyle.primaryTextColor)
+        let statusLbl = label(b.statusText, size: isVertical ? 9 : 10.5, weight: .regular, color: BarContrastStyle.secondaryTextColor)
+        statusLbl.lineBreakMode = .byTruncatingTail
+        statusLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        if isVertical {
+            pctLbl.alignment = .center
+            statusLbl.alignment = .center
+            var rows: [NSView] = [ring, pctLbl]
+            if size == .wide {
+                rows.append(statusLbl)
+                if let firstAcc = b.accessories.first {
+                    let accLbl = label("\(firstAcc.percent)%", size: 9, weight: .medium, color: BarContrastStyle.secondaryTextColor)
+                    rows.append(accLbl)
+                }
+            }
+            return stack(rows, .vertical, spacing: 2, align: .centerX)
+        }
+
+        let textCol = stack([pctLbl, statusLbl], .vertical, spacing: 1, align: .leading)
+        var cols: [NSView] = [ring, textCol]
+        if size == .wide && !b.accessories.isEmpty {
+            for acc in b.accessories.prefix(2) {
+                let miniRing = CircularGaugeView(percent: acc.percent, isCharging: false, symbolName: "dot.radiowaves.left.and.right", diameter: 22)
+                let accPct = label("\(acc.percent)%", size: 9.5, weight: .medium, color: BarContrastStyle.secondaryTextColor)
+                let accCol = stack([miniRing, accPct], .vertical, spacing: 1, align: .centerX)
+                accCol.toolTip = "\(acc.name): \(acc.percent)%"
+                cols.append(accCol)
+            }
+        }
+        let row = stack(cols, .horizontal, spacing: 8, align: .centerY)
+        textCol.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return row
+    }
+
+    private func buildCalendarWidgetContent(size: WidgetDisplaySize, isVertical: Bool, box: WidgetScrollBoxView) -> NSView {
+        box.onPrimaryClick = { [weak self] in
+            self?.openCalendarAppFromWidget()
+        }
+
+        let dayStr: String
+        let weekStr: String
+        let titleStr: String
+        let timeStr: String
+
+        switch currentCalendarDisplay {
+        case .event(let d, let w, let t, let tm):
+            dayStr = d; weekStr = w; titleStr = t; timeStr = tm
+        case .empty(let d, let w):
+            dayStr = d; weekStr = w; titleStr = "예정된 일정 없음"; timeStr = "오늘 · 내일"
+        case .permissionNeeded:
+            let now = Date()
+            let df = DateFormatter(); df.locale = Locale(identifier: "ko_KR"); df.dateFormat = "d"
+            let wf = DateFormatter(); wf.locale = Locale(identifier: "ko_KR"); wf.dateFormat = "E"
+            dayStr = df.string(from: now); weekStr = wf.string(from: now)
+            titleStr = "캘린더 권한 필요"
+            timeStr = "시스템 설정에서 허용"
+        }
+
+        let badgeSize: CGFloat = isVertical ? 28 : 34
+        let badge = NSView()
+        badge.translatesAutoresizingMaskIntoConstraints = false
+        badge.wantsLayer = true
+        badge.layer?.cornerRadius = (badgeSize * 0.28).rounded()
+        badge.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        NSLayoutConstraint.activate([
+            badge.widthAnchor.constraint(equalToConstant: badgeSize),
+            badge.heightAnchor.constraint(equalToConstant: badgeSize),
+        ])
+        let wLbl = label(weekStr, size: isVertical ? 8 : 9, weight: .bold, color: .systemRed)
+        let dLbl = label(dayStr, size: isVertical ? 11 : 13, weight: .bold, color: BarContrastStyle.primaryTextColor)
+        let badgeStack = stack([wLbl, dLbl], .vertical, spacing: -1, align: .centerX)
+        badgeStack.translatesAutoresizingMaskIntoConstraints = false
+        badge.addSubview(badgeStack)
+        NSLayoutConstraint.activate([
+            badgeStack.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
+            badgeStack.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+        ])
+
+        let titleLbl = label(titleStr, size: isVertical ? 10 : 12, weight: .semibold, color: BarContrastStyle.primaryTextColor)
+        titleLbl.lineBreakMode = .byTruncatingTail
+        titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let subLbl = label(timeStr, size: isVertical ? 9 : 10.5, weight: .regular, color: BarContrastStyle.secondaryTextColor)
+        subLbl.lineBreakMode = .byTruncatingTail
+        subLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        if isVertical {
+            titleLbl.alignment = .center
+            subLbl.alignment = .center
+            var rows: [NSView] = [badge, titleLbl]
+            if size == .wide { rows.append(subLbl) }
+            return stack(rows, .vertical, spacing: 3, align: .centerX)
+        }
+
+        let textCol = stack([titleLbl, subLbl], .vertical, spacing: 2, align: .leading)
+        textCol.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return stack([badge, textCol], .horizontal, spacing: 8, align: .centerY)
+    }
+
+    private func buildClockWidgetContent(size: WidgetDisplaySize, isVertical: Bool) -> NSView {
+        let display = formatClockWidget(now: Date(), size: size)
+        let timeFontSize: CGFloat = isVertical ? (size == .wide ? 11.5 : 12.5) : (size == .wide ? 16.5 : 17.5)
+        let timeLbl = label(display.timeText, size: timeFontSize, weight: .semibold, color: BarContrastStyle.primaryTextColor)
+        let dateLbl = label(display.dateText, size: isVertical ? 9 : 10.5, weight: .regular, color: BarContrastStyle.secondaryTextColor)
+        dateLbl.lineBreakMode = .byTruncatingTail
+
+        liveClockTimeLabel = timeLbl
+        liveClockDateLabel = dateLbl
+        liveClockSize = size
+
+        if isVertical {
+            timeLbl.alignment = .center
+            dateLbl.alignment = .center
+            return stack([timeLbl, dateLbl], .vertical, spacing: 2, align: .centerX)
+        }
+        let col = stack([timeLbl, dateLbl], .vertical, spacing: 1, align: .centerX)
+        let outer = stack([col], .horizontal, spacing: 0, align: .centerY)
+        outer.distribution = .gravityAreas
+        col.translatesAutoresizingMaskIntoConstraints = false
+        return col
+    }
+
+    // MARK: 위젯 설정 변경 액션 (메뉴·설정 창 공용)
+
+    func commitWidgets(_ transform: @escaping ([WidgetItem]) -> [WidgetItem]) {
+        guard configError == nil else { return }
+        let snapshot = config
+        do {
+            let updated = try Config.update(at: configURL, fallback: snapshot, .widgets(transform))
+            config.widgets = updated.widgets
+            lastError = nil
+            syncWidgetControllers()
+        } catch {
+            config.widgets = snapshot.widgets
+            reportError("위젯 설정 저장 실패", error)
+        }
+    }
+
+    @objc func toggleWidgetFromMenu(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let kind = WidgetKind(rawValue: raw) else { return }
+        commitWidgets { togglingWidgetEnabled(kind, in: $0) }
+    }
+
+    @objc func moveWidgetEarlierFromMenu(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let kind = WidgetKind(rawValue: raw) else { return }
+        commitWidgets { movingWidget(kind, by: -1, in: $0) }
+    }
+
+    @objc func moveWidgetLaterFromMenu(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let kind = WidgetKind(rawValue: raw) else { return }
+        commitWidgets { movingWidget(kind, by: 1, in: $0) }
     }
 }
 
