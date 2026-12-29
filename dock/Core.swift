@@ -592,10 +592,14 @@ func coalesceAppsBlocks(_ blocks: [Block]) -> (blocks: [Block], didMerge: Bool) 
             }
         }
     }
+    let mergedTitle = appsIndices.compactMap { blocks[$0].title }
+        .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        ?? blocks[firstIdx].title
     var result: [Block] = []
     for (idx, block) in blocks.enumerated() {
         if idx == firstIdx {
             var mergedBlock = block
+            mergedBlock.title = mergedTitle
             mergedBlock.apps = mergedItems
             result.append(mergedBlock)
         } else if block.type != .apps && block.type != .trash {

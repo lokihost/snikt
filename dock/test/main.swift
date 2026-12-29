@@ -1353,6 +1353,7 @@ do {
           mergedLoaded.blocks.map(\.type) == [.usage, .apps, .running]
           && mergedLoaded.blocks.filter { $0.type == .apps }.count == 1
           && !mergedLoaded.blocks.contains { $0.type == .trash }
+          && mergedLoaded.blocks[1].title == "개발"
           && mergedLoaded.blocks[1].apps == expectedMergedApps
           && reloadedMerged == mergedLoaded
           && backupFiles1.count == 1
@@ -1492,9 +1493,14 @@ do {
     let r1DiskBlocks = r1DiskRaw?["blocks"] as? [[String: Any]]
     try? FileManager.default.removeItem(at: r1Root)
 
-    check("리뷰 1 must 1: 다중 apps 병합 시 1개 남은 폴더 이름·추가 키, 빈 폴더, 첫 블록 제목, 뒤 블록 모르는 키 보존",
+    let fallbackTitleMerged = coalesceAppsBlocks([
+        Block(type: .apps, title: nil, apps: ["a"]),
+        Block(type: .apps, title: "FromSecond", apps: ["b"]),
+    ])
+    check("리뷰 1 must 1: 다중 apps 병합 시 1개 남은 폴더 이름·추가 키, 빈 폴더, 첫/후속 블록 제목, 뒤 블록 모르는 키 보존",
           r1Loaded.blocks.count == 1
           && r1Loaded.blocks[0].title == "First"
+          && fallbackTitleMerged.blocks.first?.title == "FromSecond"
           && r1Loaded.blocks[0].apps == [
               .app("a"),
               .folder(AppFolder(name: "Work", apps: ["b"], extraFields: ["color": .string("red")])),
