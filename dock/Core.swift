@@ -3,6 +3,7 @@ import CoreGraphics
 import AppKit
 import Darwin
 import Foundation
+import QuartzCore
 
 // MARK: 설정
 
@@ -2364,70 +2365,40 @@ enum AutoHideDecision: Equatable, Sendable {
 func evaluateAutoHideDecision(_ ctx: AutoHideContext,
                               leaveDelay: TimeInterval = autoHideLeaveDelay,
                               showDelay: TimeInterval = smartHideShowDelay) -> AutoHideDecision {
-    switch ctx.hideMode {
-    case .never:
+    guard ctx.hideMode != .never else {
         return ctx.isCurrentlyHidden ? .showImmediately : .keepShown
-    case .smart:
-        let holdOpen = ctx.isDragging || ctx.hasOpenPopup
-        let inTrigger = isInAutoHideTriggerZone(
-            point: ctx.pointer,
-            screen: ctx.screen,
-            position: ctx.position,
-            edgeMargin: autoHideTriggerThickness
-        )
-        if !ctx.hasOverlappingWindow {
-            if !ctx.isCurrentlyHidden { return .keepShown }
-            return (inTrigger || holdOpen) ? .showImmediately : .scheduleShow(delay: showDelay)
-        }
-        if ctx.isCurrentlyHidden {
-            return (inTrigger || holdOpen) ? .showImmediately : .stayHidden
-        }
-        let inBar = isInAutoHideKeepOpenZone(
-            point: ctx.pointer,
-            visibleBarFrame: ctx.visibleBarFrame,
-            screen: ctx.screen,
-            position: ctx.position,
-            margin: 12
-        )
-        let inPopup = ctx.popupFrames.contains { frame in
-            guard frame.width > 0, frame.height > 0 else { return false }
-            let expanded = frame.insetBy(dx: -6, dy: -6)
-            return ctx.pointer.x >= expanded.minX && ctx.pointer.x <= expanded.maxX
-                && ctx.pointer.y >= expanded.minY && ctx.pointer.y <= expanded.maxY
-        }
-        if holdOpen || inTrigger || inBar || inPopup {
-            return .keepShown
-        }
-        return .scheduleHide(delay: leaveDelay)
-    case .always:
-        let holdOpen = ctx.isDragging || ctx.hasOpenPopup
-        let inTrigger = isInAutoHideTriggerZone(
-            point: ctx.pointer,
-            screen: ctx.screen,
-            position: ctx.position,
-            edgeMargin: autoHideTriggerThickness
-        )
-        if ctx.isCurrentlyHidden {
-            return (inTrigger || holdOpen) ? .showImmediately : .stayHidden
-        }
-        let inBar = isInAutoHideKeepOpenZone(
-            point: ctx.pointer,
-            visibleBarFrame: ctx.visibleBarFrame,
-            screen: ctx.screen,
-            position: ctx.position,
-            margin: 12
-        )
-        let inPopup = ctx.popupFrames.contains { frame in
-            guard frame.width > 0, frame.height > 0 else { return false }
-            let expanded = frame.insetBy(dx: -6, dy: -6)
-            return ctx.pointer.x >= expanded.minX && ctx.pointer.x <= expanded.maxX
-                && ctx.pointer.y >= expanded.minY && ctx.pointer.y <= expanded.maxY
-        }
-        if holdOpen || inTrigger || inBar || inPopup {
-            return .keepShown
-        }
-        return .scheduleHide(delay: leaveDelay)
     }
+    let holdOpen = ctx.isDragging || ctx.hasOpenPopup
+    let inTrigger = isInAutoHideTriggerZone(
+        point: ctx.pointer,
+        screen: ctx.screen,
+        position: ctx.position,
+        edgeMargin: autoHideTriggerThickness
+    )
+    if ctx.hideMode == .smart && !ctx.hasOverlappingWindow {
+        if !ctx.isCurrentlyHidden { return .keepShown }
+        return (inTrigger || holdOpen) ? .showImmediately : .scheduleShow(delay: showDelay)
+    }
+    if ctx.isCurrentlyHidden {
+        return (inTrigger || holdOpen) ? .showImmediately : .stayHidden
+    }
+    let inBar = isInAutoHideKeepOpenZone(
+        point: ctx.pointer,
+        visibleBarFrame: ctx.visibleBarFrame,
+        screen: ctx.screen,
+        position: ctx.position,
+        margin: 12
+    )
+    let inPopup = ctx.popupFrames.contains { frame in
+        guard frame.width > 0, frame.height > 0 else { return false }
+        let expanded = frame.insetBy(dx: -6, dy: -6)
+        return ctx.pointer.x >= expanded.minX && ctx.pointer.x <= expanded.maxX
+            && ctx.pointer.y >= expanded.minY && ctx.pointer.y <= expanded.maxY
+    }
+    if holdOpen || inTrigger || inBar || inPopup {
+        return .keepShown
+    }
+    return .scheduleHide(delay: leaveDelay)
 }
 
 /// 자동 가리기에서 막대가 나와 있을 때(등장 애니메이션 중 포함) 열린 상태를 유지할 영역을 계산한다.
@@ -3640,9 +3611,9 @@ func evaluateStartAtLoginSync(canManage: Bool,
     guard canManage else { return .noOp }
     if configEnabled {
         switch status {
-        case .notRegistered:
+        case .notRegistered, .notFound:
             return alreadyAttempted ? .noOp : .register
-        case .enabled, .requiresApproval, .notFound:
+        case .enabled, .requiresApproval:
             return .noOp
         }
     } else {
@@ -3689,6 +3660,16 @@ func quartzRectToAppKit(_ cgRect: CGRect, primaryScreenHeight: CGFloat) -> CGRec
         y: primaryScreenHeight - cgRect.origin.y - cgRect.size.height,
         width: cgRect.size.width,
         height: cgRect.size.height
+    )
+}
+
+/// 스마트 가리기 겹침 판정에서 투명한 튐·확대 여유(`bar.edgeInsets`)를 제외한 실제 보이는 Dock 사각형을 구한다.
+func smartHideDockRect(visibleBarFrame: CGRect, headroom: NSEdgeInsets) -> CGRect {
+    CGRect(
+        x: visibleBarFrame.minX + headroom.left,
+        y: visibleBarFrame.minY + headroom.bottom,
+        width: max(0, visibleBarFrame.width - headroom.left - headroom.right),
+        height: max(0, visibleBarFrame.height - headroom.top - headroom.bottom)
     )
 }
 
@@ -3766,6 +3747,46 @@ func aggregateDownloadProgress(published: [DownloadProgressSample], tempFileCoun
 
 func shouldBounceOnDownloadTransition(from previous: DownloadIndicatorState,
                                       to next: DownloadIndicatorState,
-                                      reduceMotion: Bool) -> Bool {
-    previous != .idle && next == .idle && !reduceMotion
+                                      reduceMotion: Bool,
+                                      wasCancelled: Bool = false) -> Bool {
+    previous != .idle && next == .idle && !reduceMotion && !wasCancelled
+}
+
+/// 미확정 진행 막대 애니메이션을 유지할 수 있는지 판정(상태·크기·동작 줄이기 설정이 같고 이미 돌고 있으면 재시작하지 않는다).
+func shouldKeepIndeterminateSlideAnimation(previousState: DownloadIndicatorState,
+                                           nextState: DownloadIndicatorState,
+                                           previousBounds: CGRect,
+                                           nextBounds: CGRect,
+                                           previousReduceMotion: Bool,
+                                           nextReduceMotion: Bool,
+                                           hasActiveAnimation: Bool) -> Bool {
+    previousState == .indeterminate
+        && nextState == .indeterminate
+        && previousBounds == nextBounds
+        && previousReduceMotion == nextReduceMotion
+        && hasActiveAnimation
+}
+
+/// NSView 에 딸린 레이어에서도 확대(1.45→1.0) 복귀가 실제로 애니메이션되도록 명시적 CABasicAnimation 을 건다.
+@MainActor
+func applyMagnificationReset(to layer: CALayer,
+                             duration: TimeInterval,
+                             timingFunction: CAMediaTimingFunction? = nil) {
+    if duration > 0 {
+        let current = layer.presentation()?.transform ?? layer.transform
+        let anim = CABasicAnimation(keyPath: "transform")
+        anim.fromValue = NSValue(caTransform3D: current)
+        anim.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        anim.duration = duration
+        anim.timingFunction = timingFunction ?? CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+        anim.isRemovedOnCompletion = true
+        layer.removeAnimation(forKey: "magnificationReset")
+        layer.add(anim, forKey: "magnificationReset")
+    } else {
+        layer.removeAnimation(forKey: "magnificationReset")
+    }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    layer.transform = CATransform3DIdentity
+    CATransaction.commit()
 }

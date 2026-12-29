@@ -165,6 +165,9 @@ final class DownloadProgressBarView: NSView {
     private let fillLayer = CALayer()
     private var state: DownloadIndicatorState = .idle
     private var reduceMotion = false
+    private var lastLayoutState: DownloadIndicatorState = .idle
+    private var lastLayoutBounds: CGRect = .zero
+    private var lastLayoutReduceMotion = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -180,6 +183,7 @@ final class DownloadProgressBarView: NSView {
     required init?(coder: NSCoder) { nil }
 
     func update(state: DownloadIndicatorState, reduceMotion: Bool) {
+        if self.state == state && self.reduceMotion == reduceMotion { return }
         self.state = state
         self.reduceMotion = reduceMotion
         needsLayout = true
@@ -187,6 +191,21 @@ final class DownloadProgressBarView: NSView {
 
     override func layout() {
         super.layout()
+        if shouldKeepIndeterminateSlideAnimation(
+            previousState: lastLayoutState,
+            nextState: state,
+            previousBounds: lastLayoutBounds,
+            nextBounds: bounds,
+            previousReduceMotion: lastLayoutReduceMotion,
+            nextReduceMotion: reduceMotion,
+            hasActiveAnimation: fillLayer.animation(forKey: "indeterminateSlide") != nil
+        ) {
+            return
+        }
+        lastLayoutState = state
+        lastLayoutBounds = bounds
+        lastLayoutReduceMotion = reduceMotion
+
         let w = bounds.width
         let h = bounds.height
         fillLayer.removeAnimation(forKey: "indeterminateSlide")
@@ -652,6 +671,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var downloadsDirWatchSource: DispatchSourceFileSystemObject?
     var downloadIndicatorState: DownloadIndicatorState = .idle
     var downloadMonitorPermissionDenied = false
+    var cachedDownloadsTempFileCount = 0
+    var sawCancelledDownload = false
     let edgeSensorPanel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     let edgeSensorView = EdgeSensorView()
     var pointerGlobalMonitor: Any?
@@ -1662,7 +1683,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func querySmartHideOverlap(screen: NSScreen) -> Bool {
-        let dockRect = visibleBarFrame.size == .zero ? panel.frame : visibleBarFrame
+        let rawDockRect = visibleBarFrame.size == .zero ? panel.frame : visibleBarFrame
+        let dockRect = smartHideDockRect(visibleBarFrame: rawDockRect, headroom: bar.edgeInsets)
         guard dockRect.width > 0, dockRect.height > 0 else { return false }
         guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return false
@@ -1730,9 +1752,19 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     // MARK: 로그인 시 자동 시작 (SMAppService.mainApp)
 
     private var startAtLoginAttemptedKey: String { "docklab.startAtLoginAttempted" }
+    private var startAtLoginErrorKey: String { "docklab.startAtLoginLastError" }
 
     var canManageCurrentStartAtLogin: Bool {
         canManageStartAtLogin(bundlePath: Bundle.main.bundlePath, env: ProcessInfo.processInfo.environment)
+    }
+
+    func setStartAtLoginError(_ message: String?) {
+        startAtLoginLastError = message
+        if let message, !message.isEmpty {
+            UserDefaults.standard.set(message, forKey: startAtLoginErrorKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: startAtLoginErrorKey)
+        }
     }
 
     func currentStartAtLoginStatus() -> StartAtLoginStatus {
@@ -1749,8 +1781,14 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     func syncStartAtLogin() {
         let canManage = canManageCurrentStartAtLogin
         guard canManage else { return }
+        if startAtLoginLastError == nil {
+            startAtLoginLastError = UserDefaults.standard.string(forKey: startAtLoginErrorKey)
+        }
         let status = currentStartAtLoginStatus()
-        if status == .enabled || status == .requiresApproval {
+        if status == .enabled {
+            UserDefaults.standard.set(true, forKey: startAtLoginAttemptedKey)
+            setStartAtLoginError(nil)
+        } else if status == .requiresApproval {
             UserDefaults.standard.set(true, forKey: startAtLoginAttemptedKey)
         }
         let attempted = UserDefaults.standard.bool(forKey: startAtLoginAttemptedKey)
@@ -1767,16 +1805,16 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             UserDefaults.standard.set(true, forKey: startAtLoginAttemptedKey)
             do {
                 try SMAppService.mainApp.register()
-                startAtLoginLastError = nil
+                setStartAtLoginError(nil)
             } catch {
-                startAtLoginLastError = error.localizedDescription
+                setStartAtLoginError(error.localizedDescription)
             }
         case .unregister:
             do {
                 try SMAppService.mainApp.unregister()
-                startAtLoginLastError = nil
+                setStartAtLoginError(nil)
             } catch {
-                startAtLoginLastError = error.localizedDescription
+                setStartAtLoginError(error.localizedDescription)
             }
         }
     }
@@ -1797,7 +1835,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             } else {
                 try SMAppService.mainApp.unregister()
             }
-            startAtLoginLastError = nil
+            setStartAtLoginError(nil)
             config.startAtLogin = enable
             do {
                 config = try Config.update(at: configURL, fallback: snapshot, .startAtLogin(enable))
@@ -1805,7 +1843,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 reportError("로그인 자동 시작 설정 저장 실패", error)
             }
         } catch {
-            startAtLoginLastError = error.localizedDescription
+            setStartAtLoginError(error.localizedDescription)
         }
     }
 
@@ -1826,7 +1864,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     func startDownloadMonitoring(for url: URL) {
         do {
-            _ = try FileManager.default.contentsOfDirectory(atPath: url.path)
+            let names = try FileManager.default.contentsOfDirectory(atPath: url.path)
+            cachedDownloadsTempFileCount = names.filter(isIncompleteDownloadFilename).count
         } catch let err as NSError where err.code == NSFileReadNoPermissionError || err.code == Int(EACCES) || err.code == Int(EPERM) {
             downloadMonitorPermissionDenied = true
             downloadIndicatorState = .idle
@@ -1844,26 +1883,29 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 let p = box.value
                 let obs: [NSKeyValueObservation] = [
                     p.observe(\.completedUnitCount) { [weak self] _, _ in
-                        Task { @MainActor [weak self] in self?.recomputeDownloadProgress() }
+                        Task { @MainActor [weak self] in self?.recomputeDownloadProgress(rescanTempFiles: false) }
                     },
                     p.observe(\.totalUnitCount) { [weak self] _, _ in
-                        Task { @MainActor [weak self] in self?.recomputeDownloadProgress() }
+                        Task { @MainActor [weak self] in self?.recomputeDownloadProgress(rescanTempFiles: false) }
                     },
                     p.observe(\.isIndeterminate) { [weak self] _, _ in
-                        Task { @MainActor [weak self] in self?.recomputeDownloadProgress() }
+                        Task { @MainActor [weak self] in self?.recomputeDownloadProgress(rescanTempFiles: false) }
                     },
                     p.observe(\.fractionCompleted) { [weak self] _, _ in
-                        Task { @MainActor [weak self] in self?.recomputeDownloadProgress() }
+                        Task { @MainActor [weak self] in self?.recomputeDownloadProgress(rescanTempFiles: false) }
                     },
                 ]
                 self.trackedDownloadProgresses[key] = (progress: p, observations: obs)
-                self.recomputeDownloadProgress()
+                self.recomputeDownloadProgress(rescanTempFiles: false)
             }
             return { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.trackedDownloadProgresses.removeValue(forKey: key)
-                    self.recomputeDownloadProgress()
+                    if let removed = self.trackedDownloadProgresses.removeValue(forKey: key),
+                       removed.progress.isCancelled {
+                        self.sawCancelledDownload = true
+                    }
+                    self.recomputeDownloadProgress(rescanTempFiles: false)
                 }
             }
         }
@@ -1876,14 +1918,14 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             )
             source.setEventHandler { [weak self] in
                 Task { @MainActor [weak self] in
-                    self?.recomputeDownloadProgress()
+                    self?.recomputeDownloadProgress(rescanTempFiles: true)
                 }
             }
             source.setCancelHandler { close(fd) }
             source.resume()
             downloadsDirWatchSource = source
         }
-        recomputeDownloadProgress()
+        recomputeDownloadProgress(rescanTempFiles: false)
     }
 
     func stopDownloadMonitoring() {
@@ -1895,22 +1937,25 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         downloadsDirWatchSource?.cancel()
         downloadsDirWatchSource = nil
         monitoredDownloadsURL = nil
+        cachedDownloadsTempFileCount = 0
+        sawCancelledDownload = false
         downloadIndicatorState = .idle
         downloadsStackButton?.setDownloadProgress(.idle, reduceMotion: currentMotion.reduceMotion)
     }
 
-    func recomputeDownloadProgress() {
+    func recomputeDownloadProgress(rescanTempFiles: Bool) {
         guard let url = monitoredDownloadsURL, !downloadMonitorPermissionDenied else { return }
-        let tempCount: Int
-        do {
-            let names = try FileManager.default.contentsOfDirectory(atPath: url.path)
-            tempCount = names.filter(isIncompleteDownloadFilename).count
-        } catch let err as NSError where err.code == NSFileReadNoPermissionError || err.code == Int(EACCES) || err.code == Int(EPERM) {
-            downloadMonitorPermissionDenied = true
-            stopDownloadMonitoring()
-            return
-        } catch {
-            tempCount = 0
+        if rescanTempFiles {
+            do {
+                let names = try FileManager.default.contentsOfDirectory(atPath: url.path)
+                cachedDownloadsTempFileCount = names.filter(isIncompleteDownloadFilename).count
+            } catch let err as NSError where err.code == NSFileReadNoPermissionError || err.code == Int(EACCES) || err.code == Int(EPERM) {
+                downloadMonitorPermissionDenied = true
+                stopDownloadMonitoring()
+                return
+            } catch {
+                cachedDownloadsTempFileCount = 0
+            }
         }
         let samples = trackedDownloadProgresses.values.map { entry in
             DownloadProgressSample(
@@ -1919,11 +1964,13 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 isIndeterminate: entry.progress.isIndeterminate
             )
         }
-        let next = aggregateDownloadProgress(published: samples, tempFileCount: tempCount)
+        let next = aggregateDownloadProgress(published: samples, tempFileCount: cachedDownloadsTempFileCount)
         let prev = downloadIndicatorState
         downloadIndicatorState = next
         downloadsStackButton?.setDownloadProgress(next, reduceMotion: currentMotion.reduceMotion)
-        if shouldBounceOnDownloadTransition(from: prev, to: next, reduceMotion: currentMotion.reduceMotion),
+        let cancelled = (next == .idle) ? sawCancelledDownload : false
+        if next == .idle { sawCancelledDownload = false }
+        if shouldBounceOnDownloadTransition(from: prev, to: next, reduceMotion: currentMotion.reduceMotion, wasCancelled: cancelled),
            let btn = downloadsStackButton {
             playLaunchBounce(on: btn, alreadyRunning: true)
         }
@@ -4003,16 +4050,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     func clearMagnificationOnButton(_ button: BarButton) {
         button.wantsLayer = true
-        let dur = currentMotion.bounceMagnificationResetDuration
-        CATransaction.begin()
-        if dur > 0 {
-            CATransaction.setAnimationDuration(dur)
-            CATransaction.setAnimationTimingFunction(uiEaseOut)
-        } else {
-            CATransaction.setDisableActions(true)
-        }
-        button.layer?.transform = CATransform3DIdentity
-        CATransaction.commit()
+        guard let layer = button.layer else { return }
+        applyMagnificationReset(to: layer, duration: currentMotion.bounceMagnificationResetDuration, timingFunction: uiEaseOut)
     }
 
     func restoreMagnificationAfterBounceIfNeeded() {
@@ -4830,6 +4869,23 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
     }
 
+    private func makeHideModeMenuItem() -> NSMenuItem {
+        let hideModeItem = NSMenuItem(title: "가리기", action: nil, keyEquivalent: "")
+        let hideModeMenu = NSMenu(title: "가리기")
+        hideModeMenu.autoenablesItems = false
+        for mode in DockHideMode.allCases {
+            let sub = NSMenuItem(title: mode.label, action: #selector(changeHideMode(_:)), keyEquivalent: "")
+            sub.target = self
+            sub.representedObject = mode.rawValue
+            sub.state = config.appearance.hideMode == mode ? .on : .off
+            sub.isEnabled = configError == nil
+            hideModeMenu.addItem(sub)
+        }
+        hideModeItem.submenu = hideModeMenu
+        hideModeItem.isEnabled = configError == nil
+        return hideModeItem
+    }
+
     private func makeAppContextMenuItem(_ entry: AppContextMenuEntry, appID: String, isPinned: Bool, pid: pid_t?, appPath: String?, showPID: Bool = false) -> NSMenuItem {
         let selector: Selector = switch entry.action {
         case .open: #selector(openContextApp(_:))
@@ -5079,20 +5135,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             positionItem.isEnabled = configError == nil
             targetMenu.addItem(positionItem)
 
-            let hideModeItem = NSMenuItem(title: "가리기", action: nil, keyEquivalent: "")
-            let hideModeMenu = NSMenu(title: "가리기")
-            hideModeMenu.autoenablesItems = false
-            for mode in DockHideMode.allCases {
-                let sub = NSMenuItem(title: mode.label, action: #selector(changeHideMode(_:)), keyEquivalent: "")
-                sub.target = self
-                sub.representedObject = mode.rawValue
-                sub.state = config.appearance.hideMode == mode ? .on : .off
-                sub.isEnabled = configError == nil
-                hideModeMenu.addItem(sub)
-            }
-            hideModeItem.submenu = hideModeMenu
-            hideModeItem.isEnabled = configError == nil
-            targetMenu.addItem(hideModeItem)
+            targetMenu.addItem(makeHideModeMenuItem())
 
             let magItem = NSMenuItem(title: "확대", action: #selector(toggleMagnification), keyEquivalent: "")
             magItem.target = self
@@ -5106,20 +5149,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             targetMenu.addItem(addStackItem)
             targetMenu.addItem(.separator())
         } else {
-            let hideModeItem = NSMenuItem(title: "가리기", action: nil, keyEquivalent: "")
-            let hideModeMenu = NSMenu(title: "가리기")
-            hideModeMenu.autoenablesItems = false
-            for mode in DockHideMode.allCases {
-                let sub = NSMenuItem(title: mode.label, action: #selector(changeHideMode(_:)), keyEquivalent: "")
-                sub.target = self
-                sub.representedObject = mode.rawValue
-                sub.state = config.appearance.hideMode == mode ? .on : .off
-                sub.isEnabled = configError == nil
-                hideModeMenu.addItem(sub)
-            }
-            hideModeItem.submenu = hideModeMenu
-            hideModeItem.isEnabled = configError == nil
-            targetMenu.addItem(hideModeItem)
+            targetMenu.addItem(makeHideModeMenuItem())
         }
         let loginDisplay = startAtLoginMenuDisplay(
             canManage: canManageCurrentStartAtLogin,

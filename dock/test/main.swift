@@ -1672,10 +1672,12 @@ do {
               && canManageStartAtLogin(bundlePath: "/Users/example/build/DockLab.app", env: [:]) == false
               && canManageStartAtLogin(bundlePath: "/tmp/DockLab.app", env: [:]) == false)
 
-        check("0.8 A: 로그인 자동 시작 동기화 판정(첫 등록·사용자 해제 존중·승인 필요 재요청 금지)",
+        check("0.8 A: 로그인 자동 시작 동기화 판정(첫 등록·notFound 포함·사용자 해제 존중·승인 필요 재요청 금지)",
               evaluateStartAtLoginSync(canManage: false, configEnabled: true, status: .notRegistered, alreadyAttempted: false) == .noOp
               && evaluateStartAtLoginSync(canManage: true, configEnabled: true, status: .notRegistered, alreadyAttempted: false) == .register
               && evaluateStartAtLoginSync(canManage: true, configEnabled: true, status: .notRegistered, alreadyAttempted: true) == .noOp
+              && evaluateStartAtLoginSync(canManage: true, configEnabled: true, status: .notFound, alreadyAttempted: false) == .register
+              && evaluateStartAtLoginSync(canManage: true, configEnabled: true, status: .notFound, alreadyAttempted: true) == .noOp
               && evaluateStartAtLoginSync(canManage: true, configEnabled: true, status: .requiresApproval, alreadyAttempted: false) == .noOp
               && evaluateStartAtLoginSync(canManage: true, configEnabled: true, status: .enabled, alreadyAttempted: true) == .noOp
               && evaluateStartAtLoginSync(canManage: true, configEnabled: false, status: .enabled, alreadyAttempted: true) == .unregister
@@ -1685,11 +1687,13 @@ do {
         let mEnabled = startAtLoginMenuDisplay(canManage: true, status: .enabled, lastError: nil)
         let mApproval = startAtLoginMenuDisplay(canManage: true, status: .requiresApproval, lastError: nil)
         let mError = startAtLoginMenuDisplay(canManage: true, status: .notRegistered, lastError: "권한 오류")
-        check("0.8 A: 우클릭 메뉴 표시(실제 등록 상태 체크·승인 필요·오류 사유)",
+        let mErrorNotFound = startAtLoginMenuDisplay(canManage: true, status: .notFound, lastError: "등록 거부")
+        check("0.8 A: 우클릭 메뉴 표시(실제 등록 상태 체크·승인 필요·재실행 후 유지된 오류 사유)",
               !mDisabled.enabled && !mDisabled.checked && mDisabled.title.contains("/Applications")
               && mEnabled.enabled && mEnabled.checked && mEnabled.title == "로그인 시 자동 시작"
               && mApproval.enabled && !mApproval.checked && mApproval.title.contains("승인 필요")
-              && mError.enabled && !mError.checked && mError.title.contains("등록 실패"))
+              && mError.enabled && !mError.checked && mError.title.contains("등록 실패")
+              && mErrorNotFound.enabled && !mErrorNotFound.checked && mErrorNotFound.title.contains("등록 실패"))
     } catch {
         check("0.8 A: 로그인 자동 시작 설정 파일 테스트", false)
     }
@@ -1727,6 +1731,15 @@ do {
         check("0.8 B: Quartz→AppKit 좌표 변환",
               quartzRectToAppKit(CGRect(x: 100, y: 50, width: 400, height: 300), primaryScreenHeight: 1200)
               == CGRect(x: 100, y: 850, width: 400, height: 300))
+
+        // 리뷰 1 should 1 회귀: 튐·확대 투명 여유(bar.edgeInsets)는 스마트 가리기 겹침 판정에서 제외
+        let bottomWithHeadroom = CGRect(x: 549, y: 8, width: 822, height: 95) // 보이는 판 y: 8..81, 위쪽 여유 22pt, 좌우 11pt
+        let bottomHeadroomInsets = barHeadroomInsets(iconSize: 44, position: .bottom, magnification: true, reduceMotion: false)
+        let visibleDockOnly = smartHideDockRect(visibleBarFrame: bottomWithHeadroom, headroom: bottomHeadroomInsets)
+        check("0.8 B: 스마트 가리기 투명 여유 제외(y=85 창 미겹침·y=80 창 겹침)",
+              visibleDockOnly == CGRect(x: 560, y: 8, width: 800, height: 73)
+              && !smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 85, width: 500, height: 400))], dockFrame: visibleDockOnly, screen: screen, dockLabPID: dockPID)
+              && smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 80, width: 500, height: 400))], dockFrame: visibleDockOnly, screen: screen, dockLabPID: dockPID))
 
         check("0.8 B: 4방향 겹침·살짝 닿음(1pt)·바깥 경계 미겹침",
               smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 80, width: 500, height: 400))], dockFrame: dockBottom, screen: screen, dockLabPID: dockPID)
@@ -1813,19 +1826,60 @@ do {
                   DownloadProgressSample(completedUnitCount: 50, totalUnitCount: 100, isIndeterminate: true),
               ], tempFileCount: 0) == .indeterminate)
 
-        check("0.8 C: 다운로드 완료 시 1회 튐 판정(동작 줄이기 시 생략)",
+        check("0.8 C: 다운로드 완료 시 1회 튐 판정(동작 줄이기·취소 시 생략)",
               shouldBounceOnDownloadTransition(from: .determinate(0.95), to: .idle, reduceMotion: false)
               && shouldBounceOnDownloadTransition(from: .indeterminate, to: .idle, reduceMotion: false)
+              && !shouldBounceOnDownloadTransition(from: .determinate(0.95), to: .idle, reduceMotion: false, wasCancelled: true)
               && !shouldBounceOnDownloadTransition(from: .determinate(0.95), to: .idle, reduceMotion: true)
               && !shouldBounceOnDownloadTransition(from: .idle, to: .determinate(0.2), reduceMotion: false)
               && !shouldBounceOnDownloadTransition(from: .idle, to: .idle, reduceMotion: false))
+
+        // 리뷰 1 should 2 회귀: 미확정 진행 막대 갱신 반복 시 동일 상태·크기면 애니메이션 유지
+        let barBounds = CGRect(x: 0, y: 0, width: 36, height: 4)
+        check("0.8 C: 미확정 진행 막대 애니메이션 유지 판정(상태·크기 동일 시 재시작 안 함)",
+              shouldKeepIndeterminateSlideAnimation(previousState: .indeterminate, nextState: .indeterminate, previousBounds: barBounds, nextBounds: barBounds, previousReduceMotion: false, nextReduceMotion: false, hasActiveAnimation: true)
+              && !shouldKeepIndeterminateSlideAnimation(previousState: .idle, nextState: .indeterminate, previousBounds: barBounds, nextBounds: barBounds, previousReduceMotion: false, nextReduceMotion: false, hasActiveAnimation: true)
+              && !shouldKeepIndeterminateSlideAnimation(previousState: .indeterminate, nextState: .indeterminate, previousBounds: barBounds, nextBounds: CGRect(x: 0, y: 0, width: 52, height: 4), previousReduceMotion: false, nextReduceMotion: false, hasActiveAnimation: true)
+              && !shouldKeepIndeterminateSlideAnimation(previousState: .indeterminate, nextState: .indeterminate, previousBounds: barBounds, nextBounds: barBounds, previousReduceMotion: false, nextReduceMotion: false, hasActiveAnimation: false))
     }
 
-    // 0.8 D: 0.7 리뷰 남은 2건 (튐 시작 확대 1.45→1.0 짧은 애니메이션 + refreshApps 재부착 호출 회귀 잠금)
+    // 0.8 D: 0.7 리뷰 남은 2건 (튐 시작 확대 1.45→1.0 실제 레이어 애니메이션 + refreshApps 재부착 호출 회귀 잠금)
     do {
         check("0.8 D: 튐 시작 확대 해제 짧은 애니메이션 시간(동작 줄이기 시 0)",
               DockMotion(reduceMotion: false).bounceMagnificationResetDuration == 0.10
               && DockMotion(reduceMotion: true).bounceMagnificationResetDuration == 0)
+
+        // 리뷰 1 must 2 회귀: NSView 에 딸린 실제 CALayer 에 확대 1.45→1.0 애니메이션 키가 생기는지 직접 검증
+        MainActor.assumeIsolated {
+            let testView = NSView(frame: NSRect(x: 0, y: 0, width: 44, height: 44))
+            testView.wantsLayer = true
+            let layer = testView.layer!
+            layer.transform = CATransform3DMakeScale(1.45, 1.45, 1)
+            applyMagnificationReset(to: layer, duration: DockMotion(reduceMotion: false).bounceMagnificationResetDuration)
+            let anim = layer.animation(forKey: "magnificationReset") as? CABasicAnimation
+            let animatedOK = anim != nil
+                && anim?.keyPath == "transform"
+                && abs((anim?.duration ?? 0) - 0.10) < 0.001
+                && CATransform3DEqualToTransform(layer.transform, CATransform3DIdentity)
+
+            layer.transform = CATransform3DMakeScale(1.45, 1.45, 1)
+            applyMagnificationReset(to: layer, duration: DockMotion(reduceMotion: true).bounceMagnificationResetDuration)
+            let reducedOK = layer.animation(forKey: "magnificationReset") == nil
+                && CATransform3DEqualToTransform(layer.transform, CATransform3DIdentity)
+
+            check("0.8 D: NSView 레이어 확대 1.45→1.0 명시적 transform 애니메이션 생성 및 동작 줄이기 생략",
+                  animatedOK && reducedOK)
+        }
+
+        // 리뷰 1 nit 1 반영: 주석 줄을 제거한 실행 코드 기준으로 호출 여부를 검증
+        func stripLineComments(_ source: Substring) -> String {
+            source.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+                if let commentRange = line.range(of: "//") {
+                    return String(line[..<commentRange.lowerBound])
+                }
+                return String(line)
+            }.joined(separator: "\n")
+        }
 
         let mainSwiftURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -1833,30 +1887,36 @@ do {
             .appending(path: "main.swift")
         let mainSrc = (try? String(contentsOf: mainSwiftURL, encoding: .utf8)) ?? ""
         let refreshAppsRange = mainSrc.range(of: "func refreshApps() {")
-        let refreshAppsSlice: Substring = {
+        let refreshAppsCode: String = {
             guard let start = refreshAppsRange?.lowerBound else { return "" }
             let after = mainSrc[start...]
+            let slice: Substring
             if let nextFunc = after.dropFirst(20).range(of: "\n    func ") ?? after.dropFirst(20).range(of: "\n    @objc func ") {
-                return after[..<nextFunc.lowerBound]
+                slice = after[..<nextFunc.lowerBound]
+            } else {
+                slice = after
             }
-            return after
+            return stripLineComments(slice)
         }()
-        let layoutIdx = refreshAppsSlice.range(of: "layoutBar()")?.lowerBound
-        let reattachIdx = refreshAppsSlice.range(of: "reattachActiveLaunchBouncesIfNeeded()")?.lowerBound
+        let layoutIdx = refreshAppsCode.range(of: "layoutBar()")?.lowerBound
+        let reattachIdx = refreshAppsCode.range(of: "reattachActiveLaunchBouncesIfNeeded()")?.lowerBound
         let hasReattachAfterLayout = (layoutIdx != nil && reattachIdx != nil && reattachIdx! > layoutIdx!)
 
         let clearMagRange = mainSrc.range(of: "func clearMagnificationOnButton(")
-        let clearMagSlice: Substring = {
+        let clearMagCode: String = {
             guard let start = clearMagRange?.lowerBound else { return "" }
             let after = mainSrc[start...]
+            let slice: Substring
             if let nextFunc = after.dropFirst(20).range(of: "\n    func ") {
-                return after[..<nextFunc.lowerBound]
+                slice = after[..<nextFunc.lowerBound]
+            } else {
+                slice = after
             }
-            return after
+            return stripLineComments(slice)
         }()
-        check("0.8 D: refreshApps() 타일 교체 뒤 재부착 호출 회귀 잠금 및 확대 해제 애니메이션 사용",
+        check("0.8 D: refreshApps() 타일 교체 뒤 재부착 호출 회귀 잠금(주석 제외) 및 확대 해제 호출",
               hasReattachAfterLayout
-              && clearMagSlice.contains("bounceMagnificationResetDuration"))
+              && clearMagCode.contains("applyMagnificationReset("))
     }
 }
 
