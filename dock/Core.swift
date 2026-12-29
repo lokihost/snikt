@@ -1969,11 +1969,11 @@ func formatAppResourceLines(_ usage: AppResourceUsage?) -> (cpu: String, ram: St
     ("C \(formatResourcePercent(usage?.cpuPct))", "M \(formatResourcePercent(usage?.ramPct))")
 }
 
-/// 아이콘 크기에 맞춰 C/M 두 줄 글자 크기를 조절한다(최소 크기 24~32pt 에서도 겹치지 않게).
+/// 아이콘 크기에 맞춰 C/M 두 줄 글자 크기를 조절한다(최소 크기 24~32pt 에서도 아이콘 폭 안에 들어오게).
 func resourceLabelFontSize(forIconSize iconSize: CGFloat) -> CGFloat {
-    if iconSize <= 28 { return 7.5 }
-    if iconSize <= 34 { return 8.5 }
-    return 9.5
+    if iconSize <= 28 { return 6.0 }
+    if iconSize <= 34 { return 7.0 }
+    return 8.5
 }
 
 /// 전체 코어 대비 CPU % 와 물리 메모리 대비 RAM(phys_footprint) % 를 계산한다.

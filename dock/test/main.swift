@@ -1087,6 +1087,20 @@ do {
           && matchProcessToApp(pid: 101, path: pathMap[101]!, appRoots: roots, parentMap: parentMap, pathMap: pathMap) == "com.google.Chrome"
           && matchProcessToApp(pid: 103, path: pathMap[103]!, appRoots: roots, parentMap: parentMap, pathMap: pathMap) == "com.google.Chrome"
           && matchProcessToApp(pid: 300, path: pathMap[300]!, appRoots: roots, parentMap: parentMap, pathMap: pathMap) == nil)
+
+    // C/M % 알약 바탕이 최소 아이콘 크기(32pt) 폭을 넘지 않는지 검사
+    let minFont = NSFont.monospacedDigitSystemFont(ofSize: resourceLabelFontSize(forIconSize: 32), weight: .medium)
+    let c32 = NSTextField(labelWithString: "C <1%")
+    let m32 = NSTextField(labelWithString: "M 99%")
+    c32.font = minFont
+    m32.font = minFont
+    let stack32 = NSStackView(views: [c32, m32])
+    stack32.orientation = .vertical
+    stack32.spacing = 0
+    let pill32 = wrapWithContrastBacking(stack32, cornerRadius: 5, x: 2, y: 1)
+    pill32.layoutSubtreeIfNeeded()
+    check("C/M % 알약 폭이 최소 아이콘 크기(32pt) 이하",
+          pill32.fittingSize.width <= 32)
 }
 
 check("셸을 거치지 않음", try runCommand(["/bin/echo", "$HOME;", "a b"]) == Data("$HOME; a b\n".utf8))

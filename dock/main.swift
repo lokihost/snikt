@@ -1614,7 +1614,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             button.cpuLabel = cpuLbl
             button.ramLabel = ramLbl
             let metricsStack = stack([cpuLbl, ramLbl], .vertical, spacing: 0, align: .centerX)
-            let backed = wrapWithContrastBacking(metricsStack, cornerRadius: 5, x: 3, y: 1)
+            let backed = wrapWithContrastBacking(metricsStack, cornerRadius: 5, x: 2, y: 1)
+            backed.widthAnchor.constraint(lessThanOrEqualTo: button.widthAnchor).isActive = true
             parts.append(backed)
         }
         let container = stack(parts, .vertical, spacing: 2, align: .centerX)
