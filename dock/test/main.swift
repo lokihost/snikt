@@ -1,6 +1,9 @@
 import AppKit
 import Foundation
 
+let isolatedTestBackupRoot = FileManager.default.temporaryDirectory.appendingPathComponent("dock-test-backups-\(UUID().uuidString)")
+setenv("DOCKLAB_BACKUP_DIR", isolatedTestBackupRoot.path, 1)
+
 var failures = 0
 var checks = 0
 @MainActor func check(_ name: String, _ ok: Bool) {
@@ -18,7 +21,7 @@ func show(_ blocks: [Block], _ running: [String], needsUsage: Bool = false) -> [
 }
 let work = Block(type: .apps, title: " 일 ", apps: ["a", "b", "a", "missing"])
 let play = Block(type: .apps, title: "", apps: ["c", "b"])
-check("설정 순서, apps 여러 개면 첫 apps 자리로 병합, 이름표, 중복·미설치 제외, running 은 나머지만, trash 자동 추가",
+check("설정 순서, apps 여러 개면 첫 apps 자리로 병합, 중복·미설치 제외, running 은 나머지만, 별도 trash 블록 없음",
       show([Block(type: .usage), work, Block(type: .running), play], ["c", "d", "b", "d"]) == [
     ShownBlock(type: .usage),
     ShownBlock(type: .apps, apps: [
@@ -27,29 +30,30 @@ check("설정 순서, apps 여러 개면 첫 apps 자리로 병합, 이름표, �
         AppEntry(id: "c", running: true),
     ], blockIndex: 1),
     ShownBlock(type: .running, apps: [AppEntry(id: "d", running: true)]),
-    ShownBlock(type: .trash),
 ])
-check("빈 블록은 안 그림 (끌기 중에만 단일 빈 apps 블록 표시)",
-      show([Block(type: .apps, title: "빈"), Block(type: .apps, apps: ["missing"]), play, Block(type: .running)], ["c"]).map(\.type) == [.apps, .trash]
-      && blocksToShow([Block(type: .apps, title: "빈")], running: [], installed: { $0 != "missing" }, includeEmptyApps: true).map(\.blockIndex) == [0, nil]
-      && blocksToShow([Block(type: .apps, title: "빈"), play], running: [], installed: { $0 != "missing" }, includeEmptyApps: true).map(\.blockIndex) == [0, nil])
-check("running·usage·trash 는 하나씩", show([Block(type: .running), Block(type: .usage), Block(type: .trash), Block(type: .running), Block(type: .usage), Block(type: .trash)], ["a"]).map(\.type) == [.running, .usage, .trash])
-check("기본 배치에 trash 가 맨 오른쪽에 포함됨", Config().blocks.last?.type == .trash)
-check("trash 배치: 없으면 맨 오른쪽, 있으면 지정 자리, 두 번 적히면 처음 자리만",
-      show([play, Block(type: .usage)], []).map(\.type) == [.apps, .usage, .trash]
-      && show([Block(type: .trash), play, Block(type: .usage)], []).map(\.type) == [.trash, .apps, .usage]
-      && show([play, Block(type: .trash), Block(type: .usage), Block(type: .trash)], []).map(\.type) == [.apps, .trash, .usage])
-check("그릴 것이 없으면 usage 와 trash", show([], []).map(\.type) == [.usage, .trash])
-check("설정 오류 안내 자리 (trash 가 있어도 안내 usage 는 휴지통 왼쪽)", show([play], [], needsUsage: true).map(\.type) == [.apps, .usage, .trash]
-    && show([Block(type: .usage)], [], needsUsage: true).map(\.type) == [.usage, .trash]
-    && show([Block(type: .trash)], [], needsUsage: true).map(\.type) == [.usage, .trash])
+check("빈 running 은 안 그리고, apps 는 서랍·휴지통을 담으므로 비어도 단일 판으로 항상 표시",
+      show([Block(type: .apps, title: "빈"), Block(type: .apps, apps: ["missing"]), play, Block(type: .running)], ["c"]).map(\.type) == [.apps]
+      && show([Block(type: .apps, title: "빈"), Block(type: .running)], []) == [ShownBlock(type: .apps, title: "빈", items: [], blockIndex: 0)]
+      && blocksToShow([Block(type: .apps, title: "빈"), play], running: [], installed: { $0 != "missing" }, includeEmptyApps: true).map(\.blockIndex) == [0])
+check("running·usage 는 하나씩이고 레거시 trash 는 단일 apps 로 흡수",
+      show([Block(type: .running), Block(type: .usage), Block(type: .trash), Block(type: .running), Block(type: .usage), Block(type: .trash)], ["a"]).map(\.type) == [.apps, .running, .usage])
+check("기본 배치 블록은 단일 apps → running → usage (휴지통은 apps 판 내부 끝)",
+      Config().blocks.map(\.type) == [.apps, .running, .usage])
+check("레거시 trash 블록이 어디에 적혀 있어도 별도 trash 판을 만들지 않고 단일 apps 판으로 통합",
+      show([play, Block(type: .usage)], []).map(\.type) == [.apps, .usage]
+      && show([Block(type: .trash), play, Block(type: .usage)], []).map(\.type) == [.apps, .usage]
+      && show([play, Block(type: .trash), Block(type: .usage), Block(type: .trash)], []).map(\.type) == [.apps, .usage])
+check("설정이 비었으면 서랍·휴지통을 담은 apps 와 안내 usage", show([], []).map(\.type) == [.apps, .usage])
+check("설정 오류 안내 자리 (needsUsage 면 usage 보장, apps 판 유지)",
+      show([play], [], needsUsage: true).map(\.type) == [.apps, .usage]
+      && show([Block(type: .usage)], [], needsUsage: true).map(\.type) == [.apps, .usage]
+      && show([Block(type: .trash)], [], needsUsage: true).map(\.type) == [.apps, .usage])
 
 // 아이콘 추가·삭제·이동·단일 apps 병합·중복 방지·삭제 불가·끌기 판정
 let editBlocksBase = [
     Block(type: .apps, title: "기본", apps: ["com.apple.finder", "com.apple.Safari", "com.apple.Terminal", "com.dev.a", "com.dev.b"]),
     Block(type: .running),
     Block(type: .usage),
-    Block(type: .trash),
 ]
 check("앱 추가: 단일 apps 블록 끝에 추가, 중복 추가 안 함, 두 번째 apps 블록 생성 안 함",
       pinApp("com.new.app", into: editBlocksBase)[0].apps == ["com.apple.finder", "com.apple.Safari", "com.apple.Terminal", "com.dev.a", "com.dev.b", "com.new.app"]
@@ -370,7 +374,7 @@ check("깨진 파일은 오류, 덮어쓰지 않음", try message { _ = try Conf
     && Data(contentsOf: file) == Data(#"{"blocks":"#.utf8))
 try Data(#"{"blocks":[{"type":"usage"},{"type":"apps","title":"일","apps":["a"],"color":1},{"type":"running"},{"type":"trash"}],"usageCommand":["/old"],"replaceSystemDock":true,"hiddenProviders":["codex","old"],"customExtra":42}"#.utf8).write(to: file)
 let loadedRich = try Config.load(from: file)
-check("blocks·replaceSystemDock·hiddenProviders 해석", loadedRich.blocks == [Block(type: .usage), Block(type: .apps, title: "일", apps: ["a"]), Block(type: .running), Block(type: .trash)]
+check("blocks·replaceSystemDock·hiddenProviders 해석 (레거시 trash 자동 정리 포함)", loadedRich.blocks == [Block(type: .usage), Block(type: .apps, title: "일", apps: ["a"]), Block(type: .running)]
     && loadedRich.replaceSystemDock == true && loadedRich.hiddenProviders == ["codex", "old"])
 
 // must 1 회귀 (1): 앱이 읽은 뒤 디스크를 손으로 고쳤을 때, 다시 읽기 전 부분 저장해도 디스크 최신 내용 유지
@@ -1340,9 +1344,10 @@ do {
         .folder(AppFolder(name: "작업", apps: ["com.dev.one", "com.dev.two"])),
         .app("com.dev.solo"),
     ]
-    check("0.6 다중 apps 블록 병합: 첫 apps 자리 순서·폴더 유지 병합, 중복 제거, running/usage/trash 유지, 날짜 1회 백업 후 저장",
-          mergedLoaded.blocks.map(\.type) == [.usage, .apps, .running, .trash]
+    check("0.6 다중 apps 블록 병합 + 레거시 trash 통합: 첫 apps 자리 순서·폴더 유지 병합, 중복 제거, 별도 trash 제거, 날짜 1회 백업 후 저장",
+          mergedLoaded.blocks.map(\.type) == [.usage, .apps, .running]
           && mergedLoaded.blocks.filter { $0.type == .apps }.count == 1
+          && !mergedLoaded.blocks.contains { $0.type == .trash }
           && mergedLoaded.blocks[1].apps == expectedMergedApps
           && reloadedMerged == mergedLoaded
           && backupFiles1.count == 1
@@ -1350,10 +1355,118 @@ do {
           && backupFiles1[0].lastPathComponent.hasPrefix("docklab-config-2026-12-")
           && savedBackupData == originalMultiData
           && (diskAfterMergeRaw?["customTop"] as? String) == "keep"
+          && diskBlocksAfterMerge?.count == 3
           && (diskBlocksAfterMerge?[0]["uExtra"] as? Int) == 9
           && (diskBlocksAfterMerge?[1]["color"] as? Int) == 1
           && (diskBlocksAfterMerge?[2]["rExtra"] as? Int) == 7
           && Config().blocks.filter { $0.type == .apps }.count == 1)
+
+    // 0.6 단일 apps + 별도 trash 레거시 설정 마이그레이션(백업 1회) 및 [앱 서랍] → 고정 앱들 → [휴지통] 가로·세로/드래그 경계 검증
+    let singleTrashRoot = FileManager.default.temporaryDirectory.appendingPathComponent("dock-single-trash-\(UUID().uuidString)")
+    let singleTrashConfigURL = singleTrashRoot.appendingPathComponent("DockLab/config.json")
+    let singleTrashBackupDir = singleTrashRoot.appendingPathComponent("backup")
+    try FileManager.default.createDirectory(at: singleTrashConfigURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let legacySingleWithTrash = Data(#"{"blocks":[{"type":"apps","title":"고정","apps":["com.apple.finder","com.apple.Safari"]},{"type":"running"},{"type":"usage"},{"type":"trash"}]}"#.utf8)
+    try legacySingleWithTrash.write(to: singleTrashConfigURL)
+    let migratedSingle = try Config.load(from: singleTrashConfigURL, backupDirectory: singleTrashBackupDir, now: fixedNow)
+    let singleBackups1 = (try? FileManager.default.contentsOfDirectory(at: singleTrashBackupDir, includingPropertiesForKeys: nil)) ?? []
+    let migratedSingleAgain = try Config.load(from: singleTrashConfigURL, backupDirectory: singleTrashBackupDir, now: fixedNow.addingTimeInterval(30))
+    let singleBackups2 = (try? FileManager.default.contentsOfDirectory(at: singleTrashBackupDir, includingPropertiesForKeys: nil)) ?? []
+    let singleSavedBackup = singleBackups1.first.flatMap { try? Data(contentsOf: $0) }
+    try? FileManager.default.removeItem(at: singleTrashRoot)
+
+    check("0.6 레거시 단일 apps + trash 설정도 읽을 때 별도 trash 제거 후 단일 날짜 백업 1회만 남김",
+          migratedSingle.blocks == [
+              Block(type: .apps, title: "고정", apps: ["com.apple.finder", "com.apple.Safari"]),
+              Block(type: .running),
+              Block(type: .usage),
+          ]
+          && migratedSingleAgain == migratedSingle
+          && singleBackups1.count == 1
+          && singleBackups2.count == 1
+          && singleSavedBackup == legacySingleWithTrash)
+
+    let sampleItems: [ShownItem] = [
+        .app(AppEntry(id: "com.apple.finder", running: true)),
+        .app(AppEntry(id: "com.apple.Safari", running: false)),
+    ]
+    let entriesWithPins = appsPlateEntries(for: sampleItems)
+    let entriesEmpty = appsPlateEntries(for: [])
+
+    // 실제 NSStackView 가로(bottom/top)·세로(left/right) 배치 좌표 검증
+    func measurePlateOrder(position: DockPosition) -> [CGRect] {
+        let buttons: [NSButton] = (0..<4).map { _ in
+            let b = NSButton(frame: .zero)
+            b.translatesAutoresizingMaskIntoConstraints = false
+            b.widthAnchor.constraint(equalToConstant: 44).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 44).isActive = true
+            return b
+        }
+        let containers = buttons.map {
+            buildTileContainerView(button: $0, running: false, position: position, iconSize: 44, showResources: false, usage: nil, resourceStyle: .gauge).container
+        }
+        let stackView = NSStackView(views: containers)
+        stackView.orientation = position.isVertical ? .vertical : .horizontal
+        stackView.spacing = 6
+        let plate = BlockPlateView(content: stackView, isVertical: position.isVertical, isEmptyApps: false, opacity: 0.2, resourceStyle: .gauge)
+        let host = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 400), styleMask: [.borderless], backing: .buffered, defer: false)
+        host.contentView?.addSubview(plate)
+        plate.layoutSubtreeIfNeeded()
+        return buttons.map { $0.convert($0.bounds, to: nil) }
+    }
+    let hRectsBottom = measurePlateOrder(position: .bottom)
+    let hRectsTop = measurePlateOrder(position: .top)
+    let vRectsLeft = measurePlateOrder(position: .left)
+    let vRectsRight = measurePlateOrder(position: .right)
+
+    // 드래그 빈칸(placeholder) 및 순서 변경 시에도 앱 서랍=맨 앞, 휴지통=맨 끝 고정 검증
+    let plateSlots: [AppsPlateSlotKind] = [
+        .drawer,
+        .pinned(.app("com.apple.finder")),
+        .pinned(.app("com.apple.Safari")),
+        .trash,
+    ]
+    let titledSlots: [AppsPlateSlotKind] = [.title] + plateSlots
+    let emptySlots: [AppsPlateSlotKind] = [.drawer, .trash]
+
+    let hDropPlate = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 100, y: 8, width: 260, height: 64), icons: [
+        .init(appID: "com.apple.finder", midX: 185),
+        .init(appID: "com.apple.Safari", midX: 245),
+    ])]
+    let vDropPlate = [AppsBlockDropArea(blockIndex: 0, frame: CGRect(x: 8, y: 200, width: 64, height: 260), icons: [
+        .init(appID: "com.apple.finder", midX: 40, midY: 375),
+        .init(appID: "com.apple.Safari", midX: 40, midY: 315),
+    ])]
+    // 서랍 위(맨 앞 바깥쪽)로 끌었을 때와 휴지통 위(맨 끝 바깥쪽)로 끌었을 때
+    let dropOverDrawerH = classifyDrop(point: CGPoint(x: 120, y: 40), barFrame: CGRect(x: 100, y: 8, width: 400, height: 64), appsBlocks: hDropPlate, removable: true, position: .bottom, canFolderDrop: false)
+    let dropOverTrashH = classifyDrop(point: CGPoint(x: 340, y: 40), barFrame: CGRect(x: 100, y: 8, width: 400, height: 64), appsBlocks: hDropPlate, removable: true, position: .bottom, canFolderDrop: false)
+    let dropOverDrawerV = classifyDrop(point: CGPoint(x: 40, y: 440), barFrame: CGRect(x: 8, y: 200, width: 64, height: 400), appsBlocks: vDropPlate, removable: true, position: .left, canFolderDrop: false)
+    let dropOverTrashV = classifyDrop(point: CGPoint(x: 40, y: 220), barFrame: CGRect(x: 8, y: 200, width: 64, height: 400), appsBlocks: vDropPlate, removable: true, position: .left, canFolderDrop: false)
+
+    let reorderedFront = movePinnedApp("com.apple.Safari", in: [Block(type: .apps, apps: ["com.apple.finder", "com.apple.Safari"])], toBlock: 0, before: "com.apple.finder")
+    let reorderedEnd = movePinnedApp("com.apple.finder", in: [Block(type: .apps, apps: ["com.apple.finder", "com.apple.Safari"])], toBlock: 0, before: nil)
+    let shownFrontEntries = appsPlateEntries(for: show(reorderedFront, [])[0].items)
+    let shownEndEntries = appsPlateEntries(for: show(reorderedEnd, [])[0].items)
+
+    check("0.6 고정 앱 영역 [앱 서랍] → 고정 앱들 → [휴지통] 가로·세로 순서 및 드래그 경계 고정",
+          entriesWithPins == [.drawer, .pinned(sampleItems[0]), .pinned(sampleItems[1]), .trash]
+          && entriesEmpty == [.drawer, .trash]
+          && hRectsBottom[0].minX < hRectsBottom[1].minX && hRectsBottom[1].minX < hRectsBottom[2].minX && hRectsBottom[2].minX < hRectsBottom[3].minX
+          && hRectsTop[0].minX < hRectsTop[1].minX && hRectsTop[1].minX < hRectsTop[2].minX && hRectsTop[2].minX < hRectsTop[3].minX
+          && vRectsLeft[0].midY > vRectsLeft[1].midY && vRectsLeft[1].midY > vRectsLeft[2].midY && vRectsLeft[2].midY > vRectsLeft[3].midY
+          && vRectsRight[0].midY > vRectsRight[1].midY && vRectsRight[1].midY > vRectsRight[2].midY && vRectsRight[2].midY > vRectsRight[3].midY
+          && appsPlatePlaceholderIndex(in: plateSlots, before: .app("com.apple.finder")) == 1
+          && appsPlatePlaceholderIndex(in: plateSlots, before: .app("com.apple.Safari")) == 2
+          && appsPlatePlaceholderIndex(in: plateSlots, before: nil) == 3
+          && appsPlatePlaceholderIndex(in: titledSlots, before: .app("com.apple.finder")) == 2
+          && appsPlatePlaceholderIndex(in: titledSlots, before: nil) == 4
+          && appsPlatePlaceholderIndex(in: emptySlots, before: nil) == 1
+          && dropOverDrawerH == .move(blockIndex: 0, beforeAppID: "com.apple.finder")
+          && dropOverTrashH == .move(blockIndex: 0, beforeAppID: nil)
+          && dropOverDrawerV == .move(blockIndex: 0, beforeAppID: "com.apple.finder")
+          && dropOverTrashV == .move(blockIndex: 0, beforeAppID: nil)
+          && shownFrontEntries.first == .drawer && shownFrontEntries.last == .trash
+          && shownEndEntries.first == .drawer && shownEndEntries.last == .trash)
 }
 
 check("셸을 거치지 않음", try runCommand(["/bin/echo", "$HOME;", "a b"]) == Data("$HOME; a b\n".utf8))
@@ -1366,5 +1479,6 @@ check("시간 제한", message { _ = try runCommand(["/bin/sleep", "20"], timeou
 check("TERM 을 무시해도 끝냄", message { _ = try runCommand(["/bin/sh", "-c", "trap '' TERM; while :; do :; done"], timeout: 0.3) } != nil
     && Date().timeIntervalSince(start) < 5)
 
+try? FileManager.default.removeItem(at: isolatedTestBackupRoot)
 print("\(checks)개 검사, 실패 \(failures)개")
 exit(failures == 0 ? 0 : 1)

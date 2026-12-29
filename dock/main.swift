@@ -540,7 +540,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     let usageMenu = NSMenu()
     var shown: [ShownBlock] = []
     var renderedPosition: DockPosition = .bottom
-    var drawerPlate: BlockPlateView?
     weak var drawerBarButton: BarButton?
     var recentAppIDs: [String] = []
     var recentPlate: BlockPlateView?
@@ -990,12 +989,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let blocks = blocksToShow(config.blocks, running: order, installed: {
             NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil
         }, needsUsage: configError != nil, includeEmptyApps: isDragging || isExternalDragging)
-        let needsInitialDrawer = drawerPlate == nil
-        guard needsInitialDrawer || orientationChanged || blocks != shown else { return }
+        guard orientationChanged || blocks != shown else { return }
 
         if orientationChanged {
             bar.arrangedSubviews.forEach { $0.removeFromSuperview() }
-            drawerPlate = nil
             recentPlate = nil
             recentSignature = []
             minimizedPlate = nil
@@ -1003,27 +1000,21 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             stacksPlate = nil
             renderedStacks = []
         }
-        if drawerPlate == nil {
-            let plate = makeDrawerBlockView(position: position)
-            drawerPlate = plate
-            bar.insertArrangedSubview(plate, at: 0)
-        }
 
-        // 방향이 같으면 바뀐 블록만 새로 만든다(앱 서랍·최근 앱·최소화 창·폴더 스택 판은 분리 관리).
+        // 방향이 같으면 바뀐 블록만 새로 만든다(최근 앱·최소화 창·폴더 스택 판은 분리 관리).
         let auxiliaryPlates: [NSView?] = [recentPlate, minimizedPlate, stacksPlate]
-        let currentBlockViews = bar.arrangedSubviews.dropFirst(1).filter { view in
+        let currentBlockViews = bar.arrangedSubviews.filter { view in
             !auxiliaryPlates.contains(where: { $0 === view })
         }
-        var old = (orientationChanged || needsInitialDrawer) ? [] : Array(zip(shown, currentBlockViews))
+        var old = orientationChanged ? [] : Array(zip(shown, currentBlockViews))
         let views = blocks.map { block in
             if let index = old.firstIndex(where: { $0.0 == block }) { return old.remove(at: index).1 }
             return blockView(block, running: running, position: position)
         }
         old.forEach { $0.1.removeFromSuperview() }
         for (index, view) in views.enumerated() {
-            let barIndex = index + 1
-            if barIndex >= bar.arrangedSubviews.count || bar.arrangedSubviews[barIndex] !== view {
-                bar.insertArrangedSubview(view, at: barIndex)
+            if index >= bar.arrangedSubviews.count || bar.arrangedSubviews[index] !== view {
+                bar.insertArrangedSubview(view, at: index)
             }
         }
         appsBlockRows = [:]
@@ -1109,12 +1100,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             bar.removeArrangedSubview(plate)
             plate.removeFromSuperview()
         }
-        // 휴지통 블록 바로 앞에 최근 앱 → 최소화 창 → 폴더 스택 순으로 배치
-        let trashIndex = shown.firstIndex(where: { $0.type == .trash }).map { $0 + 1 }
-        var insertAt = min(trashIndex ?? bar.arrangedSubviews.count, bar.arrangedSubviews.count)
         for plate in aux {
-            bar.insertArrangedSubview(plate, at: insertAt)
-            insertAt += 1
+            bar.addArrangedSubview(plate)
         }
     }
 
@@ -1793,8 +1780,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
     }
 
-    func makeDrawerBlockView(position: DockPosition) -> BlockPlateView {
-        let isVertical = position.isVertical
+    func drawerTile(position: DockPosition) -> NSView {
         let button = BarButton(title: "", target: self, action: #selector(toggleAppDrawer))
         button.isBordered = false
         button.image = makeAppDrawerIcon()
@@ -1812,10 +1798,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
         let tileView = makeTileContainer(button: button, running: false, position: position)
         button.tileView = tileView
-        let row = stack([tileView], isVertical ? .vertical : .horizontal, spacing: 6, align: isVertical ? .centerX : .centerY)
-        let plate = BlockPlateView(content: row, isVertical: isVertical, isEmptyApps: false, opacity: config.appearance.opacity, resourceStyle: resourceStyle)
-        plate.menu = menu
-        return plate
+        return tileView
     }
 
     @objc func toggleAppDrawer() {
@@ -1830,8 +1813,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func findBarButtonForApp(_ bundleID: String) -> BarButton? {
-        for view in bar.arrangedSubviews.dropFirst(1) {
-            guard let plate = view as? BlockPlateView else { continue }
+        for plate in blockPlates() {
             for tile in plate.contentStack.arrangedSubviews {
                 if let btn = tileButton(for: tile), btn.appID == bundleID {
                     return btn
@@ -1853,18 +1835,23 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     /// 블록은 모두 같은 두께·같은 모양의 판이다.
+    /// 고정 앱(apps) 판은 항상 [앱 서랍] → 고정 앱들 → [휴지통] 순서로 배치한다.
     func blockView(_ block: ShownBlock, running: [String: NSRunningApplication], position: DockPosition) -> NSView {
         let isVertical = position.isVertical
         var views: [NSView] = switch block.type {
         case .usage: [usageButton]
         case .trash: [trashTile(position: position)]
         case .apps:
-            block.items.map { item in
-                switch item {
-                case .app(let entry):
-                    tile(entry, app: running[entry.id], pinnedBlockIndex: block.blockIndex, position: position)
-                case .folder(let folder):
+            appsPlateEntries(for: block.items).map { entry in
+                switch entry {
+                case .drawer:
+                    drawerTile(position: position)
+                case .pinned(.app(let appEntry)):
+                    tile(appEntry, app: running[appEntry.id], pinnedBlockIndex: block.blockIndex, position: position)
+                case .pinned(.folder(let folder)):
                     folderTile(folder, blockIndex: block.blockIndex ?? 0, running: running, position: position)
+                case .trash:
+                    trashTile(position: position)
                 }
             }
         case .running:
@@ -1880,7 +1867,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         let row = stack(views, isVertical ? .vertical : .horizontal, spacing: 6, align: isVertical ? .centerX : .centerY)
         let plate = BlockPlateView(content: row, isVertical: isVertical,
-                                   isEmptyApps: block.type == .apps && block.items.isEmpty,
+                                   isEmptyApps: false,
                                    opacity: config.appearance.opacity,
                                    resourceStyle: resourceStyle)
         plate.menu = block.type == .usage ? usageMenu : menu
@@ -1954,7 +1941,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         width.isActive = true
         button.heightAnchor.constraint(equalTo: button.widthAnchor).isActive = true
         trashButton = button
-        return makeTileContainer(button: button, running: false, position: position)
+        let tileView = makeTileContainer(button: button, running: false, position: position)
+        button.tileView = tileView
+        return tileView
     }
 
     @objc func openTrash() {
@@ -2242,15 +2231,17 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             : spacer.heightAnchor.constraint(equalToConstant: iconW)
         NSLayoutConstraint.activate([mainConstraint, crossConstraint])
 
-        let start = entry.hasTitle ? 1 : 0
-        let insertAt = before.flatMap { target in
-            entry.row.arrangedSubviews.enumerated().first { offset, view in
-                offset >= start && !view.isHidden
-                    && view !== oldSpacer
-                    && !retiringPlaceholders.contains(ObjectIdentifier(view))
-                    && tilePinnedTarget(for: view) == target
-            }?.offset
-        } ?? entry.row.arrangedSubviews.count
+        let slots: [AppsPlateSlotKind] = entry.row.arrangedSubviews.enumerated().map { idx, view in
+            if entry.hasTitle && idx == 0 { return .title }
+            if view === oldSpacer || retiringPlaceholders.contains(ObjectIdentifier(view)) { return .placeholder }
+            if let btn = tileButton(for: view) {
+                if btn === drawerBarButton { return .drawer }
+                if btn === trashButton { return .trash }
+                if !view.isHidden, let target = btn.pinnedTarget { return .pinned(target) }
+            }
+            return .placeholder
+        }
+        let insertAt = appsPlatePlaceholderIndex(in: slots, before: before)
         entry.row.insertArrangedSubview(spacer, at: insertAt)
 
         dropPlaceholder = spacer
@@ -2576,7 +2567,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     func isPointOverTrash(_ screenPoint: NSPoint) -> Bool {
         guard let tb = trashButton, tb.window === panel else { return false }
-        let rect = panel.convertToScreen(tb.convert(tb.bounds, to: nil)).insetBy(dx: -8, dy: -8)
+        let rect = panel.convertToScreen(tb.convert(tb.bounds, to: nil)).insetBy(dx: -2, dy: -2)
         return rect.contains(screenPoint)
     }
 
@@ -4103,7 +4094,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             if nextResourceStyle != resourceStyle {
                 resourceStyle = nextResourceStyle
                 bar.arrangedSubviews.forEach { $0.removeFromSuperview() }
-                drawerPlate = nil
                 recentPlate = nil
                 recentSignature = []
                 minimizedPlate = nil

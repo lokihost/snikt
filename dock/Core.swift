@@ -264,7 +264,6 @@ struct Config: Codable, Equatable {
         Block(type: .apps, apps: ["com.apple.finder", "com.apple.Safari", "com.apple.systempreferences"]),
         Block(type: .running),
         Block(type: .usage),
-        Block(type: .trash),
     ]
     var usageCommand: [String] = []
     var icons: [String: String] = [:]  // provider → 아이콘 파일 경로
@@ -336,7 +335,9 @@ struct Config: Codable, Equatable {
     private static func mergeBlocks(_ next: [Block], with rawBlocks: [[String: Any]]) throws -> [[String: Any]] {
         var seenRawApps = false
         let filteredRaw: [[String: Any]] = rawBlocks.filter { dict in
-            if (dict["type"] as? String) == "apps" {
+            let type = dict["type"] as? String
+            if type == "trash" { return false }
+            if type == "apps" {
                 if seenRawApps { return false }
                 seenRawApps = true
             }
@@ -415,10 +416,10 @@ struct Config: Codable, Equatable {
             disk.hiddenProviders = next
             raw["hiddenProviders"] = next
         case .blocks(let transform):
-            let diskHadMultiApps = disk.blocks.filter { $0.type == .apps }.count >= 2
+            let diskNeedsMigration = coalesceAppsBlocks(disk.blocks).didMerge
             let next = coalesceAppsBlocks(transform(disk.blocks)).blocks
             if existed && next == disk.blocks { return disk }
-            if diskHadMultiApps, let originalDiskData {
+            if diskNeedsMigration, let originalDiskData {
                 _ = try backupConfigOnce(originalDiskData, in: backupDirectory ?? defaultBackupDirectory, now: now)
             }
             let existingRawBlocks = raw["blocks"] as? [[String: Any]] ?? []
@@ -518,12 +519,21 @@ func previewFolderApps(in folder: AppFolder, installed: (String) -> Bool) -> [St
     Array(folder.apps.filter(installed).prefix(4))
 }
 
-/// apps 블록이 2개 이상이면 첫 apps 블록 자리에 순서를 보존해 하나로 합친다(중복 앱 제거, 앱 폴더 유지).
+/// apps 블록이 2개 이상이면 첫 apps 블록 자리에 순서를 보존해 하나로 합치고(중복 앱 제거, 앱 폴더 유지),
+/// 별도 trash 블록이 있으면 고정 앱 영역([앱 서랍] → 고정 앱들 → [휴지통])으로 통합하기 위해 제거한다.
 func coalesceAppsBlocks(_ blocks: [Block]) -> (blocks: [Block], didMerge: Bool) {
     let appsIndices = blocks.indices.filter { blocks[$0].type == .apps }
-    guard appsIndices.count >= 2, let firstIdx = appsIndices.first else {
+    let hasTrash = blocks.contains { $0.type == .trash }
+    guard appsIndices.count >= 2 || hasTrash else {
         return (blocks, false)
     }
+    if appsIndices.isEmpty {
+        return ([Block(type: .apps, apps: [])] + blocks.filter { $0.type != .trash }, true)
+    }
+    if appsIndices.count == 1 {
+        return (blocks.filter { $0.type != .trash }, true)
+    }
+    let firstIdx = appsIndices[0]
     var seenApps = Set<String>()
     var mergedItems: [PinnedItem] = []
     for idx in appsIndices {
@@ -557,18 +567,58 @@ func coalesceAppsBlocks(_ blocks: [Block]) -> (blocks: [Block], didMerge: Bool) 
             mergedBlock.title = nil
             mergedBlock.apps = mergedItems
             result.append(mergedBlock)
-        } else if block.type != .apps {
+        } else if block.type != .apps && block.type != .trash {
             result.append(block)
         }
     }
     return (result, true)
 }
 
-/// 설정 순서대로 그릴 블록. 빈 블록은 뺀다(끌기 중에는 빈 apps 블록을 유지할 수 있다).
-/// 고정 앱(apps)은 항상 단일 판으로 합쳐 그리며, running 은 폴더 안 앱을 포함해 고정되지 않은 앱만 담고 running·usage·trash 는 처음 것만 쓴다.
-/// 그릴 것이 없거나 needsUsage 면 안내를 보일 usage 를 붙이고, trash 는 설정에 없어도 항상 맨 끝에 붙인다.
+enum AppsPlateEntry: Equatable, Sendable {
+    case drawer
+    case pinned(ShownItem)
+    case trash
+}
+
+/// 단일 고정 앱 판 안의 표시 순서: 항상 [앱 서랍] → 고정 항목들 → [휴지통].
+/// 가로(상·하) 배치는 왼쪽→오른쪽, 세로(좌·우) 배치는 위→아래 순서다.
+func appsPlateEntries(for items: [ShownItem]) -> [AppsPlateEntry] {
+    [.drawer] + items.map(AppsPlateEntry.pinned) + [.trash]
+}
+
+enum AppsPlateSlotKind: Equatable, Sendable {
+    case title
+    case drawer
+    case pinned(PinnedTarget)
+    case placeholder
+    case trash
+}
+
+/// 고정 앱 판 안([선택 제목] → 앱 서랍 → 고정 항목들 → 휴지통)에서 끌기 빈칸(placeholder) 삽입 위치를 계산한다.
+/// 어떤 경우에도 앱 서랍 앞이나 휴지통 뒤로 들어가지 않는다.
+func appsPlatePlaceholderIndex(in slots: [AppsPlateSlotKind], before: PinnedTarget?) -> Int {
+    let minIndex: Int = if let drawerIdx = slots.firstIndex(of: .drawer) {
+        drawerIdx + 1
+    } else if let titleIdx = slots.firstIndex(of: .title) {
+        titleIdx + 1
+    } else {
+        0
+    }
+    let maxIndex = max(minIndex, slots.firstIndex(of: .trash) ?? slots.count)
+    if let before,
+       let targetIdx = slots.enumerated().first(where: { $0.offset >= minIndex && $0.element == .pinned(before) })?.offset {
+        return min(max(targetIdx, minIndex), maxIndex)
+    }
+    return maxIndex
+}
+
+/// 설정 순서대로 그릴 블록.
+/// 고정 앱(apps)은 안에 [앱 서랍]과 [휴지통]이 항상 들어가므로 단일 판으로 항상 표시하고,
+/// running 은 폴더 안 앱을 포함해 고정되지 않은 실행 중 앱만 담으며 running·usage 는 처음 것만 쓴다.
+/// 설정된 블록 중 그릴 것이 없거나 needsUsage 면 안내를 보일 usage 를 붙인다.
 func blocksToShow(_ blocks: [Block], running: [String], installed: (String) -> Bool,
                   needsUsage: Bool = false, includeEmptyApps: Bool = false) -> [ShownBlock] {
+    _ = includeEmptyApps
     let normalized = coalesceAppsBlocks(blocks).blocks
     let live = Set(running)
     let pinned = allPinnedAppIDs(in: normalized)
@@ -603,26 +653,23 @@ func blocksToShow(_ blocks: [Block], running: [String], installed: (String) -> B
                 }
             }
             let title = block.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !items.isEmpty || includeEmptyApps {
-                shown.append(ShownBlock(type: .apps, title: title.isEmpty ? nil : title, items: items, blockIndex: index))
-            }
+            shown.append(ShownBlock(type: .apps, title: title.isEmpty ? nil : title, items: items, blockIndex: index))
         case .running:
             let apps = entries(running.filter { !pinned.contains($0) })
             if !apps.isEmpty && !shown.contains(where: { $0.type == .running }) { shown.append(ShownBlock(type: .running, apps: apps)) }
         case .usage:
             if !shown.contains(where: { $0.type == .usage }) { shown.append(ShownBlock(type: .usage)) }
         case .trash:
-            if !shown.contains(where: { $0.type == .trash }) { shown.append(ShownBlock(type: .trash)) }
+            break
         }
     }
-    if (needsUsage || shown.isEmpty) && !shown.contains(where: { $0.type == .usage }) {
-        if let trashIndex = shown.firstIndex(where: { $0.type == .trash }) {
-            shown.insert(ShownBlock(type: .usage), at: trashIndex)
-        } else {
-            shown.append(ShownBlock(type: .usage))
-        }
+    let hadConfiguredBlock = !shown.isEmpty
+    if !shown.contains(where: { $0.type == .apps }) {
+        shown.insert(ShownBlock(type: .apps, items: [], blockIndex: 0), at: 0)
     }
-    if !shown.contains(where: { $0.type == .trash }) { shown.append(ShownBlock(type: .trash)) }
+    if (needsUsage || !hadConfiguredBlock) && !shown.contains(where: { $0.type == .usage }) {
+        shown.append(ShownBlock(type: .usage))
+    }
     return shown
 }
 
