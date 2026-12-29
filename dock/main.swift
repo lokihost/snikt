@@ -1601,31 +1601,17 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func makeTileContainer(button: BarButton, running: Bool, position: DockPosition, showResources: Bool = false) -> NSStackView {
-        button.wantsLayer = true
-        let mark = makeRunningMarkView(visible: running, isVertical: position.isVertical)
-        var parts: [NSView] = [button, mark]
-        var backedRef: NSView?
-        if showResources && running {
-            let fontSize = resourceLabelFontSize(forIconSize: config.appearance.iconSize)
-            let lines = formatAppResourceLines(cachedAppResources[button.appID])
-            let cpuLbl = label(lines.cpu, size: fontSize, weight: .medium, color: BarContrastStyle.primaryTextColor)
-            let ramLbl = label(lines.ram, size: fontSize, weight: .medium, color: BarContrastStyle.secondaryTextColor)
-            cpuLbl.alignment = .center
-            ramLbl.alignment = .center
-            button.cpuLabel = cpuLbl
-            button.ramLabel = ramLbl
-            let metricsStack = stack([cpuLbl, ramLbl], .vertical, spacing: 0, align: .centerX)
-            let backed = wrapWithContrastBacking(metricsStack, cornerRadius: 5, x: 2, y: 1)
-            backedRef = backed
-            parts.append(backed)
-        }
-        let container = stack(parts, .vertical, spacing: 2, align: .centerX)
-        if let backedRef {
-            backedRef.widthAnchor.constraint(lessThanOrEqualTo: button.widthAnchor).isActive = true
-        }
-        container.wantsLayer = true
-        container.clipsToBounds = false
-        return container
+        let built = buildTileContainerView(
+            button: button,
+            running: running,
+            position: position,
+            iconSize: config.appearance.iconSize,
+            showResources: showResources,
+            usage: cachedAppResources[button.appID]
+        )
+        button.cpuLabel = built.cpuLabel
+        button.ramLabel = built.ramLabel
+        return built.container
     }
 
     var trashURL: URL {

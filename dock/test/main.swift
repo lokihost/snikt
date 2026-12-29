@@ -1101,6 +1101,32 @@ do {
     pill32.layoutSubtreeIfNeeded()
     check("C/M % 알약 폭이 최소 아이콘 크기(32pt) 이하",
           pill32.fittingSize.width <= 32)
+
+    // 7fc345c 회귀 시험: 앱 공용 buildTileContainerView 를 네 위치 × 최소 32pt 포함 실행해 제약 예외·폭 초과가 없음을 확인
+    var allTileContainersOK = true
+    for pos in DockPosition.allCases {
+        for sz in [CGFloat(32), CGFloat(44)] {
+            let btn = NSButton(title: "", target: nil, action: nil)
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            btn.widthAnchor.constraint(equalToConstant: sz).isActive = true
+            btn.heightAnchor.constraint(equalToConstant: sz).isActive = true
+            let built = buildTileContainerView(
+                button: btn,
+                running: true,
+                position: pos,
+                iconSize: sz,
+                showResources: true,
+                usage: AppResourceUsage(cpuPct: 0.4, ramPct: 12.0)
+            )
+            built.container.layoutSubtreeIfNeeded()
+            if built.cpuLabel?.stringValue != "C <1%" || built.ramLabel?.stringValue != "M 12%"
+                || built.container.fittingSize.width > sz + 0.5 {
+                allTileContainersOK = false
+            }
+        }
+    }
+    check("앱 공용 buildTileContainerView(네 위치 × 32pt/44pt): 제약 예외 없이 생성 및 아이콘 폭 내 수납",
+          allTileContainersOK)
 }
 
 check("셸을 거치지 않음", try runCommand(["/bin/echo", "$HOME;", "a b"]) == Data("$HOME; a b\n".utf8))

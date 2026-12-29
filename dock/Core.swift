@@ -1976,6 +1976,60 @@ func resourceLabelFontSize(forIconSize iconSize: CGFloat) -> CGFloat {
     return 8.5
 }
 
+/// 아이콘 + 5pt 원형 실행 표시 + (실행 중 앱일 때) C/M % 알약을 한 타일 컨테이너로 조립한다.
+/// 앱과 회귀 시험이 같은 생성 경로를 공유해 제약 활성화 순서 오류(공통 조상 부재)를 시험에서 바로 잡는다.
+@MainActor
+func buildTileContainerView(
+    button: NSView,
+    running: Bool,
+    position: DockPosition,
+    iconSize: CGFloat,
+    showResources: Bool,
+    usage: AppResourceUsage?
+) -> (container: NSStackView, cpuLabel: NSTextField?, ramLabel: NSTextField?) {
+    button.wantsLayer = true
+    let mark = makeRunningMarkView(visible: running, isVertical: position.isVertical)
+    var parts: [NSView] = [button, mark]
+    var backedRef: NSView?
+    var cpuLbl: NSTextField?
+    var ramLbl: NSTextField?
+
+    if showResources && running {
+        let fontSize = resourceLabelFontSize(forIconSize: iconSize)
+        let lines = formatAppResourceLines(usage)
+        let font = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .medium)
+        let c = NSTextField(labelWithString: lines.cpu)
+        c.font = font
+        c.textColor = BarContrastStyle.primaryTextColor
+        c.alignment = .center
+        let r = NSTextField(labelWithString: lines.ram)
+        r.font = font
+        r.textColor = BarContrastStyle.secondaryTextColor
+        r.alignment = .center
+        cpuLbl = c
+        ramLbl = r
+
+        let metricsStack = NSStackView(views: [c, r])
+        metricsStack.orientation = .vertical
+        metricsStack.spacing = 0
+        metricsStack.alignment = .centerX
+        let backed = wrapWithContrastBacking(metricsStack, cornerRadius: 5, x: 2, y: 1)
+        backedRef = backed
+        parts.append(backed)
+    }
+
+    let container = NSStackView(views: parts)
+    container.orientation = .vertical
+    container.spacing = 2
+    container.alignment = .centerX
+    container.wantsLayer = true
+    container.clipsToBounds = false
+    if let backedRef {
+        backedRef.widthAnchor.constraint(lessThanOrEqualTo: button.widthAnchor).isActive = true
+    }
+    return (container, cpuLbl, ramLbl)
+}
+
 /// 전체 코어 대비 CPU % 와 물리 메모리 대비 RAM(phys_footprint) % 를 계산한다.
 func computeAppResourcePercents(
     deltaCPUNs: UInt64?,
