@@ -17,18 +17,22 @@ func show(_ blocks: [Block], _ running: [String], needsUsage: Bool = false) -> [
     blocksToShow(blocks, running: running, installed: { $0 != "missing" }, needsUsage: needsUsage)
 }
 let work = Block(type: .apps, title: " 일 ", apps: ["a", "b", "a", "missing"])
-let play = Block(type: .apps, title: "", apps: ["c"])
-check("설정 순서, apps 여러 개, 이름표, 중복·미설치 제외, running 은 나머지만, trash 자동 추가",
+let play = Block(type: .apps, title: "", apps: ["c", "b"])
+check("설정 순서, apps 여러 개면 첫 apps 자리로 병합, 이름표, 중복·미설치 제외, running 은 나머지만, trash 자동 추가",
       show([Block(type: .usage), work, Block(type: .running), play], ["c", "d", "b", "d"]) == [
     ShownBlock(type: .usage),
-    ShownBlock(type: .apps, title: "일", apps: [AppEntry(id: "a", running: false), AppEntry(id: "b", running: true)], blockIndex: 1),
+    ShownBlock(type: .apps, apps: [
+        AppEntry(id: "a", running: false),
+        AppEntry(id: "b", running: true),
+        AppEntry(id: "c", running: true),
+    ], blockIndex: 1),
     ShownBlock(type: .running, apps: [AppEntry(id: "d", running: true)]),
-    ShownBlock(type: .apps, apps: [AppEntry(id: "c", running: true)], blockIndex: 3),
     ShownBlock(type: .trash),
 ])
-check("빈 블록은 안 그림 (끌기 중에만 표시)",
+check("빈 블록은 안 그림 (끌기 중에만 단일 빈 apps 블록 표시)",
       show([Block(type: .apps, title: "빈"), Block(type: .apps, apps: ["missing"]), play, Block(type: .running)], ["c"]).map(\.type) == [.apps, .trash]
-      && blocksToShow([Block(type: .apps, title: "빈"), play], running: [], installed: { $0 != "missing" }, includeEmptyApps: true).map(\.blockIndex) == [0, 1, nil])
+      && blocksToShow([Block(type: .apps, title: "빈")], running: [], installed: { $0 != "missing" }, includeEmptyApps: true).map(\.blockIndex) == [0, nil]
+      && blocksToShow([Block(type: .apps, title: "빈"), play], running: [], installed: { $0 != "missing" }, includeEmptyApps: true).map(\.blockIndex) == [0, nil])
 check("running·usage·trash 는 하나씩", show([Block(type: .running), Block(type: .usage), Block(type: .trash), Block(type: .running), Block(type: .usage), Block(type: .trash)], ["a"]).map(\.type) == [.running, .usage, .trash])
 check("기본 배치에 trash 가 맨 오른쪽에 포함됨", Config().blocks.last?.type == .trash)
 check("trash 배치: 없으면 맨 오른쪽, 있으면 지정 자리, 두 번 적히면 처음 자리만",
@@ -40,38 +44,41 @@ check("설정 오류 안내 자리 (trash 가 있어도 안내 usage 는 휴지�
     && show([Block(type: .usage)], [], needsUsage: true).map(\.type) == [.usage, .trash]
     && show([Block(type: .trash)], [], needsUsage: true).map(\.type) == [.usage, .trash])
 
-// 아이콘 추가·삭제·이동·블록 간 이동·중복 방지·삭제 불가·끌기 판정
+// 아이콘 추가·삭제·이동·단일 apps 병합·중복 방지·삭제 불가·끌기 판정
 let editBlocksBase = [
-    Block(type: .apps, title: "기본", apps: ["com.apple.finder", "com.apple.Safari", "com.apple.Terminal"]),
-    Block(type: .apps, title: "개발", apps: ["com.dev.a", "com.dev.b"]),
+    Block(type: .apps, title: "기본", apps: ["com.apple.finder", "com.apple.Safari", "com.apple.Terminal", "com.dev.a", "com.dev.b"]),
     Block(type: .running),
     Block(type: .usage),
     Block(type: .trash),
 ]
-check("앱 추가: 첫 apps 블록 끝에 추가, 중복 추가 안 함",
-      pinApp("com.new.app", into: editBlocksBase)[0].apps == ["com.apple.finder", "com.apple.Safari", "com.apple.Terminal", "com.new.app"]
+check("앱 추가: 단일 apps 블록 끝에 추가, 중복 추가 안 함, 두 번째 apps 블록 생성 안 함",
+      pinApp("com.new.app", into: editBlocksBase)[0].apps == ["com.apple.finder", "com.apple.Safari", "com.apple.Terminal", "com.dev.a", "com.dev.b", "com.new.app"]
+      && pinApp("com.new.app", into: editBlocksBase).filter { $0.type == .apps }.count == 1
       && pinApp("com.dev.a", into: editBlocksBase) == editBlocksBase
       && pinApp("pid:123", into: editBlocksBase) == editBlocksBase)
-check("apps 블록이 없으면 새로 만들어 추가",
+check("apps 블록이 없으면 하나만 새로 만들어 추가",
       pinApp("com.new.app", into: [Block(type: .running), Block(type: .usage)]) == [Block(type: .apps, apps: ["com.new.app"]), Block(type: .running), Block(type: .usage)])
 check("앱 삭제: 일반 고정 앱 삭제, Finder 는 삭제 불가",
-      removePinnedApp("com.apple.Safari", from: editBlocksBase)[0].apps == ["com.apple.finder", "com.apple.Terminal"]
+      removePinnedApp("com.apple.Safari", from: editBlocksBase)[0].apps == ["com.apple.finder", "com.apple.Terminal", "com.dev.a", "com.dev.b"]
       && removePinnedApp("com.apple.finder", from: editBlocksBase) == editBlocksBase
       && !canRemovePinnedApp("com.apple.finder") && canRemovePinnedApp("com.apple.Safari"))
 check("블록 안 위치 이동",
-      movePinnedApp("com.apple.Terminal", in: editBlocksBase, toBlock: 0, before: "com.apple.finder")[0].apps == ["com.apple.Terminal", "com.apple.finder", "com.apple.Safari"]
-      && movePinnedApp("com.apple.finder", in: editBlocksBase, toBlock: 0, before: nil)[0].apps == ["com.apple.Safari", "com.apple.Terminal", "com.apple.finder"])
-let movedAcross = movePinnedApp("com.apple.Safari", in: editBlocksBase, toBlock: 1, before: "com.dev.b")
-check("블록 사이 이동: 원래 블록에서 빠지고 새 블록 지정 자리에 들어가며 중복 없음, title 유지",
-      movedAcross[0].apps == ["com.apple.finder", "com.apple.Terminal"]
-      && movedAcross[0].title == "기본"
-      && movedAcross[1].apps == ["com.dev.a", "com.apple.Safari", "com.dev.b"]
-      && movedAcross[1].title == "개발")
-check("running 앱을 apps 블록 특정 자리에 끌어서 고정",
-      movePinnedApp("com.run.app", in: editBlocksBase, toBlock: 1, before: "com.dev.a")[1].apps == ["com.run.app", "com.dev.a", "com.dev.b"])
+      movePinnedApp("com.apple.Terminal", in: editBlocksBase, toBlock: 0, before: "com.apple.finder")[0].apps == ["com.apple.Terminal", "com.apple.finder", "com.apple.Safari", "com.dev.a", "com.dev.b"]
+      && movePinnedApp("com.apple.finder", in: editBlocksBase, toBlock: 0, before: nil)[0].apps == ["com.apple.Safari", "com.apple.Terminal", "com.dev.a", "com.dev.b", "com.apple.finder"])
+let movedFromMulti = movePinnedApp("com.apple.Safari", in: [
+    Block(type: .apps, title: "기본", apps: ["com.apple.finder", "com.apple.Safari", "com.apple.Terminal"]),
+    Block(type: .apps, title: "개발", apps: ["com.dev.a", "com.dev.b"]),
+    Block(type: .running),
+], toBlock: 1, before: "com.dev.b")
+check("다중 apps 상태에서 이동 시 단일 apps 블록으로 병합된 채 지정 자리로 이동하고 두 번째 apps 블록 남지 않음",
+      movedFromMulti.filter { $0.type == .apps }.count == 1
+      && movedFromMulti[0].apps == ["com.apple.finder", "com.apple.Terminal", "com.dev.a", "com.apple.Safari", "com.dev.b"]
+      && movedFromMulti[0].title == nil)
+check("running 앱을 apps 블록 특정 자리에 끌어서 고정(엉뚱한 blockIndex 여도 단일 apps 블록으로 고정)",
+      movePinnedApp("com.run.app", in: editBlocksBase, toBlock: 9, before: "com.dev.a")[0].apps == ["com.apple.finder", "com.apple.Safari", "com.apple.Terminal", "com.run.app", "com.dev.a", "com.dev.b"]
+      && movePinnedApp("com.run.app", in: editBlocksBase, toBlock: 9, before: "com.dev.a").filter { $0.type == .apps }.count == 1)
 check("이미 고정된 앱을 지정 자리에 pin 하면 중복 없이 이동",
-      pinApp("com.dev.b", into: editBlocksBase, blockIndex: 0, before: "com.apple.Safari")[0].apps == ["com.apple.finder", "com.dev.b", "com.apple.Safari", "com.apple.Terminal"]
-      && pinApp("com.dev.b", into: editBlocksBase, blockIndex: 0, before: "com.apple.Safari")[1].apps == ["com.dev.a"])
+      pinApp("com.dev.b", into: editBlocksBase, blockIndex: 0, before: "com.apple.Safari")[0].apps == ["com.apple.finder", "com.dev.b", "com.apple.Safari", "com.apple.Terminal", "com.dev.a"])
 check("끌기 문턱 판정",
       !isDragStart(from: CGPoint(x: 10, y: 10), to: CGPoint(x: 13, y: 14))
       && isDragStart(from: CGPoint(x: 10, y: 10), to: CGPoint(x: 16, y: 10)))
@@ -545,18 +552,20 @@ check("놓기 판정: 가운데 50%(±10pt)는 위(.onto), 바깥 25%는 사이(
 
 // 유일성(폴더에 넣으면 바깥/다른 폴더에서 빠짐) + Finder 금지 + 1개 남으면 해제(미설치 앱도 개수에 포함) + 0개면 폴더 삭제
 let folderEditStart: [Block] = [
-    Block(type: .apps, apps: ["com.apple.finder", "com.apple.Safari", "com.apple.Terminal"]),
-    Block(type: .apps, apps: ["com.dev.a", .folder(AppFolder(name: "기존", apps: ["com.dev.b", "missing"]))]),
+    Block(type: .apps, apps: [
+        "com.apple.finder", "com.apple.Safari", "com.apple.Terminal",
+        "com.dev.a", .folder(AppFolder(name: "기존", apps: ["com.dev.b", "missing"])),
+    ]),
     Block(type: .running),
 ]
 let madeFolder = putAppInFolder("com.dev.a", into: folderEditStart, blockIndex: 0, target: .app("com.apple.Safari"))
-check("다른 블록 앱을 Safari 위에 놓으면 기본 이름 '폴더' 생성 + 원래 블록에서 빠져 한 곳에만 존재",
+check("앱을 Safari 위에 놓으면 기본 이름 '폴더' 생성 + 기존 자리에서 빠져 한 곳에만 존재",
       madeFolder[0].apps == [
           .app("com.apple.finder"),
           .folder(AppFolder(name: "폴더", apps: ["com.apple.Safari", "com.dev.a"])),
           .app("com.apple.Terminal"),
+          .folder(AppFolder(name: "기존", apps: ["com.dev.b", "missing"])),
       ]
-      && madeFolder[1].apps == [.folder(AppFolder(name: "기존", apps: ["com.dev.b", "missing"]))]
       && putAppInFolder("com.apple.finder", into: folderEditStart, blockIndex: 0, target: .app("com.apple.Safari")) == folderEditStart
       && putAppInFolder("com.apple.Safari", into: folderEditStart, blockIndex: 0, target: .app("com.apple.finder")) == folderEditStart
       && createNewFolder(with: "com.apple.finder", in: folderEditStart) == folderEditStart)
@@ -568,8 +577,8 @@ check("미설치 앱도 설정 개수로 세며, 앱이 빠져 1개만 남으면
           .app("com.apple.finder"),
           .folder(AppFolder(name: "폴더", apps: ["com.apple.Safari", "com.dev.a", "com.dev.b"])),
           .app("com.apple.Terminal"),
-      ]
-      && movedFromWithMissing[1].apps == [.app("missing")])
+          .app("missing"),
+      ])
 
 // 폴더에서 빼기 및 1개 남을 때 해제, 0개 남을 때 폴더 삭제
 let afterExtractOne = extractAppFromFolder("com.dev.b", in: movedFromWithMissing)
@@ -580,6 +589,7 @@ check("폴더에서 빼기: 2개 남으면 폴더 유지+뒤에 배치, 1개 남
           .folder(AppFolder(name: "폴더", apps: ["com.apple.Safari", "com.dev.a"])),
           .app("com.dev.b"),
           .app("com.apple.Terminal"),
+          .app("missing"),
       ]
       && afterExtractTwo[0].apps == [
           .app("com.apple.finder"),
@@ -587,6 +597,7 @@ check("폴더에서 빼기: 2개 남으면 폴더 유지+뒤에 배치, 1개 남
           .app("com.dev.a"),
           .app("com.dev.b"),
           .app("com.apple.Terminal"),
+          .app("missing"),
       ])
 let singleFolder = createNewFolder(with: "com.apple.Safari", in: [Block(type: .apps, apps: ["com.apple.finder", "com.apple.Safari"])])
 check("새 폴더에 넣기 뒤 유일한 앱을 삭제하면 0개 폴더는 사라짐",
@@ -750,14 +761,12 @@ try FileManager.default.removeItem(at: folder)
 do {
     let f1 = AppFolder(name: "F1", apps: ["com.a", "com.b"])
     let f2 = AppFolder(name: "F2", apps: ["com.c", "com.d"])
-    let twoBlockFolders = [
-        Block(type: .apps, apps: [.app("com.x"), .folder(f1)]),
-        Block(type: .apps, apps: [.app("com.y"), .folder(f2), .app("com.z")]),
+    let singleBlockTwoFolders = [
+        Block(type: .apps, apps: [.app("com.x"), .folder(f1), .app("com.y"), .folder(f2), .app("com.z")]),
     ]
-    let movedF2 = movePinnedItem(.folder(index: 1, firstAppID: "com.c"), in: twoBlockFolders, toBlock: 1, before: .app("com.y"))
-    check("리뷰 must 2: 앱 블록 둘 이상에서 두 번째 블록 폴더 이동 시 첫 블록 폴더가 아닌 해당 폴더만 이동",
-          movedF2[0].apps == [.app("com.x"), .folder(f1)]
-          && movedF2[1].apps == [.folder(f2), .app("com.y"), .app("com.z")])
+    let movedF2 = movePinnedItem(.folder(index: 3, firstAppID: "com.c"), in: singleBlockTwoFolders, toBlock: 0, before: .app("com.y"))
+    check("리뷰 must 2: 여러 폴더가 있는 단일 앱 블록에서 지정 폴더만 정확히 이동",
+          movedF2[0].apps == [.app("com.x"), .folder(f1), .folder(f2), .app("com.y"), .app("com.z")])
 
     let dissolvingBlocks = [
         Block(type: .apps, apps: [.app("com.x"), .folder(f1), .app("com.y"), .app("com.z")]),
@@ -815,8 +824,8 @@ do {
           && vStep3.result == .onto(blockIndex: 0, target: .app("com.apple.Notes")))
 
     // 리뷰 must 2 (fromBlock 지정)
-    let movedF2Explicit = movePinnedItem(.folder(index: 1, firstAppID: "com.c"), in: twoBlockFolders, fromBlock: 1, toBlock: 1, before: .app("com.y"))
-    check("리뷰 must 2: fromBlock 명시 시 해당 블록 폴더만 이동",
+    let movedF2Explicit = movePinnedItem(.folder(index: 3, firstAppID: "com.c"), in: singleBlockTwoFolders, fromBlock: 0, toBlock: 0, before: .app("com.y"))
+    check("리뷰 must 2: fromBlock 명시 시 해당 폴더만 이동",
           movedF2Explicit == movedF2)
 
     // 기본 Dock 우클릭 메뉴(종료·강제 종료·가리기/보기·옵션) 검증
@@ -1290,6 +1299,61 @@ do {
           && evaluateAutoHideDecision(draggingAwayCtx) == .keepShown
           && evaluateAutoHideDecision(leftAllCtx) == .scheduleHide(delay: 0.40)
           && evaluateAutoHideDecision(disabledWhileHiddenCtx) == .showImmediately)
+
+    // 0.6 다중 apps 블록 단일 판 병합 + ~/.baton/backup/ 날짜 1회 백업 + 두 번째 apps 블록 생성 방지 검증
+    let mergeTempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("dock-merge-\(UUID().uuidString)")
+    let mergeConfigURL = mergeTempRoot.appendingPathComponent("DockLab/config.json")
+    let mergeBackupDir = mergeTempRoot.appendingPathComponent("backup")
+    try FileManager.default.createDirectory(at: mergeConfigURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let multiAppsRawJSON = #"""
+    {
+      "blocks": [
+        {"type": "usage", "uExtra": 9},
+        {"type": "apps", "apps": ["com.apple.finder", {"folder": "도구", "apps": ["com.apple.Terminal", "com.apple.ActivityMonitor"], "fExtra": "ok"}, "com.apple.Safari"], "color": 1},
+        {"type": "running", "rExtra": 7},
+        {"type": "apps", "title": "개발", "apps": ["com.apple.Safari", "com.apple.ActivityMonitor", "dev.baton.desktop", {"folder": "작업", "apps": ["com.apple.finder", "com.dev.one", "com.dev.two"]}, {"folder": "단일해제", "apps": ["com.apple.Safari", "com.dev.solo"]}]},
+        {"type": "trash"}
+      ],
+      "customTop": "keep"
+    }
+    """#
+    let originalMultiData = Data(multiAppsRawJSON.utf8)
+    try originalMultiData.write(to: mergeConfigURL)
+    let fixedNow = Date(timeIntervalSince1970: 1_798_500_000) // 2026-12-28/29
+    let mergedLoaded = try Config.load(from: mergeConfigURL, backupDirectory: mergeBackupDir, now: fixedNow)
+    let backupFiles1 = (try? FileManager.default.contentsOfDirectory(at: mergeBackupDir, includingPropertiesForKeys: nil)) ?? []
+    let diskAfterMergeData = try Data(contentsOf: mergeConfigURL)
+    let diskAfterMergeRaw = try JSONSerialization.jsonObject(with: diskAfterMergeData) as? [String: Any]
+    let diskBlocksAfterMerge = diskAfterMergeRaw?["blocks"] as? [[String: Any]]
+
+    // 두 번째 Config.load 호출 시 이미 단일 apps 이므로 추가 백업이 생기지 않아야 함(1회 백업)
+    let reloadedMerged = try Config.load(from: mergeConfigURL, backupDirectory: mergeBackupDir, now: fixedNow.addingTimeInterval(60))
+    let backupFiles2 = (try? FileManager.default.contentsOfDirectory(at: mergeBackupDir, includingPropertiesForKeys: nil)) ?? []
+    let savedBackupData = backupFiles1.first.flatMap { try? Data(contentsOf: $0) }
+    try? FileManager.default.removeItem(at: mergeTempRoot)
+
+    let expectedMergedApps: [PinnedItem] = [
+        .app("com.apple.finder"),
+        .folder(AppFolder(name: "도구", apps: ["com.apple.Terminal", "com.apple.ActivityMonitor"], extraFields: ["fExtra": .string("ok")])),
+        .app("com.apple.Safari"),
+        .app("dev.baton.desktop"),
+        .folder(AppFolder(name: "작업", apps: ["com.dev.one", "com.dev.two"])),
+        .app("com.dev.solo"),
+    ]
+    check("0.6 다중 apps 블록 병합: 첫 apps 자리 순서·폴더 유지 병합, 중복 제거, running/usage/trash 유지, 날짜 1회 백업 후 저장",
+          mergedLoaded.blocks.map(\.type) == [.usage, .apps, .running, .trash]
+          && mergedLoaded.blocks.filter { $0.type == .apps }.count == 1
+          && mergedLoaded.blocks[1].apps == expectedMergedApps
+          && reloadedMerged == mergedLoaded
+          && backupFiles1.count == 1
+          && backupFiles2.count == 1
+          && backupFiles1[0].lastPathComponent.hasPrefix("docklab-config-2026-12-")
+          && savedBackupData == originalMultiData
+          && (diskAfterMergeRaw?["customTop"] as? String) == "keep"
+          && (diskBlocksAfterMerge?[0]["uExtra"] as? Int) == 9
+          && (diskBlocksAfterMerge?[1]["color"] as? Int) == 1
+          && (diskBlocksAfterMerge?[2]["rExtra"] as? Int) == 7
+          && Config().blocks.filter { $0.type == .apps }.count == 1)
 }
 
 check("셸을 거치지 않음", try runCommand(["/bin/echo", "$HOME;", "a b"]) == Data("$HOME; a b\n".utf8))

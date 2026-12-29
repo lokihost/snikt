@@ -294,20 +294,61 @@ struct Config: Codable, Equatable {
         case stacks(([FolderStack]) -> [FolderStack])
     }
 
+    static var defaultBackupDirectory: URL {
+        if let envDir = ProcessInfo.processInfo.environment["DOCKLAB_BACKUP_DIR"], !envDir.isEmpty {
+            return URL(fileURLWithPath: (envDir as NSString).expandingTildeInPath)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appending(path: ".baton/backup")
+    }
+
     private static func writeJSON(_ object: [String: Any], to url: URL) throws {
         let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
     }
 
-    private static func mergeBlocks(_ next: [Block], with rawBlocks: [[String: Any]], previousCount: Int) throws -> [[String: Any]] {
-        let offset = (next.count == previousCount + 1 && rawBlocks.count == previousCount) ? 1 : 0
+    @discardableResult
+    static func backupConfigOnce(_ originalData: Data, in backupDir: URL, now: Date = Date()) throws -> URL {
+        try FileManager.default.createDirectory(at: backupDir, withIntermediateDirectories: true)
+        if let existing = try? FileManager.default.contentsOfDirectory(at: backupDir, includingPropertiesForKeys: nil) {
+            if let match = existing.first(where: {
+                $0.lastPathComponent.hasPrefix("docklab-config-")
+                    && $0.pathExtension == "json"
+                    && (try? Data(contentsOf: $0)) == originalData
+            }) {
+                return match
+            }
+        }
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd-HHmmss"
+        let stamp = fmt.string(from: now)
+        var candidate = backupDir.appendingPathComponent("docklab-config-\(stamp).json")
+        var suffix = 2
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = backupDir.appendingPathComponent("docklab-config-\(stamp)-\(suffix).json")
+            suffix += 1
+        }
+        try originalData.write(to: candidate, options: .atomic)
+        return candidate
+    }
+
+    private static func mergeBlocks(_ next: [Block], with rawBlocks: [[String: Any]]) throws -> [[String: Any]] {
+        var seenRawApps = false
+        let filteredRaw: [[String: Any]] = rawBlocks.filter { dict in
+            if (dict["type"] as? String) == "apps" {
+                if seenRawApps { return false }
+                seenRawApps = true
+            }
+            return true
+        }
+        let offset = (next.count == filteredRaw.count + 1) ? 1 : 0
         return try next.enumerated().map { idx, block in
             let encoded = try JSONEncoder().encode(block)
             var dict = (try JSONSerialization.jsonObject(with: encoded) as? [String: Any]) ?? [:]
             let rawIndex = idx - offset
-            if rawIndex >= 0, rawBlocks.indices.contains(rawIndex) {
-                var existing = rawBlocks[rawIndex]
+            if rawIndex >= 0, filteredRaw.indices.contains(rawIndex) {
+                var existing = filteredRaw[rawIndex]
                 for key in ["type", "title", "apps"] { existing.removeValue(forKey: key) }
                 for (key, value) in dict { existing[key] = value }
                 dict = existing
@@ -317,9 +358,24 @@ struct Config: Codable, Equatable {
     }
 
     /// 파일이 없으면 기본값으로 만든다. 읽을 수 없는 파일은 덮어쓰지 않고 오류를 낸다.
-    static func load(from url: URL) throws -> Config {
+    /// apps 블록이 2개 이상이면 덮어쓰기 전에 원본을 ~/.baton/backup/ 아래에 날짜 붙여 1회 백업한 뒤 첫 apps 자리로 병합 저장한다.
+    static func load(from url: URL, backupDirectory: URL? = nil, now: Date = Date()) throws -> Config {
         if FileManager.default.fileExists(atPath: url.path) {
-            return try JSONDecoder().decode(Config.self, from: Data(contentsOf: url))
+            let data = try Data(contentsOf: url)
+            var decoded = try JSONDecoder().decode(Config.self, from: data)
+            let coalesced = coalesceAppsBlocks(decoded.blocks)
+            if coalesced.didMerge {
+                guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    throw Failure("설정 파일 최상위가 JSON 객체가 아닙니다.")
+                }
+                _ = try backupConfigOnce(data, in: backupDirectory ?? defaultBackupDirectory, now: now)
+                decoded.blocks = coalesced.blocks
+                var raw = object
+                let existingRawBlocks = raw["blocks"] as? [[String: Any]] ?? []
+                raw["blocks"] = try mergeBlocks(coalesced.blocks, with: existingRawBlocks)
+                try writeJSON(raw, to: url)
+            }
+            return decoded
         }
         let defaults = Config()
         let encoded = try JSONEncoder().encode(defaults)
@@ -331,12 +387,14 @@ struct Config: Codable, Equatable {
     /// 저장 직전에 디스크의 설정을 다시 읽어 해석하고, 실패하면 중단한다.
     /// 파일이 중간에 사라졌으면 메모리의 설정(fallback)을 바탕으로 이번에 바꾼 키만 고쳐 쓴다.
     @discardableResult
-    static func update(at url: URL, fallback: Config = Config(), _ patch: Patch) throws -> Config {
+    static func update(at url: URL, fallback: Config = Config(), backupDirectory: URL? = nil, now: Date = Date(), _ patch: Patch) throws -> Config {
         var disk: Config
         var raw: [String: Any]
+        var originalDiskData: Data?
         let existed = FileManager.default.fileExists(atPath: url.path)
         if existed {
             let data = try Data(contentsOf: url)
+            originalDiskData = data
             disk = try JSONDecoder().decode(Config.self, from: data)
             guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 throw Failure("설정 파일 최상위가 JSON 객체가 아닙니다.")
@@ -344,6 +402,7 @@ struct Config: Codable, Equatable {
             raw = object
         } else {
             disk = fallback
+            disk.blocks = coalesceAppsBlocks(disk.blocks).blocks
             let encoded = try JSONEncoder().encode(disk)
             raw = (try JSONSerialization.jsonObject(with: encoded) as? [String: Any]) ?? [:]
         }
@@ -356,11 +415,14 @@ struct Config: Codable, Equatable {
             disk.hiddenProviders = next
             raw["hiddenProviders"] = next
         case .blocks(let transform):
-            let previousCount = disk.blocks.count
-            let next = transform(disk.blocks)
+            let diskHadMultiApps = disk.blocks.filter { $0.type == .apps }.count >= 2
+            let next = coalesceAppsBlocks(transform(disk.blocks)).blocks
             if existed && next == disk.blocks { return disk }
+            if diskHadMultiApps, let originalDiskData {
+                _ = try backupConfigOnce(originalDiskData, in: backupDirectory ?? defaultBackupDirectory, now: now)
+            }
             let existingRawBlocks = raw["blocks"] as? [[String: Any]] ?? []
-            raw["blocks"] = try mergeBlocks(next, with: existingRawBlocks, previousCount: previousCount)
+            raw["blocks"] = try mergeBlocks(next, with: existingRawBlocks)
             disk.blocks = next
         case .appearance(let transform):
             let rawNext = transform(disk.appearance)
@@ -456,19 +518,66 @@ func previewFolderApps(in folder: AppFolder, installed: (String) -> Bool) -> [St
     Array(folder.apps.filter(installed).prefix(4))
 }
 
+/// apps 블록이 2개 이상이면 첫 apps 블록 자리에 순서를 보존해 하나로 합친다(중복 앱 제거, 앱 폴더 유지).
+func coalesceAppsBlocks(_ blocks: [Block]) -> (blocks: [Block], didMerge: Bool) {
+    let appsIndices = blocks.indices.filter { blocks[$0].type == .apps }
+    guard appsIndices.count >= 2, let firstIdx = appsIndices.first else {
+        return (blocks, false)
+    }
+    var seenApps = Set<String>()
+    var mergedItems: [PinnedItem] = []
+    for idx in appsIndices {
+        for item in blocks[idx].apps ?? [] {
+            switch item {
+            case .app(let id):
+                guard !id.isEmpty, seenApps.insert(id).inserted else { continue }
+                mergedItems.append(.app(id))
+            case .folder(var folder):
+                let originalCount = folder.apps.count
+                var uniqueInFolder: [String] = []
+                for id in folder.apps where !id.isEmpty && seenApps.insert(id).inserted {
+                    uniqueInFolder.append(id)
+                }
+                if uniqueInFolder.isEmpty { continue }
+                if uniqueInFolder.count < originalCount {
+                    folder.apps = uniqueInFolder
+                    if let resolved = dissolvedFolderItem(folder) {
+                        mergedItems.append(resolved)
+                    }
+                } else {
+                    mergedItems.append(.folder(folder))
+                }
+            }
+        }
+    }
+    var result: [Block] = []
+    for (idx, block) in blocks.enumerated() {
+        if idx == firstIdx {
+            var mergedBlock = block
+            mergedBlock.title = nil
+            mergedBlock.apps = mergedItems
+            result.append(mergedBlock)
+        } else if block.type != .apps {
+            result.append(block)
+        }
+    }
+    return (result, true)
+}
+
 /// 설정 순서대로 그릴 블록. 빈 블록은 뺀다(끌기 중에는 빈 apps 블록을 유지할 수 있다).
-/// running 은 폴더 안 앱을 포함해 어느 apps 블록에도 없는 앱만 담고, running·usage·trash 는 처음 것만 쓴다.
+/// 고정 앱(apps)은 항상 단일 판으로 합쳐 그리며, running 은 폴더 안 앱을 포함해 고정되지 않은 앱만 담고 running·usage·trash 는 처음 것만 쓴다.
 /// 그릴 것이 없거나 needsUsage 면 안내를 보일 usage 를 붙이고, trash 는 설정에 없어도 항상 맨 끝에 붙인다.
 func blocksToShow(_ blocks: [Block], running: [String], installed: (String) -> Bool,
                   needsUsage: Bool = false, includeEmptyApps: Bool = false) -> [ShownBlock] {
+    let normalized = coalesceAppsBlocks(blocks).blocks
     let live = Set(running)
-    let pinned = allPinnedAppIDs(in: blocks)
+    let pinned = allPinnedAppIDs(in: normalized)
     func entries(_ ids: [String]) -> [AppEntry] {
         var seen = Set<String>()
         return ids.filter { seen.insert($0).inserted }.map { AppEntry(id: $0, running: live.contains($0)) }
     }
     var shown: [ShownBlock] = []
-    for (index, block) in blocks.enumerated() {
+    for (index, block) in normalized.enumerated() {
         switch block.type {
         case .apps:
             var seenInBlock = Set<String>()
@@ -730,16 +839,22 @@ func resolvePinnedTargetIndex(_ target: PinnedTarget, in items: [PinnedItem]) ->
     }
 }
 
-/// 고정 항목(앱 또는 폴더)을 지정한 apps 블록의 특정 항목 앞(nil 이면 끝)으로 옮긴다.
+/// 고정 항목(앱 또는 폴더)을 단일 apps 블록의 특정 항목 앞(nil 이면 끝)으로 옮긴다(두 번째 apps 블록을 만들지 않는다).
 func movePinnedItem(_ source: PinnedTarget, in blocks: [Block], fromBlock sourceBlock: Int? = nil, toBlock targetBlock: Int, before beforeTarget: PinnedTarget? = nil) -> [Block] {
-    guard blocks.indices.contains(targetBlock), blocks[targetBlock].type == .apps else { return blocks }
+    let base = coalesceAppsBlocks(blocks).blocks
+    guard let appsIdx = base.firstIndex(where: { $0.type == .apps }) else {
+        if case .app(let id) = source, canPinApp(id) {
+            return [Block(type: .apps, apps: [.app(id)])] + base
+        }
+        return base
+    }
     switch source {
     case .app(let id):
-        guard canPinApp(id) else { return blocks }
-        if beforeTarget == .app(id), (blocks[targetBlock].apps ?? []).contains(.app(id)) { return blocks }
+        guard canPinApp(id) else { return base }
+        if beforeTarget == .app(id), (base[appsIdx].apps ?? []).contains(.app(id)) { return base }
         var effectiveBefore = beforeTarget
         if let beforeTarget, case .folder = beforeTarget,
-           let targetItems = blocks[targetBlock].apps,
+           let targetItems = base[appsIdx].apps,
            let beforeIdx = resolvePinnedTargetIndex(beforeTarget, in: targetItems),
            case .folder(let targetFolder) = targetItems[beforeIdx],
            targetFolder.apps.contains(id) {
@@ -757,117 +872,104 @@ func movePinnedItem(_ source: PinnedTarget, in blocks: [Block], fromBlock source
                 effectiveBefore = nil
             }
         }
-        var next = removeAppEverywhere(id, from: blocks)
-        var items = next[targetBlock].apps ?? []
+        var next = removeAppEverywhere(id, from: base)
+        var items = next[appsIdx].apps ?? []
         let insertAt = effectiveBefore.flatMap { resolvePinnedTargetIndex($0, in: items) } ?? items.count
         items.insert(.app(id), at: insertAt)
-        next[targetBlock].apps = items
+        next[appsIdx].apps = items
         return next
     case .folder(let srcIdx, let firstAppID):
-        let resolvedSrcBlock: Int? = if let sourceBlock {
-            (blocks.indices.contains(sourceBlock)
-             && blocks[sourceBlock].type == .apps
-             && resolvePinnedTargetIndex(.folder(index: srcIdx, firstAppID: firstAppID), in: blocks[sourceBlock].apps ?? []) != nil)
-                ? sourceBlock : nil
-        } else {
-            blocks.indices.first(where: { b in
-                blocks[b].type == .apps && resolvePinnedTargetIndex(.folder(index: srcIdx, firstAppID: firstAppID), in: blocks[b].apps ?? []) != nil
-            })
+        guard let resolvedSrc = resolvePinnedTargetIndex(.folder(index: srcIdx, firstAppID: firstAppID), in: base[appsIdx].apps ?? []),
+              case .folder(let folder) = base[appsIdx].apps?[resolvedSrc] else {
+            return base
         }
-        guard let srcBlock = resolvedSrcBlock,
-        let resolvedSrc = resolvePinnedTargetIndex(.folder(index: srcIdx, firstAppID: firstAppID), in: blocks[srcBlock].apps ?? []),
-        case .folder(let folder) = blocks[srcBlock].apps?[resolvedSrc] else {
-            return blocks
+        if let beforeTarget,
+           resolvePinnedTargetIndex(beforeTarget, in: base[appsIdx].apps ?? []) == resolvedSrc {
+            return base
         }
-        if srcBlock == targetBlock,
-           let beforeTarget,
-           resolvePinnedTargetIndex(beforeTarget, in: blocks[targetBlock].apps ?? []) == resolvedSrc {
-            return blocks
-        }
-        var next = blocks
-        next[srcBlock].apps?.remove(at: resolvedSrc)
-        var items = next[targetBlock].apps ?? []
+        var next = base
+        next[appsIdx].apps?.remove(at: resolvedSrc)
+        var items = next[appsIdx].apps ?? []
         let insertAt = beforeTarget.flatMap { resolvePinnedTargetIndex($0, in: items) } ?? items.count
         items.insert(.folder(folder), at: insertAt)
-        next[targetBlock].apps = items
+        next[appsIdx].apps = items
         return next
     }
 }
 
-/// 고정 앱을 지정한 apps 블록의 특정 앱 앞(nil 이면 끝)으로 옮기거나 새로 고정한다. 중복은 만들지 않는다.
+/// 고정 앱을 단일 apps 블록의 특정 앱 앞(nil 이면 끝)으로 옮기거나 새로 고정한다. 중복과 두 번째 apps 블록은 만들지 않는다.
 func movePinnedApp(_ id: String, in blocks: [Block], toBlock targetBlock: Int, before beforeAppID: String? = nil) -> [Block] {
     movePinnedItem(.app(id), in: blocks, toBlock: targetBlock, before: beforeAppID.map(PinnedTarget.app))
 }
 
-/// 앱을 고정한다. 이미 어느 apps 블록(또는 폴더 안)에 있으면 중복 추가하지 않고, 위치가 지정된 경우에만 옮긴다.
+/// 앱을 고정한다. 이미 고정돼 있으면 중복 추가하지 않고, 위치가 지정된 경우에만 단일 apps 블록 안에서 옮긴다.
 func pinApp(_ id: String, into blocks: [Block], blockIndex: Int? = nil, before beforeAppID: String? = nil) -> [Block] {
     pinAppToTarget(id, into: blocks, blockIndex: blockIndex, before: beforeAppID.map(PinnedTarget.app))
 }
 
 func pinAppToTarget(_ id: String, into blocks: [Block], blockIndex: Int? = nil, before beforeTarget: PinnedTarget? = nil) -> [Block] {
-    guard canPinApp(id) else { return blocks }
-    let alreadyPinned = allPinnedAppIDs(in: blocks).contains(id)
-    if alreadyPinned {
-        guard let target = blockIndex else { return blocks }
-        return movePinnedItem(.app(id), in: blocks, toBlock: target, before: beforeTarget)
+    let base = coalesceAppsBlocks(blocks).blocks
+    guard canPinApp(id) else { return base }
+    let alreadyPinned = allPinnedAppIDs(in: base).contains(id)
+    if let firstApps = base.firstIndex(where: { $0.type == .apps }) {
+        if alreadyPinned {
+            guard blockIndex != nil || beforeTarget != nil else { return base }
+        }
+        return movePinnedItem(.app(id), in: base, toBlock: firstApps, before: beforeTarget)
     }
-    if let target = blockIndex, blocks.indices.contains(target), blocks[target].type == .apps {
-        return movePinnedItem(.app(id), in: blocks, toBlock: target, before: beforeTarget)
-    }
-    if let firstApps = blocks.firstIndex(where: { $0.type == .apps }) {
-        return movePinnedItem(.app(id), in: blocks, toBlock: firstApps, before: beforeTarget)
-    }
-    return [Block(type: .apps, apps: [.app(id)])] + blocks
+    return [Block(type: .apps, apps: [.app(id)])] + base
 }
 
 /// 고정 앱을 해제한다(폴더 안에 있으면 폴더에서 빼고 1개 남으면 폴더를 풀며 0개면 폴더를 없앤다). Finder 는 삭제하지 않는다.
 func removePinnedApp(_ id: String, from blocks: [Block]) -> [Block] {
-    guard canRemovePinnedApp(id) else { return blocks }
-    return removeAppEverywhere(id, from: blocks)
+    let base = coalesceAppsBlocks(blocks).blocks
+    guard canRemovePinnedApp(id) else { return base }
+    return removeAppEverywhere(id, from: base)
 }
 
 /// 앱을 다른 아이콘이나 폴더 "위"에 놓아 새 폴더를 만들거나 기존 폴더에 넣는다.
-/// 바깥이나 다른 폴더에 있던 같은 앱은 빠져서 고정 목록 전체에 한 번만 남는다.
+/// 바깥이나 다른 폴더에 있던 같은 앱은 빠져서 단일 고정 목록에 한 번만 남는다.
 func putAppInFolder(_ id: String, into blocks: [Block], blockIndex: Int, target: PinnedTarget) -> [Block] {
-    guard canPutAppInFolder(id), blocks.indices.contains(blockIndex), blocks[blockIndex].type == .apps else { return blocks }
+    let base = coalesceAppsBlocks(blocks).blocks
+    guard canPutAppInFolder(id), let appsIdx = base.firstIndex(where: { $0.type == .apps }) else { return base }
     switch target {
     case .app(let targetAppID):
-        guard targetAppID != id, canPutAppInFolder(targetAppID) else { return blocks }
-        guard (blocks[blockIndex].apps ?? []).contains(.app(targetAppID)) else { return blocks }
-        var next = removeAppEverywhere(id, from: blocks)
-        guard var items = next[blockIndex].apps,
-              let idx = items.firstIndex(of: .app(targetAppID)) else { return blocks }
+        guard targetAppID != id, canPutAppInFolder(targetAppID) else { return base }
+        guard (base[appsIdx].apps ?? []).contains(.app(targetAppID)) else { return base }
+        var next = removeAppEverywhere(id, from: base)
+        guard var items = next[appsIdx].apps,
+              let idx = items.firstIndex(of: .app(targetAppID)) else { return base }
         items[idx] = .folder(AppFolder(name: AppFolder.defaultName, apps: [targetAppID, id]))
-        next[blockIndex].apps = items
+        next[appsIdx].apps = items
         return next
     case .folder(let folderIdx, let firstAppID):
-        guard let initialItems = blocks[blockIndex].apps,
+        guard let initialItems = base[appsIdx].apps,
               let origIdx = resolvePinnedTargetIndex(.folder(index: folderIdx, firstAppID: firstAppID), in: initialItems),
-              case .folder(let origFolder) = initialItems[origIdx] else { return blocks }
-        if origFolder.apps.contains(id) { return blocks }
+              case .folder(let origFolder) = initialItems[origIdx] else { return base }
+        if origFolder.apps.contains(id) { return base }
         let anchorAppID = origFolder.apps.first
-        var next = removeAppEverywhere(id, from: blocks)
-        guard var items = next[blockIndex].apps,
+        var next = removeAppEverywhere(id, from: base)
+        guard var items = next[appsIdx].apps,
               let newIdx = resolvePinnedTargetIndex(.folder(index: min(origIdx, max(0, items.count - 1)), firstAppID: anchorAppID), in: items),
-              case .folder(var targetFolder) = items[newIdx] else { return blocks }
+              case .folder(var targetFolder) = items[newIdx] else { return base }
         targetFolder.apps.append(id)
         items[newIdx] = .folder(targetFolder)
-        next[blockIndex].apps = items
+        next[appsIdx].apps = items
         return next
     }
 }
 
-/// 오른쪽 클릭 "새 폴더에 넣기": 선택한 앱 자리(없으면 첫 apps 블록 끝)에 새 폴더를 만든다.
+/// 오른쪽 클릭 "새 폴더에 넣기": 선택한 앱 자리(없으면 단일 apps 블록 끝)에 새 폴더를 만든다(두 번째 apps 블록을 만들지 않는다).
 func createNewFolder(with appID: String, in blocks: [Block]) -> [Block] {
-    guard canPutAppInFolder(appID) else { return blocks }
-    for b in blocks.indices where blocks[b].type == .apps {
-        if let idx = (blocks[b].apps ?? []).firstIndex(of: .app(appID)) {
-            var next = blocks
-            next[b].apps?[idx] = .folder(AppFolder(name: AppFolder.defaultName, apps: [appID]))
-            return next
-        }
+    let base = coalesceAppsBlocks(blocks).blocks
+    guard canPutAppInFolder(appID) else { return base }
+    if let b = base.firstIndex(where: { $0.type == .apps }),
+       let idx = (base[b].apps ?? []).firstIndex(of: .app(appID)) {
+        var next = base
+        next[b].apps?[idx] = .folder(AppFolder(name: AppFolder.defaultName, apps: [appID]))
+        return next
     }
-    var next = removeAppEverywhere(appID, from: blocks)
+    var next = removeAppEverywhere(appID, from: base)
     let folderItem = PinnedItem.folder(AppFolder(name: AppFolder.defaultName, apps: [appID]))
     if let firstApps = next.firstIndex(where: { $0.type == .apps }) {
         var items = next[firstApps].apps ?? []
@@ -880,10 +982,10 @@ func createNewFolder(with appID: String, in blocks: [Block]) -> [Block] {
 
 /// 폴더 안 앱을 바깥(폴더 바로 뒤)으로 빼고, 남은 앱이 1개면 폴더를 풀고 0개면 폴더를 없앤다.
 func extractAppFromFolder(_ appID: String, in blocks: [Block]) -> [Block] {
-    guard canPinApp(appID) else { return blocks }
-    var next = blocks
-    for b in next.indices where next[b].type == .apps {
-        guard var items = next[b].apps else { continue }
+    let base = coalesceAppsBlocks(blocks).blocks
+    guard canPinApp(appID) else { return base }
+    var next = base
+    if let b = next.firstIndex(where: { $0.type == .apps }), var items = next[b].apps {
         for idx in items.indices {
             guard case .folder(var folder) = items[idx], folder.apps.contains(appID) else { continue }
             folder.apps.removeAll { $0 == appID }
@@ -897,37 +999,39 @@ func extractAppFromFolder(_ appID: String, in blocks: [Block]) -> [Block] {
             return next
         }
     }
-    return blocks
+    return base
 }
 
 /// 폴더 안 앱들의 순서를 바꾼다.
 func reorderAppInFolder(_ appID: String, before beforeAppID: String?, in blocks: [Block], blockIndex: Int, target: PinnedTarget) -> [Block] {
-    guard blocks.indices.contains(blockIndex), blocks[blockIndex].type == .apps,
-          var items = blocks[blockIndex].apps,
+    let base = coalesceAppsBlocks(blocks).blocks
+    guard let appsIdx = base.firstIndex(where: { $0.type == .apps }),
+          var items = base[appsIdx].apps,
           let idx = resolvePinnedTargetIndex(target, in: items),
           case .folder(var folder) = items[idx],
-          folder.apps.contains(appID) else { return blocks }
-    if beforeAppID == appID { return blocks }
+          folder.apps.contains(appID) else { return base }
+    if beforeAppID == appID { return base }
     folder.apps.removeAll { $0 == appID }
     let insertAt = beforeAppID.flatMap { folder.apps.firstIndex(of: $0) } ?? folder.apps.count
     folder.apps.insert(appID, at: insertAt)
     items[idx] = .folder(folder)
-    var next = blocks
-    next[blockIndex].apps = items
+    var next = base
+    next[appsIdx].apps = items
     return next
 }
 
 /// 폴더 이름을 바꾼다(빈 문자열이면 기본값 "폴더"). 모르는 키(extraFields)와 앱 목록은 그대로 지킨다.
 func renameFolder(to newName: String, in blocks: [Block], blockIndex: Int, target: PinnedTarget) -> [Block] {
-    guard blocks.indices.contains(blockIndex), blocks[blockIndex].type == .apps,
-          var items = blocks[blockIndex].apps,
+    let base = coalesceAppsBlocks(blocks).blocks
+    guard let appsIdx = base.firstIndex(where: { $0.type == .apps }),
+          var items = base[appsIdx].apps,
           let idx = resolvePinnedTargetIndex(target, in: items),
-          case .folder(var folder) = items[idx] else { return blocks }
+          case .folder(var folder) = items[idx] else { return base }
     let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
     folder.name = trimmed.isEmpty ? AppFolder.defaultName : trimmed
     items[idx] = .folder(folder)
-    var next = blocks
-    next[blockIndex].apps = items
+    var next = base
+    next[appsIdx].apps = items
     return next
 }
 
