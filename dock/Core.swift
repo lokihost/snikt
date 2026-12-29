@@ -1987,8 +1987,11 @@ func uniformHorizontalPlateHeight(forIconSize iconSize: CGFloat) -> CGFloat {
     iconSize + 2 + 5 + 2 + resourceSlotHeight(forIconSize: iconSize) + 12
 }
 
+let resourceMinSampleInterval: TimeInterval = 1.5
+let resourceFollowUpDelay: TimeInterval = 1.6
+
 /// 직전 수집에서 최소 간격(기본 1.5초)이 안 지났으면 중복 수집을 건너뛴다(앱 전환 시 CPU 튐 방지).
-func shouldSkipResourceSample(now: TimeInterval, lastSample: TimeInterval?, minInterval: TimeInterval = 1.5) -> Bool {
+func shouldSkipResourceSample(now: TimeInterval, lastSample: TimeInterval?, minInterval: TimeInterval = resourceMinSampleInterval) -> Bool {
     guard let lastSample else { return false }
     return (now - lastSample) < minInterval
 }
