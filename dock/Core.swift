@@ -136,6 +136,15 @@ enum DockPosition: String, Codable, CaseIterable, Equatable, Sendable {
     case bottom, top, left, right
 
     var isVertical: Bool { self == .left || self == .right }
+
+    var label: String {
+        switch self {
+        case .bottom: "아래쪽"
+        case .top: "위쪽"
+        case .left: "왼쪽"
+        case .right: "오른쪽"
+        }
+    }
 }
 
 enum DockHideMode: String, Codable, CaseIterable, Equatable, Sendable {
@@ -2620,6 +2629,14 @@ enum ResourceStyle: String, Codable, CaseIterable, Equatable, Sendable {
 
     static let defaultStyle: ResourceStyle = .number
 
+    var label: String {
+        switch self {
+        case .number: "한 줄 숫자"
+        case .gauge: "미니 게이지"
+        case .hybrid: "게이지 + 호버 숫자"
+        }
+    }
+
     static func parse(_ raw: String?) -> ResourceStyle? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !trimmed.isEmpty else { return nil }
@@ -2627,8 +2644,24 @@ enum ResourceStyle: String, Codable, CaseIterable, Equatable, Sendable {
     }
 }
 
+let resourceStyleDefaultsKey = "resourceStyle"
+
 func resolveResourceStyle(envValue: String?, defaultsValue: String?) -> ResourceStyle {
     ResourceStyle.parse(envValue) ?? ResourceStyle.parse(defaultsValue) ?? .defaultStyle
+}
+
+func readPersistedResourceStyle(
+    defaults: UserDefaults,
+    env: [String: String] = ProcessInfo.processInfo.environment
+) -> ResourceStyle {
+    resolveResourceStyle(
+        envValue: env["DOCKLAB_RESOURCE_STYLE"],
+        defaultsValue: defaults.string(forKey: resourceStyleDefaultsKey)
+    )
+}
+
+func savePersistedResourceStyle(_ style: ResourceStyle, defaults: UserDefaults) {
+    defaults.set(style.rawValue, forKey: resourceStyleDefaultsKey)
 }
 
 struct AppResourceUsage: Equatable, Sendable {
@@ -4534,5 +4567,85 @@ func formatClockWidget(
     return ClockWidgetDisplay(
         timeText: timeFmt.string(from: now),
         dateText: dateFmt.string(from: now)
+    )
+}
+
+// MARK: 설정 창 상태 스냅샷 (우클릭 메뉴와 표시·안전 조건 일치)
+
+struct SettingsProviderRow: Equatable, Sendable {
+    let id: String
+    let label: String
+    let isVisible: Bool
+}
+
+/// 발견된 공급자와 hiddenProviders 에만 적힌 공급자를 합쳐 설정 창의 공급자 토글 행을 만든다.
+func settingsProviderRows(discovered: [Provider], hidden: [String]) -> [SettingsProviderRow] {
+    let hiddenSet = Set(hidden)
+    var seen: Set<String> = []
+    var rows: [SettingsProviderRow] = []
+    for p in discovered where seen.insert(p.provider).inserted {
+        rows.append(SettingsProviderRow(id: p.provider, label: p.label, isVisible: !hiddenSet.contains(p.provider)))
+    }
+    for rawID in hidden where seen.insert(rawID).inserted {
+        rows.append(SettingsProviderRow(id: rawID, label: rawID, isVisible: false))
+    }
+    return rows
+}
+
+struct SettingsWindowSnapshot: Equatable, Sendable {
+    let configError: String?
+    let isConfigEditable: Bool
+    let iconSize: Int
+    let transparencyPercent: Int
+    let position: DockPosition
+    let hideMode: DockHideMode
+    let magnification: Bool
+    let resourceStyle: ResourceStyle
+    let isResourceStyleEditable: Bool
+    let startAtLoginTitle: String
+    let startAtLoginChecked: Bool
+    let startAtLoginEnabled: Bool
+    let replaceSystemDockChecked: Bool
+    let replaceSystemDockEnabled: Bool
+    let widgets: [WidgetItem]
+    let stacks: [FolderStack]
+    let providerRows: [SettingsProviderRow]
+}
+
+func buildSettingsWindowSnapshot(
+    config: Config,
+    configError: String?,
+    resourceStyle: ResourceStyle,
+    resourceStyleOverriddenByEnv: Bool,
+    canManageStartAtLogin: Bool,
+    startAtLoginStatus: StartAtLoginStatus,
+    startAtLoginLastError: String?,
+    discoveredProviders: [Provider]
+) -> SettingsWindowSnapshot {
+    let editable = (configError == nil)
+    let login = startAtLoginMenuDisplay(
+        canManage: canManageStartAtLogin,
+        status: startAtLoginStatus,
+        lastError: startAtLoginLastError,
+        configError: configError
+    )
+    return SettingsWindowSnapshot(
+        configError: configError,
+        isConfigEditable: editable,
+        iconSize: Int(config.appearance.iconSize.rounded()),
+        transparencyPercent: Int(Appearance.transparencyPercent(fromOpacity: config.appearance.opacity).rounded()),
+        position: config.appearance.position,
+        hideMode: config.appearance.hideMode,
+        magnification: config.appearance.magnification,
+        resourceStyle: resourceStyle,
+        isResourceStyleEditable: !resourceStyleOverriddenByEnv,
+        startAtLoginTitle: login.title,
+        startAtLoginChecked: login.checked,
+        startAtLoginEnabled: login.enabled,
+        replaceSystemDockChecked: config.replaceSystemDock,
+        replaceSystemDockEnabled: editable,
+        widgets: normalizeWidgetItems(config.widgets),
+        stacks: config.stacks,
+        providerRows: settingsProviderRows(discovered: discoveredProviders, hidden: config.hiddenProviders)
     )
 }

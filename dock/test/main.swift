@@ -2318,6 +2318,96 @@ do {
           && mainSrc.contains("stopBatteryWidgetController()")
           && mainSrc.contains("stopCalendarWidgetController()")
           && mainSrc.contains("stopClockWidgetController()"))
+
+    // 12. 설정 창 스냅샷: 우클릭 메뉴와 표시·안전 조건 일치 및 깨진 설정 파일 덮어쓰기 차단
+    var sampleCfg = Config()
+    sampleCfg.appearance = Appearance(iconSize: 56, opacity: 0.65, position: .left, hideMode: .smart, magnification: true)
+    sampleCfg.replaceSystemDock = true
+    sampleCfg.hiddenProviders = ["codex", "legacy-hidden"]
+    sampleCfg.stacks = [FolderStack(path: "~/Downloads", sortBy: .dateAdded, viewMode: .list)]
+    sampleCfg.widgets = [WidgetItem(type: .clock, enabled: true), WidgetItem(type: .battery, enabled: false)]
+    let discovered = [
+        Provider(provider: "claude", label: "Claude", available: true, session: nil, weekly: nil, tokens: nil),
+        Provider(provider: "codex", label: "Codex", available: true, session: nil, weekly: nil, tokens: nil),
+        Provider(provider: "cursor", label: "Grok", available: true, session: nil, weekly: nil, tokens: nil),
+    ]
+    let menuLogin = startAtLoginMenuDisplay(canManage: true, status: .enabled, lastError: nil, configError: nil)
+    let snapNormal = buildSettingsWindowSnapshot(
+        config: sampleCfg,
+        configError: nil,
+        resourceStyle: .hybrid,
+        resourceStyleOverriddenByEnv: false,
+        canManageStartAtLogin: true,
+        startAtLoginStatus: .enabled,
+        startAtLoginLastError: nil,
+        discoveredProviders: discovered
+    )
+    check("0.9 설정 창: 우클릭 메뉴와 표시값·에이전트 합집합·위젯 순서 1:1 일치",
+          snapNormal.isConfigEditable
+          && snapNormal.iconSize == 56
+          && snapNormal.transparencyPercent == 35
+          && snapNormal.position == .left
+          && snapNormal.hideMode == .smart
+          && snapNormal.magnification == true
+          && snapNormal.resourceStyle == .hybrid
+          && snapNormal.isResourceStyleEditable
+          && snapNormal.startAtLoginTitle == menuLogin.title
+          && snapNormal.startAtLoginChecked == menuLogin.checked
+          && snapNormal.startAtLoginEnabled == menuLogin.enabled
+          && snapNormal.replaceSystemDockChecked == true
+          && snapNormal.replaceSystemDockEnabled == true
+          && snapNormal.widgets.map(\.type) == [.clock, .battery, .music, .calendar]
+          && snapNormal.widgets.map(\.enabled) == [true, false, false, false]
+          && snapNormal.stacks == sampleCfg.stacks
+          && snapNormal.providerRows == [
+              SettingsProviderRow(id: "claude", label: "Claude", isVisible: true),
+              SettingsProviderRow(id: "codex", label: "Codex", isVisible: false),
+              SettingsProviderRow(id: "cursor", label: "Grok", isVisible: true),
+              SettingsProviderRow(id: "legacy-hidden", label: "legacy-hidden", isVisible: false),
+          ])
+
+    let snapBroken = buildSettingsWindowSnapshot(
+        config: sampleCfg,
+        configError: "JSON 문법 오류",
+        resourceStyle: .number,
+        resourceStyleOverriddenByEnv: true,
+        canManageStartAtLogin: false,
+        startAtLoginStatus: .enabled,
+        startAtLoginLastError: nil,
+        discoveredProviders: []
+    )
+    check("0.9 설정 창: 깨진 설정 파일 시 편집 잠금 및 비설치본 자동 시작 안전 조건 보존",
+          !snapBroken.isConfigEditable
+          && !snapBroken.isResourceStyleEditable
+          && !snapBroken.replaceSystemDockEnabled
+          && !snapBroken.startAtLoginEnabled
+          && !snapBroken.startAtLoginChecked
+          && snapBroken.startAtLoginTitle.contains("/Applications"))
+
+    // 13. 리소스 표시 방식(defaults resourceStyle) 격리 저장·조회 (실제 defaults 미변경)
+    let resSuiteName = "lab.docklab.test.resourceStyle.\(UUID().uuidString)"
+    let resDefaults = UserDefaults(suiteName: resSuiteName)!
+    defer { resDefaults.removePersistentDomain(forName: resSuiteName) }
+    let defaultRes = readPersistedResourceStyle(defaults: resDefaults, env: [:])
+    savePersistedResourceStyle(.gauge, defaults: resDefaults)
+    let savedGauge = readPersistedResourceStyle(defaults: resDefaults, env: [:])
+    let envOverridden = readPersistedResourceStyle(defaults: resDefaults, env: ["DOCKLAB_RESOURCE_STYLE": "hybrid"])
+    check("0.9 설정 창: resourceStyle 격리 defaults 저장·재조회 및 환경변수 우선순위",
+          defaultRes == .number && savedGauge == .gauge && envOverridden == .hybrid)
+
+    // 14. VERSION 0.9 및 README 갱신 확인
+    let dockDirURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let versionText = (try? String(contentsOf: dockDirURL.appending(path: "VERSION"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let readmeText = (try? String(contentsOf: dockDirURL.appending(path: "README.md"), encoding: .utf8)) ?? ""
+    check("0.9 버전·문서: VERSION=0.9 및 README 예전 제한 문구 제거·새 기능 반영",
+          versionText == "0.9"
+          && !readmeText.contains("별도 설정 창은 없습니다")
+          && !readmeText.contains("회사 로고 파일은 저장소에 없습니다")
+          && readmeText.contains("설정…")
+          && readmeText.contains("\"widgets\"")
+          && readmeText.contains("totalPercentUsed"))
 } catch {
     check("0.9 위젯 검사 블록", false)
 }

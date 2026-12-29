@@ -923,6 +923,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     weak var liveClockTimeLabel: NSTextField?
     weak var liveClockDateLabel: NSTextField?
     var liveClockSize: WidgetDisplaySize = .compact
+    var settingsWindowController: SettingsWindowController?
     var isBarAutoHidden = false
     var autoHideTransitionToken = 0
     var visibleBarFrame: NSRect = .zero
@@ -1141,6 +1142,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let center = NSPoint(x: rect.midX, y: rect.midY)
         handlePointerMoved(at: center)
         showNameBalloon(for: btn)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -1742,6 +1747,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             refreshStacksPlate()
             positionAuxiliaryPlates()
             layoutBar()
+            refreshSettingsWindowIfOpen()
         } catch {
             reportError("폴더 스택 저장 실패", error)
         }
@@ -2106,6 +2112,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 setStartAtLoginError(error.localizedDescription)
             }
         }
+        refreshSettingsWindowIfOpen()
     }
 
     @objc func toggleStartAtLogin() {
@@ -2134,6 +2141,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         } catch {
             setStartAtLoginError(error.localizedDescription)
         }
+        refreshSettingsWindowIfOpen()
     }
 
     // MARK: 다운로드 폴더 진행 표시
@@ -4617,6 +4625,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                     self.usageError = error.localizedDescription
                 }
                 self.showUsage()
+                self.refreshSettingsWindowIfOpen()
             }
         }
     }
@@ -4891,6 +4900,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     @objc func toggleProvider(_ sender: NSMenuItem) {
         guard configError == nil, let id = sender.representedObject as? String else { return }
         let shouldHide = !config.hiddenProviders.contains(id)
+        setProviderHidden(id: id, shouldHide: shouldHide)
+    }
+
+    func setProviderHidden(id: String, shouldHide: Bool) {
+        guard configError == nil else { return }
         do {
             let updated = try Config.update(at: configURL, fallback: config, .hiddenProviders {
                 settingHiddenProvider(id, hidden: shouldHide, in: $0)
@@ -4899,9 +4913,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             lastError = nil
         } catch {
             reportError("설정 저장 실패", error)
+            refreshSettingsWindowIfOpen()
             return
         }
         showUsage()
+        refreshSettingsWindowIfOpen()
     }
 
     @objc func toggleReplaceSystemDock() {
@@ -4943,6 +4959,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             }
         }
         layoutBar()
+        refreshSettingsWindowIfOpen()
     }
 
     func transitionBarPosition(from oldPosition: DockPosition, to newPosition: DockPosition, rebuild: @escaping @MainActor () -> Void) {
@@ -5019,6 +5036,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             }
             reportError("설정 저장 실패", error)
         }
+        refreshSettingsWindowIfOpen()
     }
 
     @objc func changePosition(_ sender: NSMenuItem) {
@@ -5159,6 +5177,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 reportError("설정 다시 읽기 실패", error)
             }
         }
+        refreshSettingsWindowIfOpen()
     }
 
     @objc func reloadConfig() {
@@ -5527,6 +5546,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         replaceItem.isEnabled = configError == nil
         targetMenu.addItem(replaceItem)
         targetMenu.addItem(.separator())
+        let settingsItem = NSMenuItem(title: "설정…", action: #selector(openSettingsWindow), keyEquivalent: ",")
+        settingsItem.target = self
+        targetMenu.addItem(settingsItem)
         for (title, action) in [("사용량 지금 갱신", #selector(refreshUsage)), ("설정 파일 열기", #selector(openConfig)),
                                 ("설정 다시 읽기", #selector(reloadConfig)), ("DockLab 종료", #selector(quit))] {
             targetMenu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
@@ -6451,6 +6473,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             config.widgets = snapshot.widgets
             reportError("위젯 설정 저장 실패", error)
         }
+        refreshSettingsWindowIfOpen()
     }
 
     @objc func toggleWidgetFromMenu(_ sender: NSMenuItem) {
@@ -6469,6 +6492,630 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         guard let raw = sender.representedObject as? String,
               let kind = WidgetKind(rawValue: raw) else { return }
         commitWidgets { movingWidget(kind, by: 1, in: $0) }
+    }
+
+    // MARK: 설정 창 연동 (우클릭 메뉴와 동일 저장소·적용 경로)
+
+    func makeSettingsSnapshot() -> SettingsWindowSnapshot {
+        let envOverride = ResourceStyle.parse(ProcessInfo.processInfo.environment["DOCKLAB_RESOURCE_STYLE"]) != nil
+        return buildSettingsWindowSnapshot(
+            config: config,
+            configError: configError,
+            resourceStyle: resourceStyle,
+            resourceStyleOverriddenByEnv: envOverride,
+            canManageStartAtLogin: canManageCurrentStartAtLogin,
+            startAtLoginStatus: currentStartAtLoginStatus(),
+            startAtLoginLastError: startAtLoginLastError,
+            discoveredProviders: providers
+        )
+    }
+
+    @objc func openSettingsWindow() {
+        if settingsWindowController == nil {
+            settingsWindowController = SettingsWindowController(delegate: self)
+        }
+        settingsWindowController?.show()
+    }
+
+    func refreshSettingsWindowIfOpen() {
+        guard let ctrl = settingsWindowController, ctrl.window.isVisible else { return }
+        ctrl.refreshControls()
+    }
+
+    func applyPositionFromSettings(_ nextPos: DockPosition) {
+        guard configError == nil, nextPos != config.appearance.position else { return }
+        let snapshot = config
+        commitAppearance({ var a = $0; a.position = nextPos; return a }, fallback: snapshot)
+    }
+
+    func applyHideModeFromSettings(_ nextMode: DockHideMode) {
+        guard configError == nil, nextMode != config.appearance.hideMode else { return }
+        let snapshot = config
+        config.appearance.hideMode = nextMode
+        commitAppearance({ var a = $0; a.hideMode = nextMode; return a }, fallback: snapshot)
+        syncSmartHideTimer()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.evaluateAutoHide(at: self.currentPointerLocation())
+        }
+    }
+
+    func applyResourceStyleFromSettings(_ nextStyle: ResourceStyle) {
+        let envOverride = ResourceStyle.parse(ProcessInfo.processInfo.environment["DOCKLAB_RESOURCE_STYLE"]) != nil
+        guard !envOverride, nextStyle != resourceStyle else {
+            refreshSettingsWindowIfOpen()
+            return
+        }
+        let isolatedSupport = !(ProcessInfo.processInfo.environment["DOCKLAB_SUPPORT_DIR"] ?? "").isEmpty
+        if !isolatedSupport {
+            savePersistedResourceStyle(nextStyle, defaults: .standard)
+            let domain = "lab.docklab" as CFString
+            CFPreferencesSetAppValue(resourceStyleDefaultsKey as CFString, nextStyle.rawValue as CFString, domain)
+            CFPreferencesAppSynchronize(domain)
+        }
+        resourceStyle = nextStyle
+        bar.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        recentPlate = nil
+        recentSignature = []
+        minimizedPlate = nil
+        minimizedSignature = []
+        stacksPlate = nil
+        renderedStacks = []
+        widgetPlates = []
+        widgetPagerView = nil
+        renderedWidgetPlanSignature = ""
+        shown = []
+        refreshApps()
+        showUsage()
+        applyOpacity()
+        syncWidgetControllers()
+        layoutBar()
+        refreshSettingsWindowIfOpen()
+    }
+}
+
+// MARK: 설정 창 (0.9)
+
+@MainActor
+final class SettingsWindowController: NSObject, NSWindowDelegate {
+    weak var delegate: AppDelegate?
+    let window: NSWindow
+
+    private let scrollView = NSScrollView()
+    private let docView = FlippedDocumentView()
+    private let errorBannerBox = NSBox()
+    private let errorBannerLabel = NSTextField(wrappingLabelWithString: "")
+
+    private let sizeSlider: MenuSlider
+    private let sizeValueLabel = label("44pt", size: 12, color: .secondaryLabelColor)
+    private var sizeDragSnapshot: Config?
+    private var isAdjustingSliders = false
+
+    private let opacitySlider: MenuSlider
+    private let opacityValueLabel = label("0%", size: 12, color: .secondaryLabelColor)
+    private var opacityDragSnapshot: Config?
+
+    private let positionSegment: NSSegmentedControl
+    private let hideModeSegment: NSSegmentedControl
+    private let magnificationCheck: NSButton
+    private let resourceStyleSegment: NSSegmentedControl
+
+    private let widgetsRowsStack = stack([], .vertical, spacing: 6, align: .leading)
+    private let stacksRowsStack = stack([], .vertical, spacing: 8, align: .leading)
+    private let addStackButton: NSButton
+    private let providersRowsStack = stack([], .vertical, spacing: 6, align: .leading)
+    private let refreshUsageButton: NSButton
+
+    private let startAtLoginCheck: NSButton
+    private let replaceDockCheck: NSButton
+
+    init(delegate: AppDelegate) {
+        self.delegate = delegate
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: 640),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "DockLab 설정"
+        win.minSize = NSSize(width: 500, height: 460)
+        win.isReleasedWhenClosed = false
+        win.center()
+        self.window = win
+
+        self.sizeSlider = MenuSlider(value: 44, minValue: Double(Appearance.minIconSize), maxValue: Double(Appearance.maxIconSize), target: nil, action: nil)
+        self.opacitySlider = MenuSlider(value: 0, minValue: 0, maxValue: Appearance.transparencyPercent(fromOpacity: Appearance.minOpacity), target: nil, action: nil)
+        self.positionSegment = NSSegmentedControl(labels: DockPosition.allCases.map(\.label), trackingMode: .selectOne, target: nil, action: nil)
+        self.hideModeSegment = NSSegmentedControl(labels: DockHideMode.allCases.map(\.label), trackingMode: .selectOne, target: nil, action: nil)
+        self.magnificationCheck = NSButton(checkboxWithTitle: "마우스 올릴 때 아이콘 확대", target: nil, action: nil)
+        self.resourceStyleSegment = NSSegmentedControl(labels: ResourceStyle.allCases.map(\.label), trackingMode: .selectOne, target: nil, action: nil)
+        self.addStackButton = NSButton(title: "폴더 스택 추가…", target: nil, action: nil)
+        self.refreshUsageButton = NSButton(title: "사용량 지금 갱신", target: nil, action: nil)
+        self.startAtLoginCheck = NSButton(checkboxWithTitle: "로그인 시 자동 시작", target: nil, action: nil)
+        self.replaceDockCheck = NSButton(checkboxWithTitle: "원래 Dock 숨기기", target: nil, action: nil)
+
+        super.init()
+        win.delegate = self
+        setupUI()
+        refreshControls()
+    }
+
+    func show() {
+        refreshControls()
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        refreshControls()
+    }
+
+    private func makeSectionCard(title: String, rows: [NSView]) -> NSView {
+        let header = NSTextField(labelWithString: title)
+        header.font = .systemFont(ofSize: 13, weight: .semibold)
+        header.textColor = .labelColor
+
+        let cardBody = stack(rows, .vertical, spacing: 10, align: .leading)
+        cardBody.translatesAutoresizingMaskIntoConstraints = false
+
+        let glass = NSGlassEffectView()
+        glass.style = .regular
+        glass.cornerRadius = 14
+        glass.translatesAutoresizingMaskIntoConstraints = false
+
+        let container = NSView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(glass)
+        container.addSubview(cardBody)
+
+        NSLayoutConstraint.activate([
+            glass.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            glass.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            glass.topAnchor.constraint(equalTo: container.topAnchor),
+            glass.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            cardBody.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            cardBody.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            cardBody.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
+            cardBody.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12),
+        ])
+
+        let section = stack([header, container], .vertical, spacing: 6, align: .leading)
+        container.widthAnchor.constraint(equalTo: section.widthAnchor).isActive = true
+        return section
+    }
+
+    private func makeLabeledRow(_ title: String, control: NSView, trailing: NSView? = nil) -> NSView {
+        let lbl = NSTextField(labelWithString: title)
+        lbl.font = .systemFont(ofSize: 12.5)
+        lbl.widthAnchor.constraint(equalToConstant: 108).isActive = true
+        var items: [NSView] = [lbl, control]
+        if let trailing { items.append(trailing) }
+        return stack(items, .horizontal, spacing: 10, align: .centerY)
+    }
+
+    private func setupUI() {
+        sizeSlider.target = self
+        sizeSlider.action = #selector(sizeSliderAction(_:))
+        sizeSlider.isContinuous = true
+        sizeSlider.widthAnchor.constraint(equalToConstant: 240).isActive = true
+        sizeValueLabel.alignment = .right
+        sizeValueLabel.widthAnchor.constraint(equalToConstant: 46).isActive = true
+
+        sizeSlider.onPressJump = { [weak self] val in
+            guard let self, let d = self.delegate else { return }
+            self.isAdjustingSliders = true
+            if self.sizeDragSnapshot == nil { self.sizeDragSnapshot = d.config }
+            let next = Appearance.clampIconSize(CGFloat(val.rounded()))
+            self.sizeValueLabel.stringValue = "\(Int(next))pt"
+            let prev = d.config.appearance.iconSize
+            d.config.appearance.iconSize = next
+            let dur = abs(next - prev) >= 4 ? d.currentMotion.sizeTransitionDuration : 0
+            d.performLayoutBar(animatedDuration: dur)
+        }
+        sizeSlider.onDrag = { [weak self] val in
+            guard let self, let d = self.delegate else { return }
+            self.isAdjustingSliders = true
+            if self.sizeDragSnapshot == nil { self.sizeDragSnapshot = d.config }
+            let next = Appearance.clampIconSize(CGFloat(val.rounded()))
+            self.sizeValueLabel.stringValue = "\(Int(next))pt"
+            d.config.appearance.iconSize = next
+            d.layoutBar()
+        }
+        sizeSlider.onCommit = { [weak self] val in
+            guard let self, let d = self.delegate else { return }
+            let snap = self.sizeDragSnapshot ?? d.config
+            self.sizeDragSnapshot = nil
+            self.isAdjustingSliders = false
+            let finalSize = Appearance.clampIconSize(CGFloat(val.rounded()))
+            self.sizeValueLabel.stringValue = "\(Int(finalSize))pt"
+            d.config.appearance.iconSize = finalSize
+            d.layoutBar()
+            d.commitAppearance({ var a = $0; a.iconSize = finalSize; return a }, fallback: snap)
+        }
+
+        opacitySlider.target = self
+        opacitySlider.action = #selector(opacitySliderAction(_:))
+        opacitySlider.isContinuous = true
+        opacitySlider.widthAnchor.constraint(equalToConstant: 240).isActive = true
+        opacityValueLabel.alignment = .right
+        opacityValueLabel.widthAnchor.constraint(equalToConstant: 46).isActive = true
+
+        opacitySlider.onDrag = { [weak self] val in
+            guard let self, let d = self.delegate else { return }
+            self.isAdjustingSliders = true
+            if self.opacityDragSnapshot == nil { self.opacityDragSnapshot = d.config }
+            self.opacityValueLabel.stringValue = "\(Int(val.rounded()))%"
+            d.config.appearance.opacity = Appearance.opacity(fromTransparencyPercent: val)
+            d.applyOpacity()
+        }
+        opacitySlider.onCommit = { [weak self] val in
+            guard let self, let d = self.delegate else { return }
+            let snap = self.opacityDragSnapshot ?? d.config
+            self.opacityDragSnapshot = nil
+            self.isAdjustingSliders = false
+            let finalOpacity = Appearance.opacity(fromTransparencyPercent: val)
+            self.opacityValueLabel.stringValue = "\(Int(Appearance.transparencyPercent(fromOpacity: finalOpacity)))%"
+            d.config.appearance.opacity = finalOpacity
+            d.applyOpacity()
+            d.commitAppearance({ var a = $0; a.opacity = finalOpacity; return a }, fallback: snap)
+        }
+
+        positionSegment.target = self
+        positionSegment.action = #selector(positionChanged(_:))
+        hideModeSegment.target = self
+        hideModeSegment.action = #selector(hideModeChanged(_:))
+        magnificationCheck.target = self
+        magnificationCheck.action = #selector(magnificationToggled(_:))
+        resourceStyleSegment.target = self
+        resourceStyleSegment.action = #selector(resourceStyleChanged(_:))
+
+        addStackButton.target = self
+        addStackButton.action = #selector(addStackClicked)
+        refreshUsageButton.target = self
+        refreshUsageButton.action = #selector(refreshUsageClicked)
+        startAtLoginCheck.target = self
+        startAtLoginCheck.action = #selector(startAtLoginClicked)
+        replaceDockCheck.target = self
+        replaceDockCheck.action = #selector(replaceDockClicked)
+
+        errorBannerBox.boxType = .custom
+        errorBannerBox.cornerRadius = 10
+        errorBannerBox.borderWidth = 1
+        errorBannerBox.borderColor = NSColor.systemRed.withAlphaComponent(0.5)
+        errorBannerBox.fillColor = NSColor.systemRed.withAlphaComponent(0.12)
+        errorBannerBox.contentViewMargins = NSSize(width: 12, height: 10)
+        errorBannerLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        errorBannerLabel.textColor = .systemRed
+        errorBannerLabel.preferredMaxLayoutWidth = 450
+        errorBannerBox.contentView = errorBannerLabel
+        errorBannerBox.isHidden = true
+
+        let appearanceSection = makeSectionCard(title: "모양 · 배치", rows: [
+            makeLabeledRow("아이콘 크기", control: sizeSlider, trailing: sizeValueLabel),
+            makeLabeledRow("유리 판 투명도", control: opacitySlider, trailing: opacityValueLabel),
+            makeLabeledRow("화면 위치", control: positionSegment),
+            makeLabeledRow("자동 가리기", control: hideModeSegment),
+            makeLabeledRow("CPU·메모리 표시", control: resourceStyleSegment),
+            magnificationCheck,
+        ])
+
+        let widgetsHint = NSTextField(labelWithString: "켜진 위젯은 막대 옆 별도 판에 놓이며, 남은 자리에 맞춰 크기가 조절되거나 세트별로 나뉩니다.")
+        widgetsHint.font = .systemFont(ofSize: 11)
+        widgetsHint.textColor = .secondaryLabelColor
+        let widgetsSection = makeSectionCard(title: "위젯 (켜기/끄기 · 순서)", rows: [
+            widgetsHint,
+            widgetsRowsStack,
+        ])
+
+        let stacksSection = makeSectionCard(title: "폴더 스택", rows: [
+            stacksRowsStack,
+            addStackButton,
+        ])
+
+        let providersSection = makeSectionCard(title: "AI 사용량 에이전트 표시", rows: [
+            providersRowsStack,
+            refreshUsageButton,
+        ])
+
+        let openCfgBtn = NSButton(title: "설정 파일 열기", target: self, action: #selector(openConfigClicked))
+        let reloadCfgBtn = NSButton(title: "설정 다시 읽기", target: self, action: #selector(reloadConfigClicked))
+        let cfgButtonsRow = stack([openCfgBtn, reloadCfgBtn], .horizontal, spacing: 8, align: .centerY)
+
+        let systemSection = makeSectionCard(title: "시스템 · 설정 파일", rows: [
+            startAtLoginCheck,
+            replaceDockCheck,
+            cfgButtonsRow,
+        ])
+
+        let allSections = [errorBannerBox, appearanceSection, widgetsSection, stacksSection, providersSection, systemSection]
+        let mainStack = stack(allSections, .vertical, spacing: 16, align: .leading)
+        mainStack.translatesAutoresizingMaskIntoConstraints = false
+        for sec in allSections {
+            sec.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+        }
+
+        docView.translatesAutoresizingMaskIntoConstraints = false
+        docView.addSubview(mainStack)
+
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.documentView = docView
+        window.contentView = scrollView
+
+        let clip = scrollView.contentView
+        NSLayoutConstraint.activate([
+            docView.topAnchor.constraint(equalTo: clip.topAnchor),
+            docView.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+            docView.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
+            mainStack.topAnchor.constraint(equalTo: docView.topAnchor, constant: 18),
+            mainStack.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: 20),
+            mainStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -20),
+            mainStack.bottomAnchor.constraint(equalTo: docView.bottomAnchor, constant: -20),
+        ])
+    }
+
+    func refreshControls() {
+        guard let d = delegate else { return }
+        let snap = d.makeSettingsSnapshot()
+
+        if let err = snap.configError {
+            errorBannerLabel.stringValue = "설정 파일 오류로 덮어쓰기가 잠겨 있습니다. 파일을 고친 뒤 ‘설정 다시 읽기’를 누르세요.\n\(err)"
+            errorBannerBox.isHidden = false
+        } else {
+            errorBannerBox.isHidden = true
+        }
+
+        if !isAdjustingSliders {
+            sizeSlider.doubleValue = Double(snap.iconSize)
+            sizeValueLabel.stringValue = "\(snap.iconSize)pt"
+            opacitySlider.doubleValue = Double(snap.transparencyPercent)
+            opacityValueLabel.stringValue = "\(snap.transparencyPercent)%"
+        }
+        sizeSlider.isEnabled = snap.isConfigEditable
+        opacitySlider.isEnabled = snap.isConfigEditable
+
+        if let posIdx = DockPosition.allCases.firstIndex(of: snap.position) {
+            positionSegment.selectedSegment = posIdx
+        }
+        positionSegment.isEnabled = snap.isConfigEditable
+
+        if let hideIdx = DockHideMode.allCases.firstIndex(of: snap.hideMode) {
+            hideModeSegment.selectedSegment = hideIdx
+        }
+        hideModeSegment.isEnabled = snap.isConfigEditable
+
+        magnificationCheck.state = snap.magnification ? .on : .off
+        magnificationCheck.isEnabled = snap.isConfigEditable
+
+        if let resIdx = ResourceStyle.allCases.firstIndex(of: snap.resourceStyle) {
+            resourceStyleSegment.selectedSegment = resIdx
+        }
+        resourceStyleSegment.isEnabled = snap.isResourceStyleEditable
+
+        startAtLoginCheck.title = snap.startAtLoginTitle
+        startAtLoginCheck.state = snap.startAtLoginChecked ? .on : .off
+        startAtLoginCheck.isEnabled = snap.startAtLoginEnabled
+
+        replaceDockCheck.state = snap.replaceSystemDockChecked ? .on : .off
+        replaceDockCheck.isEnabled = snap.replaceSystemDockEnabled
+
+        rebuildWidgetsRows(snap: snap)
+        rebuildStacksRows(snap: snap)
+        rebuildProvidersRows(snap: snap)
+        addStackButton.isEnabled = snap.isConfigEditable
+    }
+
+    private func rebuildWidgetsRows(snap: SettingsWindowSnapshot) {
+        widgetsRowsStack.arrangedSubviews.forEach {
+            widgetsRowsStack.removeArrangedSubview($0)
+            $0.removeFromSuperview()
+        }
+        for (idx, item) in snap.widgets.enumerated() {
+            let check = NSButton(checkboxWithTitle: item.type.label, target: self, action: #selector(widgetCheckToggled(_:)))
+            check.identifier = NSUserInterfaceItemIdentifier(item.type.rawValue)
+            check.state = item.enabled ? .on : .off
+            check.isEnabled = snap.isConfigEditable
+            check.widthAnchor.constraint(greaterThanOrEqualToConstant: 140).isActive = true
+
+            let upBtn = NSButton(title: "▲", target: self, action: #selector(widgetMoveUpClicked(_:)))
+            upBtn.identifier = NSUserInterfaceItemIdentifier(item.type.rawValue)
+            upBtn.controlSize = .small
+            upBtn.isEnabled = snap.isConfigEditable && idx > 0
+
+            let downBtn = NSButton(title: "▼", target: self, action: #selector(widgetMoveDownClicked(_:)))
+            downBtn.identifier = NSUserInterfaceItemIdentifier(item.type.rawValue)
+            downBtn.controlSize = .small
+            downBtn.isEnabled = snap.isConfigEditable && idx < snap.widgets.count - 1
+
+            let row = stack([check, upBtn, downBtn], .horizontal, spacing: 6, align: .centerY)
+            widgetsRowsStack.addArrangedSubview(row)
+        }
+    }
+
+    private func rebuildStacksRows(snap: SettingsWindowSnapshot) {
+        stacksRowsStack.arrangedSubviews.forEach {
+            stacksRowsStack.removeArrangedSubview($0)
+            $0.removeFromSuperview()
+        }
+        if snap.stacks.isEmpty {
+            let empty = NSTextField(labelWithString: "추가된 폴더 스택이 없습니다.")
+            empty.font = .systemFont(ofSize: 12)
+            empty.textColor = .secondaryLabelColor
+            stacksRowsStack.addArrangedSubview(empty)
+            return
+        }
+        for (idx, folderStack) in snap.stacks.enumerated() {
+            let nameLbl = NSTextField(labelWithString: "\(folderStack.displayName) (\(folderStack.path))")
+            nameLbl.font = .systemFont(ofSize: 12)
+            nameLbl.lineBreakMode = .byTruncatingMiddle
+            nameLbl.widthAnchor.constraint(equalToConstant: 200).isActive = true
+
+            let sortPopup = NSPopUpButton()
+            sortPopup.controlSize = .small
+            sortPopup.tag = idx
+            for s in StackSortBy.allCases { sortPopup.addItem(withTitle: s.label) }
+            if let sIdx = StackSortBy.allCases.firstIndex(of: folderStack.sortBy) {
+                sortPopup.selectItem(at: sIdx)
+            }
+            sortPopup.target = self
+            sortPopup.action = #selector(stackSortPopupChanged(_:))
+            sortPopup.isEnabled = snap.isConfigEditable
+
+            let viewPopup = NSPopUpButton()
+            viewPopup.controlSize = .small
+            viewPopup.tag = idx
+            for m in StackViewMode.allCases { viewPopup.addItem(withTitle: m.label) }
+            if let mIdx = StackViewMode.allCases.firstIndex(of: folderStack.viewMode) {
+                viewPopup.selectItem(at: mIdx)
+            }
+            viewPopup.target = self
+            viewPopup.action = #selector(stackViewPopupChanged(_:))
+            viewPopup.isEnabled = snap.isConfigEditable
+
+            let removeBtn = NSButton(title: "제거", target: self, action: #selector(stackRemoveClicked(_:)))
+            removeBtn.controlSize = .small
+            removeBtn.tag = idx
+            removeBtn.isEnabled = snap.isConfigEditable
+
+            let row = stack([nameLbl, sortPopup, viewPopup, removeBtn], .horizontal, spacing: 6, align: .centerY)
+            stacksRowsStack.addArrangedSubview(row)
+        }
+    }
+
+    private func rebuildProvidersRows(snap: SettingsWindowSnapshot) {
+        providersRowsStack.arrangedSubviews.forEach {
+            providersRowsStack.removeArrangedSubview($0)
+            $0.removeFromSuperview()
+        }
+        if snap.providerRows.isEmpty {
+            let hint = NSTextField(labelWithString: "사용량 데이터를 받은 뒤 에이전트 목록이 나타납니다.")
+            hint.font = .systemFont(ofSize: 12)
+            hint.textColor = .secondaryLabelColor
+            providersRowsStack.addArrangedSubview(hint)
+            return
+        }
+        for rowInfo in snap.providerRows {
+            let check = NSButton(checkboxWithTitle: rowInfo.label, target: self, action: #selector(providerCheckToggled(_:)))
+            check.identifier = NSUserInterfaceItemIdentifier(rowInfo.id)
+            check.state = rowInfo.isVisible ? .on : .off
+            check.isEnabled = snap.isConfigEditable
+            providersRowsStack.addArrangedSubview(check)
+        }
+    }
+
+    // MARK: 컨트롤 액션
+
+    @objc private func sizeSliderAction(_ sender: MenuSlider) {
+        sender.notifyTrackStep(sender.doubleValue)
+    }
+
+    @objc private func opacitySliderAction(_ sender: MenuSlider) {
+        sender.notifyTrackStep(sender.doubleValue)
+    }
+
+    @objc private func positionChanged(_ sender: NSSegmentedControl) {
+        let idx = sender.selectedSegment
+        guard DockPosition.allCases.indices.contains(idx) else { return }
+        delegate?.applyPositionFromSettings(DockPosition.allCases[idx])
+    }
+
+    @objc private func hideModeChanged(_ sender: NSSegmentedControl) {
+        let idx = sender.selectedSegment
+        guard DockHideMode.allCases.indices.contains(idx) else { return }
+        delegate?.applyHideModeFromSettings(DockHideMode.allCases[idx])
+    }
+
+    @objc private func magnificationToggled(_ sender: NSButton) {
+        delegate?.toggleMagnification()
+    }
+
+    @objc private func resourceStyleChanged(_ sender: NSSegmentedControl) {
+        let idx = sender.selectedSegment
+        guard ResourceStyle.allCases.indices.contains(idx) else { return }
+        delegate?.applyResourceStyleFromSettings(ResourceStyle.allCases[idx])
+    }
+
+    @objc private func widgetCheckToggled(_ sender: NSButton) {
+        guard let raw = sender.identifier?.rawValue, let kind = WidgetKind(rawValue: raw) else { return }
+        let enable = (sender.state == .on)
+        delegate?.commitWidgets { settingWidgetEnabled(kind, enabled: enable, in: $0) }
+    }
+
+    @objc private func widgetMoveUpClicked(_ sender: NSButton) {
+        guard let raw = sender.identifier?.rawValue, let kind = WidgetKind(rawValue: raw) else { return }
+        delegate?.commitWidgets { movingWidget(kind, by: -1, in: $0) }
+    }
+
+    @objc private func widgetMoveDownClicked(_ sender: NSButton) {
+        guard let raw = sender.identifier?.rawValue, let kind = WidgetKind(rawValue: raw) else { return }
+        delegate?.commitWidgets { movingWidget(kind, by: 1, in: $0) }
+    }
+
+    @objc private func stackSortPopupChanged(_ sender: NSPopUpButton) {
+        let idx = sender.tag
+        let sIdx = sender.indexOfSelectedItem
+        guard StackSortBy.allCases.indices.contains(sIdx) else { return }
+        let chosen = StackSortBy.allCases[sIdx]
+        delegate?.editStacks { current in
+            guard current.indices.contains(idx) else { return current }
+            var next = current
+            next[idx].sortBy = chosen
+            return next
+        }
+    }
+
+    @objc private func stackViewPopupChanged(_ sender: NSPopUpButton) {
+        let idx = sender.tag
+        let mIdx = sender.indexOfSelectedItem
+        guard StackViewMode.allCases.indices.contains(mIdx) else { return }
+        let chosen = StackViewMode.allCases[mIdx]
+        delegate?.editStacks { current in
+            guard current.indices.contains(idx) else { return current }
+            var next = current
+            next[idx].viewMode = chosen
+            return next
+        }
+    }
+
+    @objc private func stackRemoveClicked(_ sender: NSButton) {
+        let idx = sender.tag
+        delegate?.editStacks { current in
+            guard current.indices.contains(idx) else { return current }
+            var next = current
+            next.remove(at: idx)
+            return next
+        }
+    }
+
+    @objc private func addStackClicked() {
+        delegate?.addFolderStack()
+    }
+
+    @objc private func providerCheckToggled(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        let shouldHide = (sender.state != .on)
+        delegate?.setProviderHidden(id: id, shouldHide: shouldHide)
+    }
+
+    @objc private func refreshUsageClicked() {
+        delegate?.refreshUsage()
+    }
+
+    @objc private func startAtLoginClicked() {
+        delegate?.toggleStartAtLogin()
+    }
+
+    @objc private func replaceDockClicked() {
+        delegate?.toggleReplaceSystemDock()
+    }
+
+    @objc private func openConfigClicked() {
+        delegate?.openConfig()
+    }
+
+    @objc private func reloadConfigClicked() {
+        delegate?.reloadConfig()
     }
 }
 

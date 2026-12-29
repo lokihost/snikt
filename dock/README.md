@@ -11,7 +11,7 @@ macOS 26 이상, Apple 실리콘에서 동작합니다. 기본값에서는 원�
 open -g DockLab.app
 ```
 
-Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 클릭하면 원래 Dock 숨기기, 사용량 갱신, 설정 파일 열기, 설정 다시 읽기, 종료 메뉴가 나옵니다.
+Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 클릭하면 **설정…** 창을 열거나 크기·투명도·위치·가리기·확대·위젯·원래 Dock 숨기기·사용량 갱신·설정 파일 열기·설정 다시 읽기·종료를 바로 고를 수 있습니다.
 
 ## 필요 권한
 
@@ -20,11 +20,12 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
 - **원래 Dock 대체 (`replaceSystemDock`)**: 기본 모드에서는 원래 Dock 의 위치·크기·자동 숨김 값만 읽습니다. 대체 모드를 켜면 원래 값을 `dock-restore.json` 에 저장한 뒤 `com.apple.dock` 의 `autohide`, `autohide-delay` 두 키만 바꾸고 `killall Dock` 으로 적용합니다.
 - **손쉬운 사용 (선택)**: 허용되어 있으면 실행 중 앱의 열린 창 목록, 최소화 창 막대 표시·복귀, 원래 Dock 의 알림 배지(`AXStatusLabel`)를 백그라운드에서 읽어 보여 줍니다. 권한이 없어도 앱이 정상 동작하며 권한 창을 강제로 띄우지 않습니다.
 - **자동화 (`System Events` / `Finder`, 선택)**: 우클릭 **옵션 ▸ 로그인 시 열기**를 누를 때 `System Events` 자동화 권한을, `~/.Trash` 직접 읽기가 막힌 환경에서 **휴지통 비우기…**를 확인할 때 `Finder` 자동화 권한을 사용합니다(전체 디스크 접근 권한은 요구하지 않습니다).
+- **위젯 권한 (선택, 해당 위젯을 켰을 때만 요청)**: **음악** 위젯은 실행 중인 `Music`·`Spotify` 의 재생 알림과 `AppleScript` 자동화 권한을 사용하며(꺼진 앱은 자동 실행하지 않음), **다음 일정** 위젯은 캘린더(`EventKit`, `NSCalendarsFullAccessUsageDescription`) 접근 권한을 그 위젯을 켰을 때 한 번만 묻습니다(거부되면 조용히 안내만 하고 되묻지 않으며, ad-hoc 서명 빌드에서는 재설치마다 권한이 풀릴 수 있습니다). **배터리**(`IOPowerSources`)·**시계** 위젯은 추가 권한이 필요하지 않습니다.
 - **`usageCommand`**: 적은 명령을 사용자 권한으로 그대로 실행하므로 믿을 수 있는 명령만 적으세요.
 
 ## 설정
 
-`~/Library/Application Support/DockLab/config.json` 파일입니다. 없으면 첫 실행 때 기본값으로 만들어집니다. 고친 뒤에는 오른쪽 클릭 메뉴에서 "설정 다시 읽기"를 고르세요.
+우클릭 메뉴의 **설정…** 창이나 빠른 메뉴에서 모양·배치·위젯(켜기/끄기·순서)·폴더 스택·AI 에이전트 표시·시스템 연동을 한곳에서 바꿀 수 있으며, 변경은 `~/Library/Application Support/DockLab/config.json`(CPU·메모리 표시 방식은 `defaults lab.docklab resourceStyle`)에 같은 경로로 즉시 저장됩니다. 파일이 없으면 첫 실행 때 기본값으로 만들어지고, 파일을 직접 고친 뒤에는 **설정 다시 읽기**를 고르세요(설정 파일이 깨져 있으면 덮어쓰지 않고 설정 창 편집을 잠급니다).
 
 ```json
 {
@@ -39,7 +40,13 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
   "startAtLogin": true,
   "hiddenProviders": [],
   "appearance": {"iconSize": 44, "opacity": 1.0, "position": "bottom", "hideMode": "never", "magnification": false},
-  "stacks": [{"path": "~/Downloads", "sortBy": "dateAdded", "viewMode": "grid"}]
+  "stacks": [{"path": "~/Downloads", "sortBy": "dateAdded", "viewMode": "grid"}],
+  "widgets": [
+    {"type": "music", "enabled": false},
+    {"type": "battery", "enabled": false},
+    {"type": "calendar", "enabled": false},
+    {"type": "clock", "enabled": false}
+  ]
 }
 ```
 
@@ -52,7 +59,8 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
 | `startAtLogin` | 로그인할 때 DockLab 을 자동으로 시작할지 여부(`SMAppService.mainApp`). 기본값 `true`. `/Applications` 설치본에서만 등록·해제되며(우클릭 메뉴 체크 표시는 실제 등록 상태 기준), 시스템 설정에서 사용자가 끈 항목은 다시 켜지 않습니다(다시 켤 때는 우클릭 메뉴에서 켭니다). |
 | `hiddenProviders` | 사용량 영역과 팝오버에서 숨길 공급자(`provider` 값) 목록. 기본값 `[]` (새 공급자는 기본 표시). |
 | `appearance` | 막대 모양. `iconSize`(32~96, 기본 44), `opacity`(0.2~1.0, 배경 유리 판 불투명도, 기본 1.0 — 우클릭 메뉴의 "투명도" 0%~80% 로 조절하며 0% 가 가장 불투명하고 올릴수록 투명해집니다. 아이콘·글자는 항상 불투명), `position`(`bottom`·`top`·`left`·`right`, 기본 `bottom`), `hideMode`(`never` 항상 보임 · `smart` 스마트 · `always` 항상 가림. 없으면 기존 `autoHide` 를 `true=always`, `false=never` 로 해석해 보존. 스마트는 주 화면 현재 공간의 일반 앱 창이 막대와 겹칠 때만 숨기고, 숨은 동안 가장자리 2pt 진입 시 0.25s 슬라이드 등장, 이탈 0.4s 후 0.3s 슬라이드 퇴장), `magnification`(마우스 올릴 때 확대, 기본 `false`). 범위 밖 수는 가까운 끝값으로 맞추고, 모르는 `position` 은 오류로 처리합니다. 막대나 아이콘 우클릭 메뉴에서도 바로 조절할 수 있습니다. |
-| `stacks` | 막대에 둘 폴더 스택 목록(`path`, `sortBy`: `name`·`dateModified`·`dateAdded`·`kind`, `viewMode`: `grid`·`list`). 막대 빈 곳 우클릭 **폴더 스택 추가 (다운로드 등)…** 로 추가하고, 스택 타일 우클릭으로 정렬·보기 방식·제거를 바꿀 수 있습니다. 다운로드 폴더(`~/Downloads`) 타일이 있으면 받는 중 하단에 가는 진행 막대를 보여 주고 완료 시 한 번 살짝 튑니다(동작 줄이기 시 생략, 읽기 권한이 없으면 조용히 끔). |
+| `stacks` | 막대에 둘 폴더 스택 목록(`path`, `sortBy`: `name`·`dateModified`·`dateAdded`·`kind`, `viewMode`: `grid`·`list`). 막대 빈 곳 우클릭 **폴더 스택 추가 (다운로드 등)…** 나 **설정…** 창에서 추가·정렬·보기 방식·제거를 바꿀 수 있습니다. 다운로드 폴더(`~/Downloads`) 타일이 있으면 받는 중 하단에 가는 진행 막대를 보여 주고 완료 시 한 번 살짝 튑니다(동작 줄이기 시 생략, 읽기 권한이 없으면 조용히 끔). |
+| `widgets` | 막대 옆 별도 유리 판으로 둘 위젯 4종(`music` 음악 · `battery` 배터리 · `calendar` 다음 일정 · `clock` 시계)의 켜짐 여부와 순서. 기존 설정 파일에 `widgets` 키가 없으면 모두 꺼짐으로 해석합니다. 남은 막대 길이에 맞춰 작은 크기·넓은 크기를 자동으로 고르고, 작게 해도 자리가 모자라면 한 세트씩 보여 주며 끝의 점을 누르거나 스크롤해 넘깁니다. 상·하·좌·우 위치·가리기 방식·확대와 함께 동작하며 스마트 가리기 겹침 판정에도 위젯 판이 반영됩니다. 꺼진 위젯은 타이머·감시·알림 구독을 돌리지 않습니다. |
 
 블록 종류:
 
@@ -149,9 +157,9 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
 
 - 대체 모드를 켜도 화면 아래 창 영역을 예약하지 못하므로, 최대화하거나 아래까지 내려온 창은 막대 밑으로 들어갑니다.
 - 타 앱의 주의 요청(`requestUserAttention`) 감지는 공개 macOS API 가 없어 지원하지 않습니다. 알림 배지·열린 창 목록·최소화 창 복귀는 손쉬운 사용 권한이 있을 때 동작하며, 권한이 없으면 조용히 생략됩니다.
-- 실행 중 앱 아이콘 아래의 CPU·메모리 표시는 기기 전체 코어 대비 CPU % 와 물리 메모리 대비 실제 메모리(`phys_footprint`) % 입니다(50% 이상 주황, 80% 이상 빨강). 기본 모양은 한 줄 숫자(`number`, `CPU · 메모리` % 수치와 미니 아이콘)이며, 숨은 설정 키 `defaults write lab.docklab resourceStyle number|gauge|hybrid` 후 **설정 다시 읽기**로 2줄 미니 게이지(`gauge`, 정확한 % 는 이름 풍선에 표시)나 게이지+호버 숫자(`hybrid`)로 전환할 수 있습니다. 합산 범위에는 본 프로세스·번들 내 도우미뿐 아니라 WebKit·열기/저장 창·훑어보기 같은 시스템 도우미와 그 앱이 띄운 프로세스(터미널에서 실행한 명령 포함)도 포함됩니다.
+- 실행 중 앱 아이콘 아래의 CPU·메모리 표시는 기기 전체 코어 대비 CPU % 와 물리 메모리 대비 실제 메모리(`phys_footprint`) % 입니다(50% 이상 주황, 80% 이상 빨강). 기본 모양은 한 줄 숫자(`number`, `CPU · 메모리` % 수치와 미니 아이콘)이며, **설정…** 창의 **CPU·메모리 표시** 또는 `defaults write lab.docklab resourceStyle number|gauge|hybrid` 후 **설정 다시 읽기**로 2줄 미니 게이지(`gauge`, 정확한 % 는 이름 풍선에 표시)나 게이지+호버 숫자(`hybrid`)로 전환할 수 있습니다. 합산 범위에는 본 프로세스·번들 내 도우미뿐 아니라 WebKit·열기/저장 창·훑어보기 같은 시스템 도우미와 그 앱이 띄운 프로세스(터미널에서 실행한 명령 포함)도 포함됩니다.
 - 위 시스템 도우미·WebKit 합산에는 macOS 비공개 함수(`responsibility_get_pid_responsible_for_pid`)를 런타임 조회(`dlsym`)로 사용하며, 함수가 없으면 WebKit 등 일부 도우미 몫이 빠질 수 있습니다.
-- 블록(사용량·휴지통) 자체 끌기와 별도 설정 창은 없습니다(우클릭 메뉴와 `config.json` 사용).
+- 블록(사용량·위젯) 자체를 마우스로 끌어 위치를 바꾸는 기능은 없습니다(위젯 켜기/끄기·순서와 막대 설정은 우클릭 **설정…** 창에서 변경).
 - 앱 아이콘 클릭 시 창이 모두 최소화돼 있으면 `NSWorkspace` 의 앱 열기(다시 열기 이벤트)로 다시 엽니다. 앱 자체가 다시 열기 이벤트에서 창을 복원하지 않는 경우는 macOS 기본 동작을 따릅니다.
 - `SIGKILL`(`kill -9`)이나 전원 차단으로 앱이 종료되면 종료 복구가 실행되지 않습니다. `replaceSystemDock` 이 꺼져 있으면 앱을 다시 켤 때 자동 복구되고, 켜져 있으면 숨김이 이어지므로 다시 켠 앱을 정상 종료하거나 `./restore-dock.sh` 로 되돌릴 수 있습니다.
 - 주 화면에만 뜹니다.
