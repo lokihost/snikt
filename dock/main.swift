@@ -584,80 +584,88 @@ final class CircularGaugeView: NSView {
     }
 }
 
-/// 위젯 페이지가 2쪽 이상일 때 끝에 놓는 Liquid Glass 점 표시기(밝은 배경 대비용 어두운 바탕 포함).
+/// 위젯 페이지가 2쪽 이상일 때 끝에 놓는 얇은 알약형 점 표시기(밝은 배경 대비용 어두운 바탕 포함).
 @MainActor
 final class WidgetPagerView: NSView {
-    let glass = NSGlassEffectView()
     let scrimBox = NSBox()
+    private(set) var dotViews: [NSBox] = []
     var onSelectPage: ((Int) -> Void)?
     var onScroll: ((NSEvent) -> Void)?
     private let pageCount: Int
     private let activePage: Int
+    let metrics: WidgetPagerMetrics
 
     init(pageCount: Int, activePage: Int, isVertical: Bool, opacity: Double, crossThickness: CGFloat) {
         self.pageCount = pageCount
         self.activePage = activePage
+        self.metrics = widgetPagerMetrics(
+            pageCount: pageCount,
+            activePage: activePage,
+            isVertical: isVertical,
+            crossThickness: crossThickness
+        )
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
 
-        glass.style = .regular
-        glass.cornerRadius = 11
-        glass.alphaValue = CGFloat(opacity)
-        glass.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(glass)
+        let outerH = metrics.outerSize.height
 
         scrimBox.boxType = .custom
-        scrimBox.borderWidth = 0
-        scrimBox.cornerRadius = 9
+        scrimBox.borderWidth = 0.5
+        scrimBox.borderColor = NSColor.white.withAlphaComponent(0.16)
+        scrimBox.cornerRadius = metrics.pillCornerRadius
         scrimBox.fillColor = BarContrastStyle.scrimColor
         scrimBox.contentViewMargins = .zero
         scrimBox.translatesAutoresizingMaskIntoConstraints = false
         addSubview(scrimBox)
 
-        var dots: [NSView] = []
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: metrics.outerSize.width),
+            heightAnchor.constraint(equalToConstant: outerH),
+            scrimBox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: metrics.pillRect.minX),
+            scrimBox.topAnchor.constraint(equalTo: topAnchor, constant: outerH - metrics.pillRect.maxY),
+            scrimBox.widthAnchor.constraint(equalToConstant: metrics.pillRect.width),
+            scrimBox.heightAnchor.constraint(equalToConstant: metrics.pillRect.height),
+        ])
+
+        var createdDots: [NSBox] = []
         for idx in 0..<pageCount {
             let isCurrent = (idx == activePage)
+            let dotRect = metrics.dotRects[idx]
+            let dot = NSBox()
+            dot.boxType = .custom
+            dot.borderWidth = 0
+            dot.cornerRadius = dotRect.width / 2
+            dot.fillColor = NSColor.white.withAlphaComponent(isCurrent ? 0.96 : 0.38)
+            dot.contentViewMargins = .zero
+            dot.setAccessibilityElement(false)
+            dot.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(dot)
+            createdDots.append(dot)
+            NSLayoutConstraint.activate([
+                dot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: dotRect.minX),
+                dot.topAnchor.constraint(equalTo: topAnchor, constant: outerH - dotRect.maxY),
+                dot.widthAnchor.constraint(equalToConstant: dotRect.width),
+                dot.heightAnchor.constraint(equalToConstant: dotRect.height),
+            ])
+
+            let btnRect = metrics.buttonRects[idx]
             let btn = FirstMouseButton(title: "", target: self, action: #selector(dotClicked(_:)))
             btn.tag = idx
             btn.isBordered = false
             btn.imagePosition = .imageOnly
+            (btn.cell as? NSButtonCell)?.highlightsBy = []
             btn.setAccessibilityLabel("위젯 \(idx + 1)쪽")
-            btn.image = NSImage(size: NSSize(width: 10, height: 10), flipped: false) { rect in
-                let r: CGFloat = isCurrent ? 3.3 : 2.6
-                let dotRect = NSRect(x: rect.midX - r, y: rect.midY - r, width: r * 2, height: r * 2)
-                NSColor.white.withAlphaComponent(isCurrent ? 0.96 : 0.38).setFill()
-                NSBezierPath(ovalIn: dotRect).fill()
-                return true
-            }
             btn.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(btn)
             NSLayoutConstraint.activate([
-                btn.widthAnchor.constraint(equalToConstant: 12),
-                btn.heightAnchor.constraint(equalToConstant: 12),
+                btn.leadingAnchor.constraint(equalTo: leadingAnchor, constant: btnRect.minX),
+                btn.topAnchor.constraint(equalTo: topAnchor, constant: outerH - btnRect.maxY),
+                btn.widthAnchor.constraint(equalToConstant: btnRect.width),
+                btn.heightAnchor.constraint(equalToConstant: btnRect.height),
             ])
-            dots.append(btn)
         }
-
-        let dotsStack = stack(dots, isVertical ? .horizontal : .vertical, spacing: 3, align: isVertical ? .centerY : .centerX)
-        dotsStack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(dotsStack)
-
-        let mainLen = widgetPagerOuterLength(pageCount: pageCount, isVertical: isVertical)
-        let crossLen = max(38, min(crossThickness, CGFloat(pageCount) * 15 + 16))
-        NSLayoutConstraint.activate([
-            glass.leadingAnchor.constraint(equalTo: leadingAnchor),
-            glass.trailingAnchor.constraint(equalTo: trailingAnchor),
-            glass.topAnchor.constraint(equalTo: topAnchor),
-            glass.bottomAnchor.constraint(equalTo: bottomAnchor),
-            scrimBox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
-            scrimBox.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
-            scrimBox.topAnchor.constraint(equalTo: topAnchor, constant: 2),
-            scrimBox.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
-            dotsStack.centerXAnchor.constraint(equalTo: centerXAnchor),
-            dotsStack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            widthAnchor.constraint(equalToConstant: isVertical ? crossLen : mainLen),
-            heightAnchor.constraint(equalToConstant: isVertical ? mainLen : crossLen),
-        ])
+        self.dotViews = createdDots
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -1264,7 +1272,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         for plate in blockPlates() {
             plate.glass.alphaValue = alpha
         }
-        widgetPagerView?.glass.alphaValue = alpha
         folderGlassView?.alphaValue = alpha
     }
 
@@ -5290,6 +5297,23 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         return hideModeItem
     }
 
+    private func makeWidgetsPerSetMenuItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "세트당 위젯", action: nil, keyEquivalent: "")
+        let subMenu = NSMenu(title: "세트당 위젯")
+        subMenu.autoenablesItems = false
+        for option in WidgetsPerSet.allCases {
+            let sub = NSMenuItem(title: option.label, action: #selector(setWidgetsPerSetFromMenu(_:)), keyEquivalent: "")
+            sub.target = self
+            sub.representedObject = option.rawValue
+            sub.state = config.widgetsPerSet == option ? .on : .off
+            sub.isEnabled = configError == nil
+            subMenu.addItem(sub)
+        }
+        item.submenu = subMenu
+        item.isEnabled = configError == nil
+        return item
+    }
+
     private func makeAppContextMenuItem(_ entry: AppContextMenuEntry, appID: String, isPinned: Bool, pid: pid_t?, appPath: String?, showPID: Bool = false) -> NSMenuItem {
         let selector: Selector = switch entry.action {
         case .open: #selector(openContextApp(_:))
@@ -5582,6 +5606,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 sub.isEnabled = configError == nil
                 widgetsSubmenu.addItem(sub)
             }
+            widgetsSubmenu.addItem(.separator())
+            widgetsSubmenu.addItem(makeWidgetsPerSetMenuItem())
             widgetsItem.submenu = widgetsSubmenu
             widgetsItem.isEnabled = configError == nil
             targetMenu.addItem(widgetsItem)
@@ -5684,7 +5710,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             iconSize: effectiveIconSize,
             isVertical: position.isVertical,
             spacing: bar.spacing,
-            currentPage: widgetPageIndex
+            currentPage: widgetPageIndex,
+            widgetsPerSet: config.widgetsPerSet
         )
         widgetPageIndex = plan.activePage
 
@@ -5759,7 +5786,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                     iconSize: effectiveIconSize,
                     isVertical: position.isVertical,
                     spacing: bar.spacing,
-                    currentPage: widgetPageIndex
+                    currentPage: widgetPageIndex,
+                    widgetsPerSet: config.widgetsPerSet
                 )
                 widgetPageIndex = plan.activePage
                 renderedWidgetPlanSignature = widgetRenderSignature(plan: plan, iconSize: effectiveIconSize, position: position)
@@ -6580,6 +6608,30 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         refreshSettingsWindowIfOpen()
     }
 
+    func commitWidgetsPerSet(_ next: WidgetsPerSet) {
+        guard configError == nil, next != config.widgetsPerSet else {
+            refreshSettingsWindowIfOpen()
+            return
+        }
+        let snapshot = config
+        do {
+            let updated = try Config.update(at: configURL, fallback: snapshot, .widgetsPerSet(next))
+            config.widgetsPerSet = updated.widgetsPerSet
+            lastError = nil
+            invalidateWidgetsAndRelayout()
+        } catch {
+            config.widgetsPerSet = snapshot.widgetsPerSet
+            reportError("위젯 설정 저장 실패", error)
+        }
+        refreshSettingsWindowIfOpen()
+    }
+
+    @objc func setWidgetsPerSetFromMenu(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let next = WidgetsPerSet(rawValue: raw) else { return }
+        commitWidgetsPerSet(next)
+    }
+
     @objc func toggleWidgetFromMenu(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
               let kind = WidgetKind(rawValue: raw) else { return }
@@ -6703,6 +6755,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let hideModeSegment: NSSegmentedControl
     private let magnificationCheck: NSButton
     private let resourceStyleSegment: NSSegmentedControl
+    private let widgetsPerSetSegment: NSSegmentedControl
 
     private let widgetsRowsStack = stack([], .vertical, spacing: 6, align: .leading)
     private let stacksRowsStack = stack([], .vertical, spacing: 8, align: .leading)
@@ -6733,6 +6786,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.hideModeSegment = NSSegmentedControl(labels: DockHideMode.allCases.map(\.label), trackingMode: .selectOne, target: nil, action: nil)
         self.magnificationCheck = NSButton(checkboxWithTitle: "마우스 올릴 때 아이콘 확대", target: nil, action: nil)
         self.resourceStyleSegment = NSSegmentedControl(labels: ResourceStyle.allCases.map(\.label), trackingMode: .selectOne, target: nil, action: nil)
+        self.widgetsPerSetSegment = NSSegmentedControl(labels: WidgetsPerSet.allCases.map(\.label), trackingMode: .selectOne, target: nil, action: nil)
         self.addStackButton = NSButton(title: "폴더 스택 추가…", target: nil, action: nil)
         self.refreshUsageButton = NSButton(title: "사용량 지금 갱신", target: nil, action: nil)
         self.startAtLoginCheck = NSButton(checkboxWithTitle: "로그인 시 자동 시작", target: nil, action: nil)
@@ -6872,6 +6926,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         magnificationCheck.action = #selector(magnificationToggled(_:))
         resourceStyleSegment.target = self
         resourceStyleSegment.action = #selector(resourceStyleChanged(_:))
+        widgetsPerSetSegment.target = self
+        widgetsPerSetSegment.action = #selector(widgetsPerSetChanged(_:))
 
         addStackButton.target = self
         addStackButton.action = #selector(addStackClicked)
@@ -6903,11 +6959,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             magnificationCheck,
         ])
 
-        let widgetsHint = NSTextField(labelWithString: "켜진 위젯은 막대 옆 별도 판에 놓이며, 남은 자리에 맞춰 크기가 조절되거나 세트별로 나뉩니다.")
+        let widgetsHint = NSTextField(labelWithString: "켜진 위젯은 막대 옆 별도 판에 놓이며, 세트당 위젯 수를 넘기거나 자리가 모자라면 세트별로 나뉘어 끝의 점이나 스크롤로 넘깁니다.")
         widgetsHint.font = .systemFont(ofSize: 11)
         widgetsHint.textColor = .secondaryLabelColor
         let widgetsSection = makeSectionCard(title: "위젯 (켜기/끄기 · 순서)", rows: [
             widgetsHint,
+            makeLabeledRow("세트당 위젯", control: widgetsPerSetSegment),
             widgetsRowsStack,
         ])
 
@@ -7003,6 +7060,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
         replaceDockCheck.state = snap.replaceSystemDockChecked ? .on : .off
         replaceDockCheck.isEnabled = snap.replaceSystemDockEnabled
+
+        if let wpsIdx = WidgetsPerSet.allCases.firstIndex(of: snap.widgetsPerSet) {
+            widgetsPerSetSegment.selectedSegment = wpsIdx
+        }
+        widgetsPerSetSegment.isEnabled = snap.isConfigEditable
 
         rebuildWidgetsRows(snap: snap)
         rebuildStacksRows(snap: snap)
@@ -7138,6 +7200,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let idx = sender.selectedSegment
         guard ResourceStyle.allCases.indices.contains(idx) else { return }
         delegate?.applyResourceStyleFromSettings(ResourceStyle.allCases[idx])
+    }
+
+    @objc private func widgetsPerSetChanged(_ sender: NSSegmentedControl) {
+        let idx = sender.selectedSegment
+        guard WidgetsPerSet.allCases.indices.contains(idx) else { return }
+        delegate?.commitWidgetsPerSet(WidgetsPerSet.allCases[idx])
     }
 
     @objc private func widgetCheckToggled(_ sender: NSButton) {

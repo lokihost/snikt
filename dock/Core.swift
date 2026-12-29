@@ -391,6 +391,60 @@ func movingWidget(_ kind: WidgetKind, by offset: Int, in items: [WidgetItem]) ->
     return norm
 }
 
+enum WidgetsPerSet: String, CaseIterable, Equatable, Hashable, Sendable, Codable {
+    case auto = "auto"
+    case one = "1"
+    case two = "2"
+    case three = "3"
+
+    static let defaultValue: WidgetsPerSet = .two
+
+    var label: String {
+        switch self {
+        case .auto: "자동"
+        case .one: "1"
+        case .two: "2"
+        case .three: "3"
+        }
+    }
+
+    var limit: Int? {
+        switch self {
+        case .auto: nil
+        case .one: 1
+        case .two: 2
+        case .three: 3
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let str = try? c.decode(String.self) {
+            guard let parsed = WidgetsPerSet(rawValue: str) else {
+                throw DecodingError.dataCorruptedError(in: c, debugDescription: "지원하지 않는 세트당 위젯 설정: \(str)")
+            }
+            self = parsed
+            return
+        }
+        if let num = try? c.decode(Int.self) {
+            switch num {
+            case 1: self = .one
+            case 2: self = .two
+            case 3: self = .three
+            default:
+                throw DecodingError.dataCorruptedError(in: c, debugDescription: "지원하지 않는 세트당 위젯 수: \(num)")
+            }
+            return
+        }
+        throw DecodingError.dataCorruptedError(in: c, debugDescription: "widgetsPerSet 은 auto 또는 1~3 이어야 합니다")
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
 struct Config: Codable, Equatable {
     var blocks = [
         Block(type: .apps, apps: ["com.apple.finder", "com.apple.Safari", "com.apple.systempreferences"]),
@@ -405,6 +459,7 @@ struct Config: Codable, Equatable {
     var appearance = Appearance()
     var stacks: [FolderStack] = []
     var widgets: [WidgetItem] = WidgetItem.defaultItems
+    var widgetsPerSet: WidgetsPerSet = .defaultValue
 
     var enabledWidgets: [WidgetKind] {
         normalizeWidgetItems(widgets).filter(\.enabled).map(\.type)
@@ -427,6 +482,7 @@ struct Config: Codable, Equatable {
         } else {
             widgets = WidgetItem.defaultItems
         }
+        widgetsPerSet = try c.decodeIfPresent(WidgetsPerSet.self, forKey: .widgetsPerSet) ?? .defaultValue
     }
 
     enum Patch {
@@ -437,6 +493,7 @@ struct Config: Codable, Equatable {
         case appearance((Appearance) -> Appearance)
         case stacks(([FolderStack]) -> [FolderStack])
         case widgets(([WidgetItem]) -> [WidgetItem])
+        case widgetsPerSet(WidgetsPerSet)
     }
 
     static func resolvedBackupDirectory(
@@ -634,6 +691,10 @@ struct Config: Codable, Equatable {
             disk.widgets = next
             let encoded = try JSONEncoder().encode(next)
             raw["widgets"] = (try JSONSerialization.jsonObject(with: encoded) as? [[String: Any]]) ?? []
+        case .widgetsPerSet(let next):
+            if existed && next == disk.widgetsPerSet { return disk }
+            disk.widgetsPerSet = next
+            raw["widgetsPerSet"] = next.rawValue
         }
         try writeJSON(raw, to: url)
         return disk
@@ -4061,6 +4122,100 @@ func widgetPagerOuterLength(pageCount: Int, isVertical: Bool) -> CGFloat {
     return isVertical ? 24 : 22
 }
 
+struct WidgetPagerMetrics: Equatable, Sendable {
+    let outerSize: CGSize
+    let pillRect: CGRect
+    let pillCornerRadius: CGFloat
+    let dotRects: [CGRect]
+    let buttonRects: [CGRect]
+    let activeDotDiameter: CGFloat
+    let inactiveDotDiameter: CGFloat
+
+    var allDotsInsidePill: Bool {
+        !dotRects.isEmpty && dotRects.allSatisfy { pillRect.contains($0) }
+    }
+
+    var pillInsideOuter: Bool {
+        CGRect(origin: .zero, size: outerSize).contains(pillRect)
+    }
+
+    var allButtonsInsideOuter: Bool {
+        let bounds = CGRect(origin: .zero, size: outerSize)
+        return !buttonRects.isEmpty && buttonRects.allSatisfy { bounds.contains($0) }
+    }
+}
+
+/// 얇고 작은 어두운 알약(판 높이의 절반 안팎)과 점·클릭 영역 좌표를 계산한다.
+/// - 가로 막대: 세로 알약(세로 점), 세로 막대(좌·우): 가로 알약(가로 점).
+/// - 아이콘 24~96pt·1~4쪽 전체에서 모든 점이 알약 안에, 알약·버튼이 외곽 뷰 안에 들어오도록 보장한다.
+func widgetPagerMetrics(
+    pageCount: Int,
+    activePage: Int,
+    isVertical: Bool,
+    crossThickness: CGFloat
+) -> WidgetPagerMetrics {
+    let count = max(1, pageCount)
+    let clampedActive = min(max(0, activePage), count - 1)
+    let outerMain = widgetPagerOuterLength(pageCount: max(2, count), isVertical: isVertical)
+    let pillThickness: CGFloat = 12
+    let activeDiameter: CGFloat = 5.0
+    let inactiveDiameter: CGFloat = 4.0
+    let dotPitch: CGFloat = 8.0
+    let endPadding: CGFloat = 6.0
+
+    let minPillCross = CGFloat(max(0, count - 1)) * dotPitch + activeDiameter + endPadding * 2
+    let targetHalfCross = (crossThickness * 0.48).rounded()
+    let preferredPillCross = min(crossThickness, max(minPillCross, min(minPillCross + 8, targetHalfCross)))
+    let pillCross = max(minPillCross, preferredPillCross)
+    let outerCross = max(pillCross, crossThickness)
+    let hitCross = min(outerCross, max(pillCross + 12, 40))
+    let hitStart = ((outerCross - hitCross) / 2).rounded()
+
+    let outerSize = isVertical
+        ? CGSize(width: outerCross, height: outerMain)
+        : CGSize(width: outerMain, height: outerCross)
+    let pillRect = isVertical
+        ? CGRect(x: ((outerCross - pillCross) / 2).rounded(),
+                 y: ((outerMain - pillThickness) / 2).rounded(),
+                 width: pillCross,
+                 height: pillThickness)
+        : CGRect(x: ((outerMain - pillThickness) / 2).rounded(),
+                 y: ((outerCross - pillCross) / 2).rounded(),
+                 width: pillThickness,
+                 height: pillCross)
+
+    var dotRects: [CGRect] = []
+    var buttonRects: [CGRect] = []
+    let sliceCross = hitCross / CGFloat(count)
+    for idx in 0..<count {
+        let d = (idx == clampedActive) ? activeDiameter : inactiveDiameter
+        let r = d / 2
+        let offset = (CGFloat(idx) - CGFloat(count - 1) / 2.0) * dotPitch
+        if isVertical {
+            let cx = pillRect.midX + offset
+            let cy = pillRect.midY
+            dotRects.append(CGRect(x: cx - r, y: cy - r, width: d, height: d))
+            buttonRects.append(CGRect(x: hitStart + CGFloat(idx) * sliceCross, y: 0, width: sliceCross, height: outerMain))
+        } else {
+            let cx = pillRect.midX
+            let cy = pillRect.midY - offset
+            dotRects.append(CGRect(x: cx - r, y: cy - r, width: d, height: d))
+            let btnY = (hitStart + hitCross) - CGFloat(idx + 1) * sliceCross
+            buttonRects.append(CGRect(x: 0, y: btnY, width: outerMain, height: sliceCross))
+        }
+    }
+
+    return WidgetPagerMetrics(
+        outerSize: outerSize,
+        pillRect: pillRect,
+        pillCornerRadius: pillThickness / 2,
+        dotRects: dotRects,
+        buttonRects: buttonRects,
+        activeDotDiameter: activeDiameter,
+        inactiveDotDiameter: inactiveDiameter
+    )
+}
+
 /// 어느 페이지로 넘기더라도 막대가 화면 밖으로 나가지 않기 위해 확보해야 하는 최소 위젯 자리.
 /// - 위젯 1개: 그 위젯의 작은 크기 길이(+ 앞 간격)
 /// - 위젯 2개 이상: 한 페이지에 모두 들어가는 길이와 (가장 큰 작은 위젯 1개 + 페이지 점) 길이 중 작은 값
@@ -4095,7 +4250,8 @@ func planWidgetLayout(
     iconSize: CGFloat = Appearance.defaultIconSize,
     isVertical: Bool = false,
     spacing: CGFloat = 10,
-    currentPage: Int = 0
+    currentPage: Int = 0,
+    widgetsPerSet: WidgetsPerSet = .auto
 ) -> WidgetLayoutPlan {
     guard !enabled.isEmpty else {
         return WidgetLayoutPlan(pages: [], activePage: 0, pagerMainAxisLength: 0)
@@ -4137,10 +4293,12 @@ func planWidgetLayout(
         }
     }
 
+    let maxPerSet = widgetsPerSet.limit
     let allCompactLengths = enabled.map {
         widgetOuterLength(kind: $0, size: .compact, iconSize: iconSize, isVertical: isVertical)
     }
-    if totalCost(allCompactLengths, pagerLen: 0) <= remainingLength {
+    let fitsSingleSetLimit = (maxPerSet == nil) || (enabled.count <= maxPerSet!)
+    if fitsSingleSetLimit && totalCost(allCompactLengths, pagerLen: 0) <= remainingLength {
         let singlePage = upgradePage(enabled, budget: remainingLength, pagerLen: 0)
         return WidgetLayoutPlan(pages: [singlePage], activePage: 0, pagerMainAxisLength: 0)
     }
@@ -4153,6 +4311,9 @@ func planWidgetLayout(
         var chunkLengths: [CGFloat] = [allCompactLengths[index]]
         index += 1
         while index < enabled.count {
+            if let limit = maxPerSet, chunk.count >= limit {
+                break
+            }
             let candidateLengths = chunkLengths + [allCompactLengths[index]]
             if totalCost(candidateLengths, pagerLen: pagerLen) <= remainingLength {
                 chunk.append(enabled[index])
@@ -4675,6 +4836,7 @@ struct SettingsWindowSnapshot: Equatable, Sendable {
     let replaceSystemDockChecked: Bool
     let replaceSystemDockEnabled: Bool
     let widgets: [WidgetItem]
+    let widgetsPerSet: WidgetsPerSet
     let stacks: [FolderStack]
     let providerRows: [SettingsProviderRow]
 }
@@ -4712,6 +4874,7 @@ func buildSettingsWindowSnapshot(
         replaceSystemDockChecked: config.replaceSystemDock,
         replaceSystemDockEnabled: editable,
         widgets: normalizeWidgetItems(config.widgets),
+        widgetsPerSet: config.widgetsPerSet,
         stacks: config.stacks,
         providerRows: settingsProviderRows(discovered: discoveredProviders, hidden: config.hiddenProviders)
     )

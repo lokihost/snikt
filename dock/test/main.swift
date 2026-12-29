@@ -2539,19 +2539,218 @@ do {
     check("0.9 설정 창: resourceStyle 격리 defaults 저장·재조회 및 환경변수 우선순위",
           defaultRes == .number && savedGauge == .gauge && envOverridden == .hybrid)
 
-    // 14. VERSION 0.9 및 README 갱신 확인
+    // 14. VERSION 0.9.1 및 README 갱신 확인
     let dockDirURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
     let versionText = (try? String(contentsOf: dockDirURL.appending(path: "VERSION"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
     let readmeText = (try? String(contentsOf: dockDirURL.appending(path: "README.md"), encoding: .utf8)) ?? ""
-    check("0.9 버전·문서: VERSION=0.9 및 README 예전 제한 문구 제거·새 기능 반영",
-          versionText == "0.9"
+    check("0.9.1 버전·문서: VERSION=0.9.1 및 README 예전 제한 문구 제거·새 기능 반영",
+          versionText == "0.9.1"
           && !readmeText.contains("별도 설정 창은 없습니다")
           && !readmeText.contains("회사 로고 파일은 저장소에 없습니다")
           && readmeText.contains("설정…")
           && readmeText.contains("\"widgets\"")
+          && readmeText.contains("\"widgetsPerSet\"")
           && readmeText.contains("totalPercentUsed"))
+
+    // 15. 0.9.1 세트당 위젯 설정: 기본값 2 · 문자열/정수 디코딩 · 모르는 키 보존 · 잘못된 값 거부
+    let wpsDir = FileManager.default.temporaryDirectory.appending(path: "docklab-wps-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: wpsDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: wpsDir) }
+    let wpsURL = wpsDir.appending(path: "config.json")
+    try #"{"blocks": [{"type": "apps", "apps": ["com.apple.finder"]}], "customKeepKey": {"nested": [1, 2, 3]}}"#
+        .write(to: wpsURL, atomically: true, encoding: .utf8)
+    let defaultLoaded = try Config.load(from: wpsURL)
+    let updatedToThree = try Config.update(at: wpsURL, fallback: defaultLoaded, .widgetsPerSet(.three))
+    let rawSavedObj = (try JSONSerialization.jsonObject(with: Data(contentsOf: wpsURL)) as? [String: Any]) ?? [:]
+    let reloadedThree = try Config.load(from: wpsURL)
+    let intURL = wpsDir.appending(path: "int-config.json")
+    try #"{"widgetsPerSet": 1}"#.write(to: intURL, atomically: true, encoding: .utf8)
+    let loadedIntOne = try Config.load(from: intURL)
+    let badWpsURL = wpsDir.appending(path: "bad-wps.json")
+    let badWpsContent = #"{"widgetsPerSet": 4}"#
+    try badWpsContent.write(to: badWpsURL, atomically: true, encoding: .utf8)
+    let badWpsErr = message { _ = try Config.load(from: badWpsURL) }
+    let badWpsUntouched = try String(contentsOf: badWpsURL, encoding: .utf8)
+    check("0.9.1 세트당 위젯 설정: 미지정 기본값 2·저장 시 모르는 키 보존·정수 호환·잘못된 값 거부",
+          defaultLoaded.widgetsPerSet == .two
+          && updatedToThree.widgetsPerSet == .three
+          && reloadedThree.widgetsPerSet == .three
+          && (rawSavedObj["widgetsPerSet"] as? String) == "3"
+          && ((rawSavedObj["customKeepKey"] as? [String: Any])?["nested"] as? [Int]) == [1, 2, 3]
+          && loadedIntOne.widgetsPerSet == .one
+          && badWpsErr != nil && badWpsUntouched == badWpsContent)
+
+    // 16. 0.9.1 세트당 위젯 배치: 1920pt·32pt·4위젯에서 기본값 2는 2쪽+점, 자동은 1쪽, 1/3 상한 및 공간 부족 축소 유지
+    let plan1920Default2 = planWidgetLayout(
+        enabled: allFour,
+        remainingLength: 1200,
+        hasLeadingPlates: true,
+        iconSize: 32,
+        isVertical: false,
+        spacing: 10,
+        currentPage: 0,
+        widgetsPerSet: .two
+    )
+    let plan1920Auto = planWidgetLayout(
+        enabled: allFour,
+        remainingLength: 1200,
+        hasLeadingPlates: true,
+        iconSize: 32,
+        isVertical: false,
+        spacing: 10,
+        currentPage: 0,
+        widgetsPerSet: .auto
+    )
+    let plan1920One = planWidgetLayout(
+        enabled: allFour,
+        remainingLength: 1200,
+        hasLeadingPlates: true,
+        iconSize: 32,
+        isVertical: false,
+        spacing: 10,
+        currentPage: 0,
+        widgetsPerSet: .one
+    )
+    let plan1920Three = planWidgetLayout(
+        enabled: allFour,
+        remainingLength: 1200,
+        hasLeadingPlates: true,
+        iconSize: 32,
+        isVertical: false,
+        spacing: 10,
+        currentPage: 0,
+        widgetsPerSet: .three
+    )
+    let planTwoWidgetsLimit2 = planWidgetLayout(
+        enabled: [.music, .clock],
+        remainingLength: 1200,
+        hasLeadingPlates: true,
+        iconSize: 32,
+        isVertical: false,
+        spacing: 10,
+        currentPage: 0,
+        widgetsPerSet: .two
+    )
+    let planTightLimit3 = planWidgetLayout(
+        enabled: allFour,
+        remainingLength: 300,
+        hasLeadingPlates: true,
+        iconSize: 32,
+        isVertical: false,
+        spacing: 10,
+        currentPage: 0,
+        widgetsPerSet: .three
+    )
+    var wpsInvariantOK = true
+    for wps in WidgetsPerSet.allCases {
+        for isVert in [false, true] {
+            for iconSz in [CGFloat(24), 32, 44, 64, 96] {
+                for rem in [CGFloat(0), 40, 220, 420, 800, 1200] {
+                    let p = planWidgetLayout(
+                        enabled: allFour,
+                        remainingLength: rem,
+                        hasLeadingPlates: true,
+                        iconSize: iconSz,
+                        isVertical: isVert,
+                        spacing: 10,
+                        currentPage: 0,
+                        widgetsPerSet: wps
+                    )
+                    for page in p.pages {
+                        if let limit = wps.limit, page.count > limit { wpsInvariantOK = false }
+                        let pageCost = 10 + page.map(\.mainAxisLength).reduce(0, +)
+                            + CGFloat(max(0, page.count - 1)) * 10
+                            + (p.showsPager ? (10 + p.pagerMainAxisLength) : 0)
+                        if pageCost > rem { wpsInvariantOK = false }
+                    }
+                }
+            }
+        }
+    }
+    check("0.9.1 세트당 위젯 배치: 4위젯·1920pt·32pt 기본 2쪽+점, 자동 1쪽, 1/3 상한·공간 부족 축소 불변식",
+          plan1920Default2.pageCount == 2 && plan1920Default2.showsPager
+          && plan1920Default2.pages[0].map(\.kind) == [.music, .battery]
+          && plan1920Default2.pages[1].map(\.kind) == [.calendar, .clock]
+          && plan1920Auto.pageCount == 1 && !plan1920Auto.showsPager
+          && plan1920One.pageCount == 4 && plan1920One.showsPager
+          && plan1920Three.pageCount == 2 && plan1920Three.pages[0].count == 3 && plan1920Three.pages[1].count == 1
+          && planTwoWidgetsLimit2.pageCount == 1 && !planTwoWidgetsLimit2.showsPager
+          && planTightLimit3.pageCount == 4
+          && wpsInvariantOK)
+
+    // 17. 0.9.1 알약 점 표시기 기하 불변식: 아이콘 24~96pt · 1~4쪽 · 가로/세로 전체에서 점이 알약 안에 수용
+    var pagerGeometryOK = true
+    var minDotMargin: CGFloat = .greatestFiniteMagnitude
+    for isVert in [false, true] {
+        for iconInt in 24...96 {
+            let iconSz = CGFloat(iconInt)
+            let cross = isVert ? (iconSz + 20) : uniformHorizontalPlateHeight(forIconSize: iconSz, style: .number)
+            for pages in 1...4 {
+                for active in 0..<pages {
+                    let m = widgetPagerMetrics(pageCount: pages, activePage: active, isVertical: isVert, crossThickness: cross)
+                    if !m.allDotsInsidePill || !m.pillInsideOuter || !m.allButtonsInsideOuter {
+                        pagerGeometryOK = false
+                    }
+                    let pillCross = isVert ? m.pillRect.width : m.pillRect.height
+                    let outerCross = isVert ? m.outerSize.width : m.outerSize.height
+                    let pillThick = isVert ? m.pillRect.height : m.pillRect.width
+                    if pillCross > cross || outerCross > cross || pillThick != 12 {
+                        pagerGeometryOK = false
+                    }
+                    for dot in m.dotRects {
+                        let margin = min(
+                            dot.minX - m.pillRect.minX,
+                            m.pillRect.maxX - dot.maxX,
+                            dot.minY - m.pillRect.minY,
+                            m.pillRect.maxY - dot.maxY
+                        )
+                        minDotMargin = min(minDotMargin, margin)
+                    }
+                }
+            }
+        }
+    }
+    let sampleHoriz32p2 = widgetPagerMetrics(
+        pageCount: 2,
+        activePage: 0,
+        isVertical: false,
+        crossThickness: uniformHorizontalPlateHeight(forIconSize: 32, style: .number)
+    )
+    let sampleVert24p4 = widgetPagerMetrics(
+        pageCount: 4,
+        activePage: 0,
+        isVertical: true,
+        crossThickness: 24 + 20
+    )
+    check("0.9.1 점 알약 기하: 아이콘 24~96pt·1~4쪽·가로/세로 모든 점 알약 내부(최소 여백 >= 3pt) 및 얇은 알약 비율",
+          pagerGeometryOK
+          && minDotMargin >= 3.0
+          && sampleHoriz32p2.pillRect.width == 12
+          && sampleHoriz32p2.pillRect.height >= 24 && sampleHoriz32p2.pillRect.height <= 36
+          && sampleVert24p4.pillRect.height == 12
+          && sampleVert24p4.pillRect.width <= 44
+          && sampleVert24p4.allDotsInsidePill)
+
+    // 18. 0.9.1 호출부 회귀 잠금: widgetsPerSet 전달 · 메뉴/설정 창 공용 저장 · 알약 기하 연결
+    let updateWidgetsPlanCallCount = updateWidgetsBody.components(separatedBy: "widgetsPerSet: config.widgetsPerSet").count - 1
+    let makeWpsMenuBody = extractBody09("private func makeWidgetsPerSetMenuItem()")
+    let menuWpsActionBody = extractBody09("@objc func setWidgetsPerSetFromMenu(")
+    let commitWpsBody = extractBody09("func commitWidgetsPerSet(")
+    let settingsWpsActionBody = extractBody09("@objc private func widgetsPerSetChanged(")
+    let menuNeedsUpdateBody = extractBody09("func menuNeedsUpdate(")
+    check("0.9.1 회귀 잠금 9: widgetsPerSet 배치 전달·메뉴/설정 공용 저장·알약 기하 연결(유리 큰 판 제거)",
+          updateWidgetsPlanCallCount >= 2
+          && pagerInitBody.contains("widgetPagerMetrics(")
+          && !pagerInitBody.contains("NSGlassEffectView")
+          && menuNeedsUpdateBody.contains("makeWidgetsPerSetMenuItem()")
+          && makeWpsMenuBody.contains("#selector(setWidgetsPerSetFromMenu(_:))")
+          && menuWpsActionBody.contains("commitWidgetsPerSet(")
+          && settingsWpsActionBody.contains("delegate?.commitWidgetsPerSet(")
+          && commitWpsBody.contains(".widgetsPerSet(next)")
+          && commitWpsBody.contains("invalidateWidgetsAndRelayout()")
+          && snapNormal.widgetsPerSet == .two)
 } catch {
     check("0.9 위젯 검사 블록", false)
 }
