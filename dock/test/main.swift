@@ -342,12 +342,27 @@ check("토글·명시 지정 시 목록에 없는 기존 id 유지",
       && settingHiddenProvider("codex", hidden: false, in: ["stale", "codex"]) == ["stale"])
 
 // 공급자 아이콘
-func icon(_ id: String, _ label: String = "x", icons: [String: String] = [:], installed: Bool = true) -> IconSource {
+func icon(_ id: String, _ label: String = "x", icons: [String: String] = [:], installed: Bool = true, bundled: Bool = true) -> IconSource {
     iconSource(for: Provider(provider: id, label: label, available: true, session: nil, weekly: nil, tokens: nil),
-               icons: icons, badgeColors: 4, readable: { $0 == "/ok.png" }, installed: { _ in installed })
+               icons: icons, badgeColors: 4, readable: { $0 == "/ok.png" }, installed: { _ in installed },
+               bundledReadable: { _ in bundled })
 }
-check("아이콘 1순위 설정 파일", icon("claude", icons: ["claude": "/ok.png"]) == .file("/ok.png"))
+check("아이콘 1순위 설정 파일", icon("claude", icons: ["claude": "/ok.png"]) == .file("/ok.png")
+    && icon("cursor", "Grok", icons: ["cursor": "/ok.png"]) == .file("/ok.png"))
 check("못 읽는 파일이면 설치된 앱", icon("claude", icons: ["claude": "/bad.png"]) == .app("com.anthropic.claudefordesktop"))
+check("Grok 아이콘 우선순위: 설정 파일 > 번들 로고 > 글자 배지",
+      icon("cursor", "Grok", icons: ["cursor": "/ok.png"], bundled: true) == .file("/ok.png")
+      && icon("cursor", "Grok", icons: ["cursor": "/bad.png"], bundled: true) == .bundled("grok.svg")
+      && icon("cursor", "Grok", bundled: true) == .bundled("grok.svg")
+      && icon("cursor", "Grok", bundled: false) == .badge(letter: "G", color: "cursor".utf8.reduce(0) { $0 + Int($1) } % 4))
+let repoGrokSVG = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+    .appendingPathComponent("assets/icons/grok.svg")
+check("번들용 grok.svg 파일 존재 및 이미지 로드 가능",
+      FileManager.default.fileExists(atPath: repoGrokSVG.path)
+      && NSImage(contentsOfFile: repoGrokSVG.path) != nil)
 check("앱이 없거나 모르는 공급자는 글자 배지", icon("ab", " grok") == .badge(letter: "G", color: (97 + 98) % 4)
     && icon("claude", "", installed: false) == .badge(letter: "?", color: 2))
 
@@ -359,6 +374,114 @@ utc.timeZone = TimeZone(identifier: "UTC")!
 let day = Date(timeIntervalSince1970: 1_798_416_000)  // 2026-12-28 00:00 UTC
 check("시각", timeText(nil) == "—" && timeText(day.addingTimeInterval(3600), now: day, calendar: utc) == "01:00"
     && timeText(day.addingTimeInterval(86400), now: day, calendar: utc) == "12월 29일 (화) 00:00")
+
+// 실제 baton usage --json 출력 모양(개인 정보 제거): billing 만 있음 / session·weekly 있음 / 셋 다 없음
+let batonUsageFixture = try parse("""
+[
+  {
+    "provider": "claude",
+    "label": "Claude",
+    "available": true,
+    "plan": "max",
+    "session": null,
+    "weekly": {"leftPct": 89, "resetsAt": 1798966800000},
+    "scoped": [{"id": "team", "label": "주간", "leftPct": 91, "resetsAt": 1798966800000}],
+    "tokens": {"today": 1200000, "last30d": 350000000},
+    "costUSD": {"today": 10.0, "yesterday": 20.0, "last30d": 300.0},
+    "basis": {"session": "unknown", "weekly": "measured"}
+  },
+  {
+    "provider": "codex",
+    "label": "Codex",
+    "available": true,
+    "plan": null,
+    "session": null,
+    "weekly": null,
+    "basis": {"session": "unknown", "weekly": "unknown"},
+    "source": {},
+    "tokens": {"today": 0, "last30d": 0},
+    "costUSD": null,
+    "note": "연결됨 · 최근 31일 토큰 기록 없음"
+  },
+  {
+    "provider": "cursor",
+    "label": "Grok",
+    "available": true,
+    "plan": "Premium",
+    "session": null,
+    "weekly": null,
+    "tokens": {"today": 50000, "last30d": 1200000},
+    "costUSD": null,
+    "version": "2.0.25",
+    "lastUsedAt": 1797648306544.0,
+    "billing": {
+      "cycleStart": 0,
+      "cycleEnd": 1799113364000,
+      "totalSpendUSD": 0,
+      "includedSpendUSD": 0,
+      "includedLimitUSD": 0,
+      "includedRemainingUSD": 0,
+      "bonusSpendUSD": 0,
+      "bonusAvailable": false,
+      "autoPercentUsed": 4.85373781148429,
+      "apiPercentUsed": 4.85373781148429,
+      "totalPercentUsed": 4.85373781148429,
+      "limitReached": false,
+      "source": "grok-cli"
+    },
+    "basis": {"session": "unknown", "weekly": "unknown"}
+  },
+  {
+    "provider": "gemini",
+    "label": "Gemini (agy)",
+    "available": true,
+    "plan": null,
+    "session": {"leftPct": 92, "resetsAt": 1798532125000},
+    "weekly": {"leftPct": 93, "resetsAt": 1798935078000},
+    "billing": {"totalPercentUsed": 50, "cycleEnd": 1799113364000},
+    "tokens": {"today": 100000, "last30d": 5000000},
+    "costUSD": null,
+    "version": "1.6.4",
+    "credits": 0,
+    "basis": {"session": "measured", "weekly": "measured"}
+  },
+  {
+    "provider": "opencode-go",
+    "label": "OpenCode Go",
+    "available": false,
+    "plan": null,
+    "session": null,
+    "weekly": null
+  }
+]
+""")
+check("실제 baton usage 모양: available 공급자 4개만 남음",
+      batonUsageFixture.map(\.provider) == ["claude", "codex", "cursor", "gemini"])
+check("billing 만 있음(Grok): 한도 100−totalPercentUsed 및 cycleEnd 초기화 시각",
+      batonUsageFixture[2].meters.count == 1
+      && batonUsageFixture[2].meters[0].name == "한도"
+      && abs(batonUsageFixture[2].meters[0].leftPct - (100 - 4.85373781148429)) < 1e-9
+      && percentText(batonUsageFixture[2].meters[0].leftPct) == "95%"
+      && billingResetText(batonUsageFixture[2], now: day, calendar: utc) == "1월 5일 (화) 01:42")
+check("session·weekly 있음: billing 이 같이 있어도 세션·주간만 쓰고 한도는 안 보임",
+      batonUsageFixture[0].meters.map(\.name) == ["주간"]
+      && billingResetText(batonUsageFixture[0], now: day, calendar: utc) == "—"
+      && batonUsageFixture[3].meters.map(\.name) == ["세션", "주간"]
+      && billingResetText(batonUsageFixture[3], now: day, calendar: utc) == "—")
+check("셋 다 없음(Codex): 빈 meters 및 초기화 시각 —",
+      batonUsageFixture[1].meters.isEmpty
+      && resetText(batonUsageFixture[1].session, now: day, calendar: utc) == "—"
+      && resetText(batonUsageFixture[1].weekly, now: day, calendar: utc) == "—"
+      && billingResetText(batonUsageFixture[1], now: day, calendar: utc) == "—")
+let clampedBilling = try parse("""
+[{"provider":"x","label":"X","available":true,"billing":{"totalPercentUsed":125,"cycleEnd":0}},
+ {"provider":"y","label":"Y","available":true,"billing":{"totalPercentUsed":-15,"cycleEnd":null}}]
+""")
+check("billing 범위 밖 % 는 0~100 으로 자르고 cycleEnd<=0 은 — 처리",
+      clampedBilling[0].meters.map(\.leftPct) == [0]
+      && billingResetText(clampedBilling[0], now: day, calendar: utc) == "—"
+      && clampedBilling[1].meters.map(\.leftPct) == [100]
+      && billingResetText(clampedBilling[1], now: day, calendar: utc) == "—")
 
 // 설정
 let folder = FileManager.default.temporaryDirectory.appendingPathComponent("dock-test-\(UUID().uuidString)")

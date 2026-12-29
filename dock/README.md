@@ -119,12 +119,22 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
     "session": {"leftPct": 72, "resetsAt": 1798443429000},
     "weekly": {"leftPct": 96, "resetsAt": 1798966800000},
     "tokens": {"today": 1200000, "last30d": 350000000}
+  },
+  {
+    "provider": "cursor",
+    "label": "Grok",
+    "available": true,
+    "session": null,
+    "weekly": null,
+    "billing": {"totalPercentUsed": 4.85, "cycleEnd": 1799113364000},
+    "tokens": {"today": 50000, "last30d": 1200000}
   }
 ]
 ```
 
 - `provider`, `label`, `available` 은 필수입니다. 나머지는 없거나 `null` 이어도 됩니다.
 - `leftPct` 는 남은 비율(0~100), `resetsAt` 은 초기화 시각(epoch 밀리초)입니다.
+- `session` 과 `weekly` 가 둘 다 없을 때 `billing.totalPercentUsed` 가 있으면 `100 − totalPercentUsed`(0~100 으로 자름)를 **한도**로 표시하고, 팝오버의 한도 초기화 시각도 `billing.cycleEnd`(epoch 밀리초)로 채웁니다.
 - `available` 이 `false` 인 공급자는 숨깁니다. 모르는 필드는 무시합니다.
 - 형식이 틀린 항목은 빼고, 팝오버에 “읽지 못한 항목 N개”로 알립니다. 쓸 항목이 하나도 없으면 갱신 실패입니다.
 - 값이 없으면 `—` 로 표시합니다. 갱신에 실패하면 이전 값을 흐리게 두고 팝오버에 이유를 적습니다.
@@ -133,7 +143,7 @@ Dock 이나 메뉴 막대에는 아이콘이 없습니다. 블록을 오른쪽 �
 
 사용량 블록이나 그 팝오버를 오른쪽 클릭하면 현재 `usageCommand` 가 돌려준 에이전트(공급자) 목록이 체크 표시로 나오며, 눌러서 바로 켜고 끌 수 있습니다. 선택은 `hiddenProviders` 에 저장되고, 전부 꺼도 블록은 "표시할 에이전트 없음" 안내를 남겨 다시 켤 수 있습니다.
 
-공급자 아이콘은 `icons` 에 적은 파일, 이 Mac 에 설치된 그 공급자의 앱 아이콘, 첫 글자 배지 순으로 고릅니다. 앱 아이콘을 찾는 공급자는 `claude`, `codex`, `gemini` 입니다. 회사 로고 파일은 저장소에 없습니다.
+공급자 아이콘은 `icons` 에 적은 파일, 이 Mac 에 설치된 그 공급자의 앱 아이콘(`claude`, `codex`, `gemini`) 또는 앱 번들에 포함된 로고(Grok: `cursor`·`grok` → `grok.svg`), 첫 글자 배지 순으로 고릅니다.
 
 ## 알려진 한계
 

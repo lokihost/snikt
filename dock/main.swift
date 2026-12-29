@@ -4431,16 +4431,30 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         return stack([icon, values], .horizontal, spacing: 6, align: .centerY)
     }
 
+    func bundledProviderIconPath(_ name: String) -> String? {
+        Bundle.main.resourceURL?.appendingPathComponent(name).path
+    }
+
     func providerIcon(_ provider: Provider) -> NSImage {
         let colors: [NSColor] = [.systemIndigo, .systemBrown, .systemPurple, .systemBlue]
-        let source = iconSource(for: provider, icons: config.icons, badgeColors: colors.count,
-                                readable: { NSImage(contentsOfFile: $0) != nil },
-                                installed: { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil })
+        let source = iconSource(
+            for: provider,
+            icons: config.icons,
+            badgeColors: colors.count,
+            readable: { NSImage(contentsOfFile: $0) != nil },
+            installed: { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil },
+            bundledReadable: { name in
+                guard let path = bundledProviderIconPath(name) else { return false }
+                return NSImage(contentsOfFile: path) != nil
+            }
+        )
         switch source {
         case .file(let path):
             return NSImage(contentsOfFile: path) ?? NSImage()
         case .app(let id):
             return NSWorkspace.shared.urlForApplication(withBundleIdentifier: id).map { NSWorkspace.shared.icon(forFile: $0.path) } ?? NSImage()
+        case .bundled(let name):
+            return bundledProviderIconPath(name).flatMap { NSImage(contentsOfFile: $0) } ?? NSImage()
         case .badge(let letter, let index):
             let color = colors[index]
             return NSImage(size: NSSize(width: 28, height: 28), flipped: false) { rect in
@@ -4515,14 +4529,28 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func usageTable(_ visible: [Provider]) -> NSView {
-        let head = ["", "세션 초기화", "주간 초기화", "오늘 토큰", "30일 토큰"].map { label($0, size: 11, color: .secondaryLabelColor) }
+        let showBilling = visible.contains { !$0.hasSessionOrWeekly && ($0.billing?.totalPercentUsed != nil || $0.billingResetAt != nil) }
+        var headers = ["", "세션 초기화", "주간 초기화"]
+        if showBilling { headers.append("한도 초기화") }
+        headers.append(contentsOf: ["오늘 토큰", "30일 토큰"])
+        let head = headers.map { label($0, size: 11, color: .secondaryLabelColor) }
         let grid = NSGridView(views: [head] + visible.map { provider in
-            [label(provider.label, weight: .semibold), label(resetText(provider.session)), label(resetText(provider.weekly)),
-             label(tokenText(provider.tokens?.today)), label(tokenText(provider.tokens?.last30d))]
+            var row: [NSView] = [
+                label(provider.label, weight: .semibold),
+                label(resetText(provider.session)),
+                label(resetText(provider.weekly)),
+            ]
+            if showBilling { row.append(label(billingResetText(provider))) }
+            row.append(contentsOf: [
+                label(tokenText(provider.tokens?.today)),
+                label(tokenText(provider.tokens?.last30d)),
+            ])
+            return row
         })
         grid.columnSpacing = 18
         grid.rowSpacing = 8
-        for column in 3...4 { grid.column(at: column).xPlacement = .trailing }
+        let tokenStart = showBilling ? 4 : 3
+        for column in tokenStart...(tokenStart + 1) { grid.column(at: column).xPlacement = .trailing }
         return grid
     }
 

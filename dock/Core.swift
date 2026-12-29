@@ -3419,6 +3419,10 @@ struct Provider: Decodable, Equatable {
         let leftPct: Double?
         let resetsAt: Double?  // epoch 밀리초
     }
+    struct Billing: Decodable, Equatable {
+        let totalPercentUsed: Double?
+        let cycleEnd: Double?  // epoch 밀리초
+    }
     struct Tokens: Decodable, Equatable {
         let today: Double?
         let last30d: Double?
@@ -3429,12 +3433,37 @@ struct Provider: Decodable, Equatable {
     let session: Window?
     let weekly: Window?
     let tokens: Tokens?
+    let billing: Billing?
+
+    init(provider: String, label: String, available: Bool, session: Window?, weekly: Window?, tokens: Tokens?, billing: Billing? = nil) {
+        self.provider = provider
+        self.label = label
+        self.available = available
+        self.session = session
+        self.weekly = weekly
+        self.tokens = tokens
+        self.billing = billing
+    }
+
+    var hasSessionOrWeekly: Bool {
+        session?.leftPct != nil || session?.resetsAt != nil || weekly?.leftPct != nil || weekly?.resetsAt != nil
+    }
+
+    /// session·weekly 가 둘 다 없을 때 팝오버에 보일 한도 초기화 시각(epoch 밀리초, 0 이하 제외).
+    var billingResetAt: Double? {
+        guard !hasSessionOrWeekly, let ms = billing?.cycleEnd, ms.isFinite, ms > 0 else { return nil }
+        return ms
+    }
 
     /// 막대에 그릴 값. 없는 창은 뺀다 — 0 으로 채우지 않는다.
+    /// session·weekly 가 둘 다 없을 때만 billing.totalPercentUsed 로 "한도"(100 − used, 0~100)를 보여 준다.
     var meters: [(name: String, leftPct: Double)] {
-        [("세션", session?.leftPct), ("주간", weekly?.leftPct)].compactMap { name, pct in
+        let windows = [("세션", session?.leftPct), ("주간", weekly?.leftPct)].compactMap { name, pct in
             pct.map { (name, min(100, max(0, $0))) }
         }
+        if !windows.isEmpty { return windows }
+        guard !hasSessionOrWeekly, let used = billing?.totalPercentUsed, used.isFinite else { return [] }
+        return [("한도", min(100, max(0, 100 - used)))]
     }
 }
 
@@ -3443,21 +3472,29 @@ struct Provider: Decodable, Equatable {
 enum IconSource: Equatable {
     case file(String)
     case app(String)
+    case bundled(String)
     case badge(letter: String, color: Int)
 }
 
-/// 실제 설치된 앱에서 확인한 번들 ID 만 넣는다. 그림 파일은 저장소에 두지 않는다.
+/// 실제 설치된 앱에서 확인한 번들 ID 만 넣는다. 전용 Mac 앱이 없는 공급자는 번들 로고(providerBundledIcons)를 둔다.
 let providerApps = [
     "claude": "com.anthropic.claudefordesktop",
     "codex": "com.openai.codex",
     "gemini": "com.google.GeminiMacOS",
 ]
 
-/// 설정한 파일 → 설치된 앱 → 글자 배지. 배지 색은 provider 마다 늘 같다.
+let providerBundledIcons = [
+    "cursor": "grok.svg",
+    "grok": "grok.svg",
+]
+
+/// 설정한 파일 → 설치된 앱 → 번들 로고 → 글자 배지. 배지 색은 provider 마다 늘 같다.
 func iconSource(for provider: Provider, icons: [String: String], badgeColors: Int,
-                readable: (String) -> Bool, installed: (String) -> Bool) -> IconSource {
+                readable: (String) -> Bool, installed: (String) -> Bool,
+                bundledReadable: (String) -> Bool = { _ in true }) -> IconSource {
     if let path = icons[provider.provider].map({ ($0 as NSString).expandingTildeInPath }), readable(path) { return .file(path) }
     if let id = providerApps[provider.provider], installed(id) { return .app(id) }
+    if let name = providerBundledIcons[provider.provider], bundledReadable(name) { return .bundled(name) }
     let letter = provider.label.trimmingCharacters(in: .whitespaces).first.map { String($0).uppercased() } ?? "?"
     return .badge(letter: letter, color: provider.provider.utf8.reduce(0) { $0 + Int($1) } % badgeColors)
 }
@@ -3575,8 +3612,12 @@ func timeText(_ date: Date?, now: Date = Date(), calendar: Calendar = .current) 
     return formatter.string(from: date)
 }
 
-func resetText(_ window: Provider.Window?) -> String {
-    timeText(window?.resetsAt.map { Date(timeIntervalSince1970: $0 / 1000) })
+func resetText(_ window: Provider.Window?, now: Date = Date(), calendar: Calendar = .current) -> String {
+    timeText(window?.resetsAt.map { Date(timeIntervalSince1970: $0 / 1000) }, now: now, calendar: calendar)
+}
+
+func billingResetText(_ provider: Provider, now: Date = Date(), calendar: Calendar = .current) -> String {
+    timeText(provider.billingResetAt.map { Date(timeIntervalSince1970: $0 / 1000) }, now: now, calendar: calendar)
 }
 
 // MARK: 로그인 시 자동 시작 (SMAppService 판정)
