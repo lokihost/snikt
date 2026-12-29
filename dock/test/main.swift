@@ -989,6 +989,42 @@ do {
     check("재리뷰 nit 18: 고정 앱 옵션 항목은 'Dock 에 유지' 체크 상태",
           runningSpec.options.first(where: { $0.action == .toggleKeepInDock })?.title == "Dock 에 유지"
           && runningSpec.options.first(where: { $0.action == .toggleKeepInDock })?.isChecked == true)
+
+    // 0.3 유리 덮임 결함 회귀 시험: 아이콘 층 상위에 유리 컨테이너·유리 뷰가 없고 알파 1 유지
+    let dropRoot = DockDropView(frame: .zero)
+    let testBar = NSStackView()
+    let iconRow = NSStackView(views: [NSButton(title: "A", target: nil, action: nil)])
+    let plate = BlockPlateView(content: iconRow, isVertical: false, isEmptyApps: false, opacity: 0.2)
+    testBar.addArrangedSubview(plate)
+    dropRoot.attachBar(testBar)
+    var hasGlassAncestor = false
+    var cursor: NSView? = iconRow.superview
+    while let v = cursor {
+        if v is NSGlassEffectContainerView || v is NSGlassEffectView {
+            hasGlassAncestor = true
+            break
+        }
+        cursor = v.superview
+    }
+    let glassIdx = plate.subviews.firstIndex(of: plate.glass) ?? -1
+    let bodyIdx = plate.subviews.firstIndex(of: plate.bodyView) ?? -1
+    check("유리 층 분리: 아이콘 층 상위에 유리 컨테이너·유리 뷰 없음, 유리 뒤·아이콘 앞 배치, 아이콘 알파 1.0 유지",
+          !hasGlassAncestor
+          && glassIdx >= 0 && bodyIdx > glassIdx
+          && iconRow.alphaValue == 1.0
+          && plate.bodyView.alphaValue == 1.0
+          && abs(plate.glass.alphaValue - 0.2) < 0.001)
+
+    // 투명도 표시값(0%~80%, 올릴수록 투명) ↔ 저장값 opacity(1.0~0.2) 변환 검증
+    check("투명도 표시↔저장 변환: 0%=1.0(불투명), 40%=0.6, 80%=0.2(가장 투명) 및 경계 클램프",
+          Appearance.transparencyPercent(fromOpacity: 1.0) == 0
+          && Appearance.transparencyPercent(fromOpacity: 0.6) == 40
+          && Appearance.transparencyPercent(fromOpacity: 0.2) == 80
+          && Appearance.opacity(fromTransparencyPercent: 0) == 1.0
+          && Appearance.opacity(fromTransparencyPercent: 40) == 0.6
+          && Appearance.opacity(fromTransparencyPercent: 80) == 0.2
+          && Appearance.opacity(fromTransparencyPercent: 100) == 0.2
+          && Appearance.opacity(fromTransparencyPercent: -10) == 1.0)
 }
 
 check("셸을 거치지 않음", try runCommand(["/bin/echo", "$HOME;", "a b"]) == Data("$HOME; a b\n".utf8))

@@ -159,6 +159,17 @@ struct Appearance: Codable, Equatable, Sendable {
         min(maxOpacity, max(minOpacity, value))
     }
 
+    /// 저장값 opacity(0.2~1.0, 클수록 불투명) ↔ 메뉴 표시용 투명도(0%~80%, 클수록 투명) 변환.
+    static func transparencyPercent(fromOpacity opacity: Double) -> Double {
+        ((1.0 - clampOpacity(opacity)) * 100.0).rounded()
+    }
+
+    static func opacity(fromTransparencyPercent percent: Double) -> Double {
+        let maxTransparent = (1.0 - minOpacity) * 100.0
+        let clamped = min(max(0.0, percent), maxTransparent)
+        return clampOpacity(((100.0 - clamped) / 100.0 * 100.0).rounded() / 100.0)
+    }
+
     init(iconSize: CGFloat = Self.defaultIconSize,
          opacity: Double = Self.defaultOpacity,
          position: DockPosition = .bottom,
@@ -1888,6 +1899,146 @@ func visibleRecentApps(_ recent: [String], running: Set<String>, pinnedIDs: Set<
 
 final class FlippedDocumentView: NSView {
     override var isFlipped: Bool { true }
+}
+
+/// 유리 판 안쪽 여백만 잡는다. 배경색을 덮지 않아 Liquid Glass 질감과 시스템 투명도 설정을 그대로 따른다.
+@MainActor func inset(_ content: NSView, x: CGFloat, y: CGFloat) -> NSView {
+    let container = NSView()
+    content.translatesAutoresizingMaskIntoConstraints = false
+    container.addSubview(content)
+    let safe = container.safeAreaLayoutGuide  // 팝오버 화살표 자리를 뺀 안쪽
+    NSLayoutConstraint.activate([
+        content.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: x),
+        content.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -x),
+        content.topAnchor.constraint(equalTo: safe.topAnchor, constant: y),
+        content.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -y),
+    ])
+    return container
+}
+
+/// Finder 에서 파일·앱을 막대에 끌어다 놓을 수 있게 받는 루트 뷰.
+/// NSGlassEffectContainerView 를 쓰면 하위 아이콘 층 위로 유리 효과가 덮어 합성되므로 일반 NSView 를 쓴다.
+@MainActor
+final class DockDropView: NSView {
+    var onExternalDrag: (([URL], NSPoint) -> NSDragOperation)?
+    var onExternalExit: (() -> Void)?
+    var onExternalDrop: (([URL], NSPoint) -> Bool)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func attachBar(_ bar: NSView) {
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            bar.topAnchor.constraint(equalTo: topAnchor),
+            bar.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+
+    private func fileURLs(from sender: NSDraggingInfo) -> [URL] {
+        sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
+                                              options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+    }
+
+    private func screenPoint(for sender: NSDraggingInfo) -> NSPoint {
+        window?.convertPoint(toScreen: sender.draggingLocation) ?? NSEvent.mouseLocation
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let urls = fileURLs(from: sender)
+        guard !urls.isEmpty else { return [] }
+        return onExternalDrag?(urls, screenPoint(for: sender)) ?? []
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let urls = fileURLs(from: sender)
+        guard !urls.isEmpty else { return [] }
+        return onExternalDrag?(urls, screenPoint(for: sender)) ?? []
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) { onExternalExit?() }
+    override func draggingEnded(_ sender: NSDraggingInfo) { onExternalExit?() }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = fileURLs(from: sender)
+        guard !urls.isEmpty else { return false }
+        return onExternalDrop?(urls, screenPoint(for: sender)) ?? false
+    }
+}
+
+/// 유리 판(NSGlassEffectView)과 내용(글자·아이콘)을 형제 뷰로 분리해 투명도가 유리 판에만 적용되게 한 블록 컨테이너.
+@MainActor
+final class BlockPlateView: NSView {
+    let glass = NSGlassEffectView()
+    let contentStack: NSStackView
+    let bodyView: NSView
+    private var thicknessConstraint: NSLayoutConstraint?
+    private var minLengthConstraint: NSLayoutConstraint?
+    let isEmptyApps: Bool
+
+    init(content: NSStackView, isVertical: Bool, isEmptyApps: Bool, opacity: Double) {
+        self.contentStack = content
+        self.isEmptyApps = isEmptyApps
+        let body = inset(content, x: isVertical ? 0 : 12, y: isVertical ? 12 : 0)
+        self.bodyView = body
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        clipsToBounds = false
+        content.wantsLayer = true
+        content.clipsToBounds = false
+
+        glass.style = .regular
+        glass.cornerRadius = 20
+        glass.alphaValue = CGFloat(opacity)
+        glass.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(glass)
+
+        body.wantsLayer = true
+        body.clipsToBounds = false
+        body.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(body)
+
+        NSLayoutConstraint.activate([
+            glass.leadingAnchor.constraint(equalTo: leadingAnchor),
+            glass.trailingAnchor.constraint(equalTo: trailingAnchor),
+            glass.topAnchor.constraint(equalTo: topAnchor),
+            glass.bottomAnchor.constraint(equalTo: bottomAnchor),
+            body.leadingAnchor.constraint(equalTo: leadingAnchor),
+            body.trailingAnchor.constraint(equalTo: trailingAnchor),
+            body.topAnchor.constraint(equalTo: topAnchor),
+            body.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
+        let thickness = isVertical
+            ? widthAnchor.constraint(equalToConstant: 64)
+            : heightAnchor.constraint(equalToConstant: 64)
+        thickness.isActive = true
+        thicknessConstraint = thickness
+
+        if isEmptyApps {
+            let minLen = isVertical
+                ? heightAnchor.constraint(greaterThanOrEqualToConstant: 68)
+                : widthAnchor.constraint(greaterThanOrEqualToConstant: 68)
+            minLen.isActive = true
+            minLengthConstraint = minLen
+        }
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func applyMetrics(iconSize: CGFloat, opacity: Double) {
+        let thickness = iconSize + 20
+        thicknessConstraint?.constant = thickness
+        minLengthConstraint?.constant = iconSize + 24
+        glass.cornerRadius = min(32, max(14, (thickness * 0.3125).rounded()))
+        glass.alphaValue = CGFloat(opacity)
+    }
 }
 
 /// 폴더 스택 팝오버의 스크롤 뷰를 너비·높이 제약과 위에서부터 보이는 뒤집힌 문서 뷰로 구성한다.

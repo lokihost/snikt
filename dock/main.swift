@@ -327,49 +327,6 @@ final class FolderPanel: NSPanel {
     }
 }
 
-/// Finder 에서 .app 을 막대에 끌어다 놓을 수 있게 받는 Liquid Glass 묶음 뷰.
-final class DockDropView: NSGlassEffectContainerView {
-    var onExternalDrag: (([URL], NSPoint) -> NSDragOperation)?
-    var onExternalExit: (() -> Void)?
-    var onExternalDrop: (([URL], NSPoint) -> Bool)?
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        registerForDraggedTypes([.fileURL])
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    private func fileURLs(from sender: NSDraggingInfo) -> [URL] {
-        sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
-                                              options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-    }
-
-    private func screenPoint(for sender: NSDraggingInfo) -> NSPoint {
-        window?.convertPoint(toScreen: sender.draggingLocation) ?? NSEvent.mouseLocation
-    }
-
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let urls = fileURLs(from: sender)
-        guard !urls.isEmpty else { return [] }
-        return onExternalDrag?(urls, screenPoint(for: sender)) ?? []
-    }
-
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let urls = fileURLs(from: sender)
-        guard !urls.isEmpty else { return [] }
-        return onExternalDrag?(urls, screenPoint(for: sender)) ?? []
-    }
-
-    override func draggingExited(_ sender: NSDraggingInfo?) { onExternalExit?() }
-    override func draggingEnded(_ sender: NSDraggingInfo) { onExternalExit?() }
-
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        let urls = fileURLs(from: sender)
-        guard !urls.isEmpty else { return false }
-        return onExternalDrop?(urls, screenPoint(for: sender)) ?? false
-    }
-}
-
 final class Gauge: NSView {
     let pct: Double?
     init(_ pct: Double?) {
@@ -403,21 +360,6 @@ final class Gauge: NSView {
     stack.spacing = spacing
     stack.alignment = align
     return stack
-}
-
-/// 유리 판 안쪽 여백만 잡는다. 배경색을 덮지 않아 Liquid Glass 질감과 시스템 투명도 설정을 그대로 따른다.
-@MainActor func inset(_ content: NSView, x: CGFloat, y: CGFloat) -> NSView {
-    let container = NSView()
-    content.translatesAutoresizingMaskIntoConstraints = false
-    container.addSubview(content)
-    let safe = container.safeAreaLayoutGuide  // 팝오버 화살표 자리를 뺀 안쪽
-    NSLayoutConstraint.activate([
-        content.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: x),
-        content.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -x),
-        content.topAnchor.constraint(equalTo: safe.topAnchor, constant: y),
-        content.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -y),
-    ])
-    return container
 }
 
 /// 메뉴 안에서 끌고 있는 동안 즉시 반영하고 마우스를 놓을 때 한 번만 저장하는 슬라이더.
@@ -456,72 +398,6 @@ final class MenuSlider: NSSlider {
         let ok = super.accessibilityPerformDecrement()
         if ok { onPressJump?(doubleValue) ?? onDrag?(doubleValue); onCommit?(doubleValue) }
         return ok
-    }
-}
-
-/// 유리 판(NSGlassEffectView)과 내용(글자·아이콘)을 형제 뷰로 분리해 투명도가 유리 판에만 적용되게 한 블록 컨테이너.
-final class BlockPlateView: NSView {
-    let glass = NSGlassEffectView()
-    let contentStack: NSStackView
-    private var thicknessConstraint: NSLayoutConstraint?
-    private var minLengthConstraint: NSLayoutConstraint?
-    let isEmptyApps: Bool
-
-    init(content: NSStackView, isVertical: Bool, isEmptyApps: Bool, opacity: Double) {
-        self.contentStack = content
-        self.isEmptyApps = isEmptyApps
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-        wantsLayer = true
-        clipsToBounds = false
-        content.wantsLayer = true
-        content.clipsToBounds = false
-
-        glass.style = .regular
-        glass.cornerRadius = 20
-        glass.alphaValue = CGFloat(opacity)
-        glass.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(glass)
-
-        let body = inset(content, x: isVertical ? 0 : 12, y: isVertical ? 12 : 0)
-        body.wantsLayer = true
-        body.clipsToBounds = false
-        body.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(body)
-
-        NSLayoutConstraint.activate([
-            glass.leadingAnchor.constraint(equalTo: leadingAnchor),
-            glass.trailingAnchor.constraint(equalTo: trailingAnchor),
-            glass.topAnchor.constraint(equalTo: topAnchor),
-            glass.bottomAnchor.constraint(equalTo: bottomAnchor),
-            body.leadingAnchor.constraint(equalTo: leadingAnchor),
-            body.trailingAnchor.constraint(equalTo: trailingAnchor),
-            body.topAnchor.constraint(equalTo: topAnchor),
-            body.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
-
-        let thickness = isVertical
-            ? widthAnchor.constraint(equalToConstant: 64)
-            : heightAnchor.constraint(equalToConstant: 64)
-        thickness.isActive = true
-        thicknessConstraint = thickness
-
-        if isEmptyApps {
-            let minLen = isVertical
-                ? heightAnchor.constraint(greaterThanOrEqualToConstant: 68)
-                : widthAnchor.constraint(greaterThanOrEqualToConstant: 68)
-            minLen.isActive = true
-            minLengthConstraint = minLen
-        }
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    func applyMetrics(iconSize: CGFloat, opacity: Double) {
-        let thickness = iconSize + 20
-        thicknessConstraint?.constant = thickness
-        minLengthConstraint?.constant = iconSize + 24
-        glass.cornerRadius = min(32, max(14, (thickness * 0.3125).rounded()))
-        glass.alphaValue = CGFloat(opacity)
     }
 }
 
@@ -751,12 +627,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         glassContainer.menu = menu
         usageButton.menu = usageMenu  // 손쉬운 사용의 '메뉴 보기'는 버튼 자신의 메뉴만 연다
 
-        glassContainer.spacing = 0  // 블록 사이는 띄운 채 유리 렌더링만 한 묶음으로 처리한다
         glassContainer.wantsLayer = true
         glassContainer.clipsToBounds = false
         bar.wantsLayer = true
         bar.clipsToBounds = false
-        glassContainer.contentView = bar
+        glassContainer.attachBar(bar)
         glassContainer.onExternalDrag = { [weak self] urls, point in self?.handleExternalDrag(urls: urls, at: point) ?? [] }
         glassContainer.onExternalExit = { [weak self] in self?.handleExternalExit() }
         glassContainer.onExternalDrop = { [weak self] urls, point in self?.handleExternalDrop(urls: urls, at: point) ?? false }
@@ -4062,19 +3937,19 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
             let opacityItem = makeSliderMenuItem(
                 title: "투명도",
-                value: config.appearance.opacity,
-                min: Appearance.minOpacity,
-                max: Appearance.maxOpacity,
-                format: { "\(Int(($0 * 100).rounded()))%" },
+                value: Appearance.transparencyPercent(fromOpacity: config.appearance.opacity),
+                min: 0,
+                max: Appearance.transparencyPercent(fromOpacity: Appearance.minOpacity),
+                format: { "\(Int($0.rounded()))%" },
                 action: #selector(opacitySliderMoved(_:)),
                 onLiveChange: { [weak self] val in
                     guard let self else { return }
-                    self.config.appearance.opacity = Appearance.clampOpacity(val)
+                    self.config.appearance.opacity = Appearance.opacity(fromTransparencyPercent: val)
                     self.applyOpacity()
                 },
                 onCommitValue: { [weak self] val in
                     guard let self else { return }
-                    let finalOpacity = Appearance.clampOpacity((val * 100).rounded() / 100)
+                    let finalOpacity = Appearance.opacity(fromTransparencyPercent: val)
                     self.config.appearance.opacity = finalOpacity
                     self.applyOpacity()
                     self.commitAppearance({ var a = $0; a.opacity = finalOpacity; return a }, fallback: snapshot)
