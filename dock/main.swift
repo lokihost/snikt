@@ -528,7 +528,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     let resourceQueue = DispatchQueue(label: "lab.docklab.resource", qos: .utility)
     let resourceSampler = ProcessResourceSampler()
     var resourcePollInFlight = false
+    var lastResourceSampleUptime: TimeInterval?
     var cachedAppResources: [String: AppResourceUsage] = [:]
+    let resourceSlotHeights = NSHashTable<NSLayoutConstraint>.weakObjects()
     var cachedWindowsByPID: [pid_t: [AXWindowSnapshot]] = [:]
     var cachedBadgesByBundleID: [String: String] = [:]
     var cachedBadgesByTitle: [String: String] = [:]
@@ -678,13 +680,23 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         for plate in blockPlates() {
             plate.applyMetrics(iconSize: iconW, opacity: opacity)
         }
+        let slotH = resourceSlotHeight(forIconSize: iconW)
+        for constraint in resourceSlotHeights.allObjects where (constraint.firstItem as? NSView)?.window != nil {
+            constraint.constant = slotH
+        }
         let resFontSize = resourceLabelFontSize(forIconSize: iconW)
         let resFont = NSFont.monospacedDigitSystemFont(ofSize: resFontSize, weight: .medium)
+        let compact = iconW <= 28
         for plate in blockPlates() {
             for view in plate.contentStack.arrangedSubviews {
                 if let btn = tileButton(for: view) {
                     btn.cpuLabel?.font = resFont
                     btn.ramLabel?.font = resFont
+                    if let cpuLbl = btn.cpuLabel, let ramLbl = btn.ramLabel, !btn.appID.isEmpty {
+                        let lines = formatAppResourceLines(cachedAppResources[btn.appID], compact: compact)
+                        cpuLbl.stringValue = lines.cpu
+                        ramLbl.stringValue = lines.ram
+                    }
                 }
             }
         }
@@ -876,10 +888,18 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     // MARK: 실행 중 앱별 CPU·RAM % (libproc, 백그라운드 3초 갱신)
 
     @objc func refreshAppResources() {
+        pollAppResources(force: false)
+    }
+
+    func pollAppResources(force: Bool) {
         guard !isBarAutoHidden, !resourcePollInFlight else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force, shouldSkipResourceSample(now: now, lastSample: lastResourceSampleUptime) {
+            return
+        }
         var seen: Set<String> = []
         let roots: [RunningAppProcessRoot] = NSWorkspace.shared.runningApplications.compactMap { app in
-            guard app.activationPolicy == .regular && !app.isTerminated else { return nil }
+            guard app.activationPolicy == .regular && !app.isTerminated && app.processIdentifier > 0 else { return nil }
             let id = app.bundleIdentifier ?? "pid:\(app.processIdentifier)"
             guard seen.insert(id).inserted else { return nil }
             let prefix = app.bundleURL?.path ?? ""
@@ -892,6 +912,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             }
             return
         }
+        lastResourceSampleUptime = now
         resourcePollInFlight = true
         let sampler = resourceSampler
         resourceQueue.async { [weak self] in
@@ -906,11 +927,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func applyResourcesToVisibleTiles() {
+        let compact = currentIconWidth() <= 28
         for plate in blockPlates() {
             for view in plate.contentStack.arrangedSubviews {
                 guard let btn = tileButton(for: view), !btn.appID.isEmpty,
                       let cpuLbl = btn.cpuLabel, let ramLbl = btn.ramLabel else { continue }
-                let lines = formatAppResourceLines(cachedAppResources[btn.appID])
+                let lines = formatAppResourceLines(cachedAppResources[btn.appID], compact: compact)
                 cpuLbl.stringValue = lines.cpu
                 ramLbl.stringValue = lines.ram
             }
@@ -1226,6 +1248,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 panel.alphaValue = 1
                 performLayoutBar(animatedDuration: 0)
             }
+            // 자동 가리기에서 복귀 시 숨어 있던 구간을 평균내지 않도록 기준을 초기화하고 즉시 재수집한다.
+            let sampler = resourceSampler
+            resourceQueue.async { sampler.resetBaseline() }
+            pollAppResources(force: true)
         }
     }
 
@@ -1611,6 +1637,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         )
         button.cpuLabel = built.cpuLabel
         button.ramLabel = built.ramLabel
+        if let hCon = built.resourceSlotHeightConstraint {
+            resourceSlotHeights.add(hCon)
+        }
         return built.container
     }
 
@@ -3054,7 +3083,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         caption.lineBreakMode = .byTruncatingTail
         caption.widthAnchor.constraint(equalToConstant: cellSize.width - 4).isActive = true
 
-        let mark = makeRunningMarkView(visible: entry.running, isVertical: false)
+        let mark = makeRunningMarkView(visible: entry.running)
         let cell = stack([button, caption, mark], .vertical, spacing: 2, align: .centerX)
         cell.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
