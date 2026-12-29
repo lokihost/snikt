@@ -21,10 +21,10 @@ func show(_ blocks: [Block], _ running: [String], needsUsage: Bool = false) -> [
 }
 let work = Block(type: .apps, title: " 일 ", apps: ["a", "b", "a", "missing"])
 let play = Block(type: .apps, title: "", apps: ["c", "b"])
-check("설정 순서, apps 여러 개면 첫 apps 자리로 병합, 중복·미설치 제외, running 은 나머지만, 별도 trash 블록 없음",
+check("설정 순서, apps 여러 개면 첫 apps 자리·제목으로 병합, 중복·미설치 제외, running 은 나머지만, 별도 trash 블록 없음",
       show([Block(type: .usage), work, Block(type: .running), play], ["c", "d", "b", "d"]) == [
     ShownBlock(type: .usage),
-    ShownBlock(type: .apps, apps: [
+    ShownBlock(type: .apps, title: "일", apps: [
         AppEntry(id: "a", running: false),
         AppEntry(id: "b", running: true),
         AppEntry(id: "c", running: true),
@@ -34,7 +34,7 @@ check("설정 순서, apps 여러 개면 첫 apps 자리로 병합, 중복·미�
 check("빈 running 은 안 그리고, apps 는 서랍·휴지통을 담으므로 비어도 단일 판으로 항상 표시",
       show([Block(type: .apps, title: "빈"), Block(type: .apps, apps: ["missing"]), play, Block(type: .running)], ["c"]).map(\.type) == [.apps]
       && show([Block(type: .apps, title: "빈"), Block(type: .running)], []) == [ShownBlock(type: .apps, title: "빈", items: [], blockIndex: 0)]
-      && blocksToShow([Block(type: .apps, title: "빈"), play], running: [], installed: { $0 != "missing" }, includeEmptyApps: true).map(\.blockIndex) == [0])
+      && blocksToShow([Block(type: .apps, title: "빈"), play], running: [], installed: { $0 != "missing" }).map(\.blockIndex) == [0])
 check("running·usage 는 하나씩이고 레거시 trash 는 단일 apps 로 흡수",
       show([Block(type: .running), Block(type: .usage), Block(type: .trash), Block(type: .running), Block(type: .usage), Block(type: .trash)], ["a"]).map(\.type) == [.apps, .running, .usage])
 check("기본 배치 블록은 단일 apps → running → usage (휴지통은 apps 판 내부 끝)",
@@ -74,10 +74,10 @@ let movedFromMulti = movePinnedApp("com.apple.Safari", in: [
     Block(type: .apps, title: "개발", apps: ["com.dev.a", "com.dev.b"]),
     Block(type: .running),
 ], toBlock: 1, before: "com.dev.b")
-check("다중 apps 상태에서 이동 시 단일 apps 블록으로 병합된 채 지정 자리로 이동하고 두 번째 apps 블록 남지 않음",
+check("다중 apps 상태에서 이동 시 첫 블록 제목을 유지한 단일 apps 블록으로 병합된 채 지정 자리로 이동하고 두 번째 apps 블록 남지 않음",
       movedFromMulti.filter { $0.type == .apps }.count == 1
       && movedFromMulti[0].apps == ["com.apple.finder", "com.apple.Terminal", "com.dev.a", "com.apple.Safari", "com.dev.b"]
-      && movedFromMulti[0].title == nil)
+      && movedFromMulti[0].title == "기본")
 check("running 앱을 apps 블록 특정 자리에 끌어서 고정(엉뚱한 blockIndex 여도 단일 apps 블록으로 고정)",
       movePinnedApp("com.run.app", in: editBlocksBase, toBlock: 9, before: "com.dev.a")[0].apps == ["com.apple.finder", "com.apple.Safari", "com.apple.Terminal", "com.run.app", "com.dev.a", "com.dev.b"]
       && movePinnedApp("com.run.app", in: editBlocksBase, toBlock: 9, before: "com.dev.a").filter { $0.type == .apps }.count == 1)
@@ -1009,7 +1009,7 @@ do {
     let dropRoot = DockDropView(frame: .zero)
     let testBar = NSStackView()
     let iconRow = NSStackView(views: [NSButton(title: "A", target: nil, action: nil)])
-    let plate = BlockPlateView(content: iconRow, isVertical: false, isEmptyApps: false, opacity: 0.2)
+    let plate = BlockPlateView(content: iconRow, isVertical: false, opacity: 0.2)
     testBar.addArrangedSubview(plate)
     dropRoot.attachBar(testBar)
     var hasGlassAncestor = false
@@ -1188,8 +1188,8 @@ do {
                     builtStop.container.layoutSubtreeIfNeeded()
                     let rowRun = NSStackView(views: [builtRun.container])
                     let rowStop = NSStackView(views: [builtStop.container])
-                    let plateRun = BlockPlateView(content: rowRun, isVertical: false, isEmptyApps: false, opacity: 0.2, resourceStyle: style)
-                    let plateStop = BlockPlateView(content: rowStop, isVertical: false, isEmptyApps: false, opacity: 0.2, resourceStyle: style)
+                    let plateRun = BlockPlateView(content: rowRun, isVertical: false, opacity: 0.2, resourceStyle: style)
+                    let plateStop = BlockPlateView(content: rowStop, isVertical: false, opacity: 0.2, resourceStyle: style)
                     plateRun.applyMetrics(iconSize: sz, opacity: 0.2, resourceStyle: style)
                     plateStop.applyMetrics(iconSize: sz, opacity: 0.2, resourceStyle: style)
                     plateRun.layoutSubtreeIfNeeded()
@@ -1347,7 +1347,7 @@ do {
         .app("com.apple.Safari"),
         .app("dev.baton.desktop"),
         .folder(AppFolder(name: "작업", apps: ["com.dev.one", "com.dev.two"])),
-        .app("com.dev.solo"),
+        .folder(AppFolder(name: "단일해제", apps: ["com.dev.solo"])),
     ]
     check("0.6 다중 apps 블록 병합 + 레거시 trash 통합: 첫 apps 자리 순서·폴더 유지 병합, 중복 제거, 별도 trash 제거, 날짜 1회 백업 후 저장",
           mergedLoaded.blocks.map(\.type) == [.usage, .apps, .running]
@@ -1413,7 +1413,7 @@ do {
         let stackView = NSStackView(views: containers)
         stackView.orientation = position.isVertical ? .vertical : .horizontal
         stackView.spacing = 6
-        let plate = BlockPlateView(content: stackView, isVertical: position.isVertical, isEmptyApps: false, opacity: 0.2, resourceStyle: .gauge)
+        let plate = BlockPlateView(content: stackView, isVertical: position.isVertical, opacity: 0.2, resourceStyle: .gauge)
         let host = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 400), styleMask: [.borderless], backing: .buffered, defer: false)
         host.contentView?.addSubview(plate)
         plate.layoutSubtreeIfNeeded()
@@ -1472,6 +1472,96 @@ do {
           && dropOverTrashV == .move(blockIndex: 0, beforeAppID: nil)
           && shownFrontEntries.first == .drawer && shownFrontEntries.last == .trash
           && shownEndEntries.first == .drawer && shownEndEntries.last == .trash)
+
+    // 리뷰 1 must 1 회귀: 다중 apps 병합 시 중복 제거 뒤 1개 남은 폴더(이름·추가 키), 원래 빈 폴더, 첫 블록 제목, 두 번째 블록의 비중복 추가 키 보존
+    let r1Root = FileManager.default.temporaryDirectory.appendingPathComponent("dock-r1-must1-\(UUID().uuidString)")
+    let r1ConfigURL = r1Root.appendingPathComponent("DockLab/config.json")
+    let r1BackupDir = r1Root.appendingPathComponent("backup")
+    try FileManager.default.createDirectory(at: r1ConfigURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let r1RawJSON = #"""
+    {
+      "blocks": [
+        {"type": "apps", "title": "First", "apps": ["a"], "color": 1},
+        {"type": "apps", "title": "Second", "apps": [{"folder": "Work", "apps": ["a", "b"], "color": "red"}, {"folder": "Keep", "apps": []}, "c"], "color": 2, "note": "from-second", "tint": "blue"}
+      ]
+    }
+    """#
+    try Data(r1RawJSON.utf8).write(to: r1ConfigURL)
+    let r1Loaded = try Config.load(from: r1ConfigURL, backupDirectory: r1BackupDir, now: fixedNow)
+    let r1DiskRaw = try JSONSerialization.jsonObject(with: Data(contentsOf: r1ConfigURL)) as? [String: Any]
+    let r1DiskBlocks = r1DiskRaw?["blocks"] as? [[String: Any]]
+    try? FileManager.default.removeItem(at: r1Root)
+
+    check("리뷰 1 must 1: 다중 apps 병합 시 1개 남은 폴더 이름·추가 키, 빈 폴더, 첫 블록 제목, 뒤 블록 모르는 키 보존",
+          r1Loaded.blocks.count == 1
+          && r1Loaded.blocks[0].title == "First"
+          && r1Loaded.blocks[0].apps == [
+              .app("a"),
+              .folder(AppFolder(name: "Work", apps: ["b"], extraFields: ["color": .string("red")])),
+              .folder(AppFolder(name: "Keep", apps: [])),
+              .app("c"),
+          ]
+          && (r1DiskBlocks?[0]["color"] as? Int) == 1
+          && (r1DiskBlocks?[0]["note"] as? String) == "from-second"
+          && (r1DiskBlocks?[0]["tint"] as? String) == "blue")
+
+    // 리뷰 1 should 1 회귀: 앱 열기가 실패하거나 URL 없는 타일의 PID 활성화 실패 시 ⌥ / ⌥⌘ 후속 가리기 차단
+    check("리뷰 1 should 1: 앱 열기 오류 또는 URL 부재+미활성화 시 다른 앱을 숨기지 않음",
+          shouldPerformPostOpenHide(hasAppURL: true, activatedFallbackPIDApp: false, openErrorPresent: false) == true
+          && shouldPerformPostOpenHide(hasAppURL: true, activatedFallbackPIDApp: false, openErrorPresent: true) == false
+          && shouldPerformPostOpenHide(hasAppURL: false, activatedFallbackPIDApp: true, openErrorPresent: false) == true
+          && shouldPerformPostOpenHide(hasAppURL: false, activatedFallbackPIDApp: false, openErrorPresent: false) == false)
+
+    // 리뷰 1 should 2 회귀: 외부 .app 끌기 시 빈칸 개폐로 휴지통이 25pt 밀려도 기준 자리(baseline) 판정으로 진동 없음
+    let baselineTrash = CGRect(x: 575, y: 12, width: 48, height: 48)
+    let shiftedTrash = CGRect(x: 600, y: 12, width: 48, height: 48)
+    let steadyRightPoint = CGPoint(x: 632, y: 30) // 밀린 휴지통 안이지만 기준 휴지통 밖
+    var placeholderOpen = true
+    var verdictsRight: [Bool] = []
+    for _ in 0..<8 {
+        let liveRect = placeholderOpen ? shiftedTrash : baselineTrash
+        let overTrash = isExternalDragOverTrash(point: steadyRightPoint, liveTrashRect: liveRect, baselineTrashRect: baselineTrash, isAppBundleDrag: true)
+        verdictsRight.append(overTrash)
+        placeholderOpen = !overTrash
+    }
+    let steadyInsidePoint = CGPoint(x: 590, y: 30) // 기준 휴지통 안
+    var verdictsInside: [Bool] = []
+    for _ in 0..<8 {
+        let liveRect = placeholderOpen ? shiftedTrash : baselineTrash
+        let overTrash = isExternalDragOverTrash(point: steadyInsidePoint, liveTrashRect: liveRect, baselineTrashRect: baselineTrash, isAppBundleDrag: true)
+        verdictsInside.append(overTrash)
+        placeholderOpen = !overTrash
+    }
+    let normalFileOnShifted = isExternalDragOverTrash(point: steadyRightPoint, liveTrashRect: shiftedTrash, baselineTrashRect: baselineTrash, isAppBundleDrag: false)
+    check("리뷰 1 should 2: .app 끌기 중 포인터 정지 시 8회 연속 평가해도 휴지통/고정 판정이 진동하지 않음",
+          verdictsRight == Array(repeating: false, count: 8)
+          && verdictsInside == Array(repeating: true, count: 8)
+          && normalFileOnShifted == true)
+
+    // 리뷰 1 should 3 회귀: 백업이나 저장이 실패해도 원본 파일은 보존하고 병합된 설정을 메모리에 돌려주며 migrationError 보고
+    let r1FailRoot = FileManager.default.temporaryDirectory.appendingPathComponent("dock-r1-should3-\(UUID().uuidString)")
+    let r1FailConfigURL = r1FailRoot.appendingPathComponent("DockLab/config.json")
+    let r1BlockedBackupFile = r1FailRoot.appendingPathComponent("not-a-directory")
+    try FileManager.default.createDirectory(at: r1FailConfigURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("block".utf8).write(to: r1BlockedBackupFile) // 파일이 가로막아 백업 폴더 생성 실패 유도
+    let validNeedsMergeData = Data(#"{"blocks":[{"type":"apps","apps":["com.apple.finder"]},{"type":"apps","apps":["com.apple.Safari"]},{"type":"trash"}]}"#.utf8)
+    try validNeedsMergeData.write(to: r1FailConfigURL)
+    let fallbackLoaded = try Config.loadWithMigrationWarning(from: r1FailConfigURL, backupDirectory: r1BlockedBackupFile, now: fixedNow)
+    let diskStillOriginal = (try? Data(contentsOf: r1FailConfigURL)) == validNeedsMergeData
+    try? FileManager.default.removeItem(at: r1FailRoot)
+
+    check("리뷰 1 should 3: 백업/저장 실패 시 원본 보존 + 예외 대신 병합된 설정을 메모리에 반환 + migrationError 전달",
+          fallbackLoaded.config.blocks == [Block(type: .apps, apps: ["com.apple.finder", "com.apple.Safari"])]
+          && fallbackLoaded.migrationError != nil
+          && diskStillOriginal)
+
+    // 리뷰 1 nit 4 회귀: DOCKLAB_SUPPORT_DIR 만 지정한 격리 실행은 실제 ~/.baton/backup 대신 지원 폴더 아래 backup 사용
+    let defaultHomeBackup = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".baton/backup")
+    check("리뷰 1 nit 4: DOCKLAB_SUPPORT_DIR 지정 시 백업 경로가 지원 폴더 하위 backup 으로 자동 격리됨",
+          Config.resolvedBackupDirectory(explicit: nil, env: ["DOCKLAB_SUPPORT_DIR": "/tmp/iso-dock"]) == URL(fileURLWithPath: "/tmp/iso-dock/backup")
+          && Config.resolvedBackupDirectory(explicit: nil, env: ["DOCKLAB_SUPPORT_DIR": "/tmp/iso-dock", "DOCKLAB_BACKUP_DIR": "/tmp/custom-bak"]) == URL(fileURLWithPath: "/tmp/custom-bak")
+          && Config.resolvedBackupDirectory(explicit: URL(fileURLWithPath: "/tmp/exp"), env: ["DOCKLAB_BACKUP_DIR": "/tmp/custom-bak"]) == URL(fileURLWithPath: "/tmp/exp")
+          && Config.resolvedBackupDirectory(explicit: nil, env: [:]) == defaultHomeBackup)
 }
 
 check("셸을 거치지 않음", try runCommand(["/bin/echo", "$HOME;", "a b"]) == Data("$HOME; a b\n".utf8))

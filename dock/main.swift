@@ -591,6 +591,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var isExternalDragging = false
     var pendingAppsRefresh = false
     var externalBaselineDropAreas: [AppsBlockDropArea]?
+    var externalBaselineTrashRect: NSRect?
     var externalStickyOnto: StickyOntoTarget?
     var dropPlaceholder: NSView?
     var dropPlaceholderMainConstraint: NSLayoutConstraint?
@@ -966,8 +967,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         DispatchQueue.main.async { self.refreshApps() }
     }
 
-    func refreshApps(forDragTransition: Bool = false) {
-        if !forDragTransition && (isDragging || isExternalDragging) {
+    func refreshApps() {
+        if isDragging || isExternalDragging {
             pendingAppsRefresh = true
             return
         }
@@ -988,7 +989,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let orientationChanged = position != renderedPosition
         let blocks = blocksToShow(config.blocks, running: order, installed: {
             NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil
-        }, needsUsage: configError != nil, includeEmptyApps: isDragging || isExternalDragging)
+        }, needsUsage: configError != nil)
         guard orientationChanged || blocks != shown else { return }
 
         if orientationChanged {
@@ -1124,7 +1125,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         let row = stack(tiles, position.isVertical ? .vertical : .horizontal, spacing: 6,
                         align: position.isVertical ? .centerX : .centerY)
-        recentPlate = BlockPlateView(content: row, isVertical: position.isVertical, isEmptyApps: false, opacity: config.appearance.opacity, resourceStyle: resourceStyle)
+        recentPlate = BlockPlateView(content: row, isVertical: position.isVertical, opacity: config.appearance.opacity, resourceStyle: resourceStyle)
     }
 
     func refreshStacksPlate() {
@@ -1162,7 +1163,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         let row = stack(tiles, position.isVertical ? .vertical : .horizontal, spacing: 6,
                         align: position.isVertical ? .centerX : .centerY)
-        stacksPlate = BlockPlateView(content: row, isVertical: position.isVertical, isEmptyApps: false, opacity: config.appearance.opacity, resourceStyle: resourceStyle)
+        stacksPlate = BlockPlateView(content: row, isVertical: position.isVertical, opacity: config.appearance.opacity, resourceStyle: resourceStyle)
     }
 
     @objc func toggleStackPopover(_ sender: BarButton) {
@@ -1733,7 +1734,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             }
             let row = stack(tiles, position.isVertical ? .vertical : .horizontal, spacing: 6,
                             align: position.isVertical ? .centerX : .centerY)
-            let plate = BlockPlateView(content: row, isVertical: position.isVertical, isEmptyApps: false, opacity: config.appearance.opacity, resourceStyle: resourceStyle)
+            let plate = BlockPlateView(content: row, isVertical: position.isVertical, opacity: config.appearance.opacity, resourceStyle: resourceStyle)
             minimizedPlate = plate
             positionAuxiliaryPlates()
         }
@@ -1840,7 +1841,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let isVertical = position.isVertical
         var views: [NSView] = switch block.type {
         case .usage: [usageButton]
-        case .trash: [trashTile(position: position)]
+        case .trash: []
         case .apps:
             appsPlateEntries(for: block.items).map { entry in
                 switch entry {
@@ -1867,7 +1868,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         let row = stack(views, isVertical ? .vertical : .horizontal, spacing: 6, align: isVertical ? .centerX : .centerY)
         let plate = BlockPlateView(content: row, isVertical: isVertical,
-                                   isEmptyApps: false,
                                    opacity: config.appearance.opacity,
                                    resourceStyle: resourceStyle)
         plate.menu = block.type == .usage ? usageMenu : menu
@@ -2157,12 +2157,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         tileButton(for: view)?.pinnedTarget
     }
 
-    func hasHiddenAppsBlock() -> Bool {
-        config.blocks.enumerated().contains { index, block in
-            block.type == .apps && !shown.contains { $0.type == .apps && $0.blockIndex == index }
-        }
-    }
-
     func appsDropAreas(excluding excludedTile: NSView? = nil) -> [AppsBlockDropArea] {
         let iconLen = currentIconWidth()
         return appsBlockRows.keys.sorted().compactMap { blockIndex in
@@ -2381,7 +2375,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                     self.suppressNextFolderToggle = nil
                     self.closeExpandedFolder()
                     self.isDragging = true
-                    if self.hasHiddenAppsBlock() { self.refreshApps(forDragTransition: true) }
                     button.tileView?.isHidden = true
                     let g = self.makeDragGhost(image: button.image, size: iconW)
                     ghost = g
@@ -2464,7 +2457,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                     self.suppressNextFolderToggle = nil
                     self.closeExpandedFolder()
                     self.isDragging = true
-                    if self.hasHiddenAppsBlock() { self.refreshApps(forDragTransition: true) }
                     button.tileView?.isHidden = true
                     let g = self.makeDragGhost(image: button.image, size: iconW)
                     ghost = g
@@ -2565,10 +2557,24 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         return nil
     }
 
-    func isPointOverTrash(_ screenPoint: NSPoint) -> Bool {
-        guard let tb = trashButton, tb.window === panel else { return false }
-        let rect = panel.convertToScreen(tb.convert(tb.bounds, to: nil)).insetBy(dx: -2, dy: -2)
-        return rect.contains(screenPoint)
+    func liveTrashHitRect() -> NSRect? {
+        guard let tb = trashButton, tb.window === panel else { return nil }
+        return panel.convertToScreen(tb.convert(tb.bounds, to: nil)).insetBy(dx: -2, dy: -2)
+    }
+
+    func isPointOverTrash(_ screenPoint: NSPoint, isAppBundleDrag: Bool) -> Bool {
+        if isAppBundleDrag,
+           externalBaselineTrashRect == nil,
+           dropPlaceholder == nil,
+           retiringPlaceholders.isEmpty {
+            externalBaselineTrashRect = liveTrashHitRect()
+        }
+        return isExternalDragOverTrash(
+            point: screenPoint,
+            liveTrashRect: liveTrashHitRect(),
+            baselineTrashRect: externalBaselineTrashRect,
+            isAppBundleDrag: isAppBundleDrag
+        )
     }
 
     func setHighlightedButton(_ nextButton: BarButton?) {
@@ -2580,12 +2586,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     func handleExternalDrag(urls: [URL], at point: NSPoint) -> NSDragOperation {
         hideNameBalloon()
-        if isPointOverTrash(point) {
+        let allApps = !urls.isEmpty && urls.allSatisfy { $0.pathExtension.lowercased() == "app" && Bundle(url: $0)?.bundleIdentifier != nil }
+        if isPointOverTrash(point, isAppBundleDrag: allApps) {
             clearDropPlaceholder(animate: true)
             setHighlightedButton(trashButton)
             return .move
         }
-        let allApps = !urls.isEmpty && urls.allSatisfy { $0.pathExtension.lowercased() == "app" && Bundle(url: $0)?.bundleIdentifier != nil }
         if !allApps {
             clearDropPlaceholder(animate: true)
             if let targetBtn = barButton(at: point), appURL(for: targetBtn.appID, fallback: targetBtn.url) != nil {
@@ -2599,9 +2605,11 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         if !isExternalDragging {
             isExternalDragging = true
             closeExpandedFolder()
-            if hasHiddenAppsBlock() { refreshApps(forDragTransition: true) }
             layoutBar()
             externalBaselineDropAreas = appsDropAreas()
+            if externalBaselineTrashRect == nil {
+                externalBaselineTrashRect = liveTrashHitRect()
+            }
             externalStickyOnto = nil
         }
         let drop = externalClassify(urls: urls, at: point)
@@ -2625,6 +2633,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         clearDropPlaceholder(animate: true)
         clearHighlightedDropTarget()
         externalBaselineDropAreas = nil
+        externalBaselineTrashRect = nil
         externalStickyOnto = nil
         guard isExternalDragging else { return }
         isExternalDragging = false
@@ -2633,11 +2642,13 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     func handleExternalDrop(urls: [URL], at point: NSPoint) -> Bool {
         hideNameBalloon()
-        if isPointOverTrash(point) {
+        let allApps = !urls.isEmpty && urls.allSatisfy { $0.pathExtension.lowercased() == "app" && Bundle(url: $0)?.bundleIdentifier != nil }
+        if isPointOverTrash(point, isAppBundleDrag: allApps) {
             clearDropPlaceholder(animate: false)
             purgeRetiringPlaceholders()
             clearHighlightedDropTarget()
             externalBaselineDropAreas = nil
+            externalBaselineTrashRect = nil
             externalStickyOnto = nil
             isExternalDragging = false
             finishDragWithoutEdit()
@@ -2651,12 +2662,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             }
             return true
         }
-        let allApps = !urls.isEmpty && urls.allSatisfy { $0.pathExtension.lowercased() == "app" && Bundle(url: $0)?.bundleIdentifier != nil }
         if !allApps {
             clearDropPlaceholder(animate: false)
             purgeRetiringPlaceholders()
             clearHighlightedDropTarget()
             externalBaselineDropAreas = nil
+            externalBaselineTrashRect = nil
             externalStickyOnto = nil
             isExternalDragging = false
             finishDragWithoutEdit()
@@ -2675,6 +2686,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         purgeRetiringPlaceholders()
         clearHighlightedDropTarget()
         externalBaselineDropAreas = nil
+        externalBaselineTrashRect = nil
         externalStickyOnto = nil
         isExternalDragging = false
         guard configError == nil else { finishDragWithoutEdit(); return false }
@@ -3535,13 +3547,16 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             running.activate(options: [.activateAllWindows])
         }
         guard let url = sender.url else {
-            NSWorkspace.shared.runningApplications.first { "pid:\($0.processIdentifier)" == sender.appID }?.activate()
-            completion?()
+            let activated = NSWorkspace.shared.runningApplications.first { "pid:\($0.processIdentifier)" == sender.appID }?.activate() ?? false
+            if shouldPerformPostOpenHide(hasAppURL: false, activatedFallbackPIDApp: activated, openErrorPresent: false) {
+                completion?()
+            }
             return
         }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
             if let error { NSLog("앱을 열지 못함: %@", error.localizedDescription) }
-            if let completion {
+            if shouldPerformPostOpenHide(hasAppURL: true, activatedFallbackPIDApp: false, openErrorPresent: error != nil),
+               let completion {
                 DispatchQueue.main.async { completion() }
             }
         }
@@ -4073,7 +4088,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func applyConfigLoad(isStartup: Bool) {
-        let result = Result { try Config.load(from: configURL) }
+        let rawResult = Result { try Config.loadWithMigrationWarning(from: configURL) }
+        let result = rawResult.map(\.config)
+        let migrationError: Error? = if case .success(let pair) = rawResult { pair.migrationError } else { nil }
         let outcome = evaluateConfigLoad(result, configURL: configURL,
                                          previous: config, previousError: configError,
                                          hasRestoreFile: dockController.hasRestoreFile,
@@ -4103,6 +4120,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 shown = []
             }
             (config, configError, lastError) = (loaded, nil, nil)
+            if let migrationError {
+                reportError("설정 병합 저장 실패(메모리에만 적용됨)", migrationError)
+            }
             applySyncAction(outcome.syncAction, alertOnFailure: !isStartup)
             if posChanged {
                 transitionBarPosition(from: oldPosition, to: loaded.appearance.position) {

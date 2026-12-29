@@ -293,11 +293,22 @@ struct Config: Codable, Equatable {
         case stacks(([FolderStack]) -> [FolderStack])
     }
 
-    static var defaultBackupDirectory: URL {
-        if let envDir = ProcessInfo.processInfo.environment["DOCKLAB_BACKUP_DIR"], !envDir.isEmpty {
+    static func resolvedBackupDirectory(
+        explicit: URL? = nil,
+        env: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        if let explicit { return explicit }
+        if let envDir = env["DOCKLAB_BACKUP_DIR"], !envDir.isEmpty {
             return URL(fileURLWithPath: (envDir as NSString).expandingTildeInPath)
         }
+        if let supportDir = env["DOCKLAB_SUPPORT_DIR"], !supportDir.isEmpty {
+            return URL(fileURLWithPath: (supportDir as NSString).expandingTildeInPath).appending(path: "backup")
+        }
         return FileManager.default.homeDirectoryForCurrentUser.appending(path: ".baton/backup")
+    }
+
+    static var defaultBackupDirectory: URL {
+        resolvedBackupDirectory()
     }
 
     private static func writeJSON(_ object: [String: Any], to url: URL) throws {
@@ -333,15 +344,27 @@ struct Config: Codable, Equatable {
     }
 
     private static func mergeBlocks(_ next: [Block], with rawBlocks: [[String: Any]]) throws -> [[String: Any]] {
-        var seenRawApps = false
-        let filteredRaw: [[String: Any]] = rawBlocks.filter { dict in
-            let type = dict["type"] as? String
-            if type == "trash" { return false }
-            if type == "apps" {
-                if seenRawApps { return false }
-                seenRawApps = true
+        let knownAppsKeys: Set<String> = ["type", "title", "apps"]
+        var extraAppsFields: [String: Any] = [:]
+        for dict in rawBlocks where (dict["type"] as? String) == "apps" {
+            for (key, value) in dict where !knownAppsKeys.contains(key) && extraAppsFields[key] == nil {
+                extraAppsFields[key] = value
             }
-            return true
+        }
+        var seenRawApps = false
+        let filteredRaw: [[String: Any]] = rawBlocks.compactMap { dict in
+            let type = dict["type"] as? String
+            if type == "trash" { return nil }
+            if type == "apps" {
+                if seenRawApps { return nil }
+                seenRawApps = true
+                var mergedFirstApps = dict
+                for (key, value) in extraAppsFields where mergedFirstApps[key] == nil {
+                    mergedFirstApps[key] = value
+                }
+                return mergedFirstApps
+            }
+            return dict
         }
         let offset = (next.count == filteredRaw.count + 1) ? 1 : 0
         return try next.enumerated().map { idx, block in
@@ -359,8 +382,12 @@ struct Config: Codable, Equatable {
     }
 
     /// 파일이 없으면 기본값으로 만든다. 읽을 수 없는 파일은 덮어쓰지 않고 오류를 낸다.
-    /// apps 블록이 2개 이상이면 덮어쓰기 전에 원본을 ~/.baton/backup/ 아래에 날짜 붙여 1회 백업한 뒤 첫 apps 자리로 병합 저장한다.
-    static func load(from url: URL, backupDirectory: URL? = nil, now: Date = Date()) throws -> Config {
+    /// 다중 apps·옛 trash 병합이 필요할 때 백업이나 저장에 실패하면 원본은 건드리지 않고 병합된 설정만 메모리로 돌려주며 migrationError 를 함께 알린다.
+    static func loadWithMigrationWarning(
+        from url: URL,
+        backupDirectory: URL? = nil,
+        now: Date = Date()
+    ) throws -> (config: Config, migrationError: Error?) {
         if FileManager.default.fileExists(atPath: url.path) {
             let data = try Data(contentsOf: url)
             var decoded = try JSONDecoder().decode(Config.self, from: data)
@@ -369,20 +396,28 @@ struct Config: Codable, Equatable {
                 guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                     throw Failure("설정 파일 최상위가 JSON 객체가 아닙니다.")
                 }
-                _ = try backupConfigOnce(data, in: backupDirectory ?? defaultBackupDirectory, now: now)
                 decoded.blocks = coalesced.blocks
-                var raw = object
-                let existingRawBlocks = raw["blocks"] as? [[String: Any]] ?? []
-                raw["blocks"] = try mergeBlocks(coalesced.blocks, with: existingRawBlocks)
-                try writeJSON(raw, to: url)
+                do {
+                    _ = try backupConfigOnce(data, in: resolvedBackupDirectory(explicit: backupDirectory), now: now)
+                    var raw = object
+                    let existingRawBlocks = raw["blocks"] as? [[String: Any]] ?? []
+                    raw["blocks"] = try mergeBlocks(coalesced.blocks, with: existingRawBlocks)
+                    try writeJSON(raw, to: url)
+                } catch {
+                    return (decoded, error)
+                }
             }
-            return decoded
+            return (decoded, nil)
         }
         let defaults = Config()
         let encoded = try JSONEncoder().encode(defaults)
         let raw = (try JSONSerialization.jsonObject(with: encoded) as? [String: Any]) ?? [:]
         try writeJSON(raw, to: url)
-        return defaults
+        return (defaults, nil)
+    }
+
+    static func load(from url: URL, backupDirectory: URL? = nil, now: Date = Date()) throws -> Config {
+        try loadWithMigrationWarning(from: url, backupDirectory: backupDirectory, now: now).config
     }
 
     /// 저장 직전에 디스크의 설정을 다시 읽어 해석하고, 실패하면 중단한다.
@@ -420,7 +455,7 @@ struct Config: Codable, Equatable {
             let next = coalesceAppsBlocks(transform(disk.blocks)).blocks
             if existed && next == disk.blocks { return disk }
             if diskNeedsMigration, let originalDiskData {
-                _ = try backupConfigOnce(originalDiskData, in: backupDirectory ?? defaultBackupDirectory, now: now)
+                _ = try backupConfigOnce(originalDiskData, in: resolvedBackupDirectory(explicit: backupDirectory), now: now)
             }
             let existingRawBlocks = raw["blocks"] as? [[String: Any]] ?? []
             raw["blocks"] = try mergeBlocks(next, with: existingRawBlocks)
@@ -543,20 +578,17 @@ func coalesceAppsBlocks(_ blocks: [Block]) -> (blocks: [Block], didMerge: Bool) 
                 guard !id.isEmpty, seenApps.insert(id).inserted else { continue }
                 mergedItems.append(.app(id))
             case .folder(var folder):
-                let originalCount = folder.apps.count
+                if folder.apps.isEmpty {
+                    mergedItems.append(.folder(folder))
+                    continue
+                }
                 var uniqueInFolder: [String] = []
                 for id in folder.apps where !id.isEmpty && seenApps.insert(id).inserted {
                     uniqueInFolder.append(id)
                 }
                 if uniqueInFolder.isEmpty { continue }
-                if uniqueInFolder.count < originalCount {
-                    folder.apps = uniqueInFolder
-                    if let resolved = dissolvedFolderItem(folder) {
-                        mergedItems.append(resolved)
-                    }
-                } else {
-                    mergedItems.append(.folder(folder))
-                }
+                folder.apps = uniqueInFolder
+                mergedItems.append(.folder(folder))
             }
         }
     }
@@ -564,7 +596,6 @@ func coalesceAppsBlocks(_ blocks: [Block]) -> (blocks: [Block], didMerge: Bool) 
     for (idx, block) in blocks.enumerated() {
         if idx == firstIdx {
             var mergedBlock = block
-            mergedBlock.title = nil
             mergedBlock.apps = mergedItems
             result.append(mergedBlock)
         } else if block.type != .apps && block.type != .trash {
@@ -617,8 +648,7 @@ func appsPlatePlaceholderIndex(in slots: [AppsPlateSlotKind], before: PinnedTarg
 /// running 은 폴더 안 앱을 포함해 고정되지 않은 실행 중 앱만 담으며 running·usage 는 처음 것만 쓴다.
 /// 설정된 블록 중 그릴 것이 없거나 needsUsage 면 안내를 보일 usage 를 붙인다.
 func blocksToShow(_ blocks: [Block], running: [String], installed: (String) -> Bool,
-                  needsUsage: Bool = false, includeEmptyApps: Bool = false) -> [ShownBlock] {
-    _ = includeEmptyApps
+                  needsUsage: Bool = false) -> [ShownBlock] {
     let normalized = coalesceAppsBlocks(blocks).blocks
     let live = Set(running)
     let pinned = allPinnedAppIDs(in: normalized)
@@ -2969,6 +2999,32 @@ final class DockDropView: NSView {
 }
 
 /// 유리 판(NSGlassEffectView)과 내용(글자·아이콘)을 형제 뷰로 분리해 투명도가 유리 판에만 적용되게 한 블록 컨테이너.
+/// 외부에서 파일·앱 번들을 끌어 올 때 휴지통 위인지 판정한다.
+/// `.app` 끌기는 빈칸(placeholder) 개폐로 막대가 밀려 판정이 진동하지 않도록 빈칸이 없던 기준 자리(baselineTrashRect)를 우선 사용한다.
+func isExternalDragOverTrash(
+    point: CGPoint,
+    liveTrashRect: CGRect?,
+    baselineTrashRect: CGRect?,
+    isAppBundleDrag: Bool
+) -> Bool {
+    let targetRect = isAppBundleDrag ? (baselineTrashRect ?? liveTrashRect) : liveTrashRect
+    guard let targetRect else { return false }
+    return targetRect.contains(point)
+}
+
+/// 앱 열기·활성화 결과에 따라 ⌥ / ⌥⌘ 클릭의 후속 가리기(이전 앱·기타 앱 숨김)를 실행할지 판정한다.
+/// 열기가 실패했거나 URL 없는 타일의 PID 활성화가 실패했으면 다른 앱을 숨기지 않는다.
+func shouldPerformPostOpenHide(
+    hasAppURL: Bool,
+    activatedFallbackPIDApp: Bool,
+    openErrorPresent: Bool
+) -> Bool {
+    if hasAppURL {
+        return !openErrorPresent
+    }
+    return activatedFallbackPIDApp
+}
+
 @MainActor
 final class BlockPlateView: NSView {
     let glass = NSGlassEffectView()
@@ -2976,13 +3032,10 @@ final class BlockPlateView: NSView {
     let bodyView: NSView
     let isVertical: Bool
     private var thicknessConstraint: NSLayoutConstraint?
-    private var minLengthConstraint: NSLayoutConstraint?
-    let isEmptyApps: Bool
 
-    init(content: NSStackView, isVertical: Bool, isEmptyApps: Bool, opacity: Double, resourceStyle: ResourceStyle = .defaultStyle) {
+    init(content: NSStackView, isVertical: Bool, opacity: Double, resourceStyle: ResourceStyle = .defaultStyle) {
         self.contentStack = content
         self.isVertical = isVertical
-        self.isEmptyApps = isEmptyApps
         let body = inset(content, x: isVertical ? 6 : 12, y: isVertical ? 12 : 6)
         self.bodyView = body
         super.init(frame: .zero)
@@ -3019,21 +3072,12 @@ final class BlockPlateView: NSView {
             : heightAnchor.constraint(equalToConstant: uniformHorizontalPlateHeight(forIconSize: Appearance.defaultIconSize, style: resourceStyle))
         thickness.isActive = true
         thicknessConstraint = thickness
-
-        if isEmptyApps {
-            let minLen = isVertical
-                ? heightAnchor.constraint(greaterThanOrEqualToConstant: 68)
-                : widthAnchor.constraint(greaterThanOrEqualToConstant: 68)
-            minLen.isActive = true
-            minLengthConstraint = minLen
-        }
     }
     required init?(coder: NSCoder) { fatalError() }
 
     func applyMetrics(iconSize: CGFloat, opacity: Double, resourceStyle: ResourceStyle = .defaultStyle) {
         let thickness = isVertical ? (iconSize + 20) : uniformHorizontalPlateHeight(forIconSize: iconSize, style: resourceStyle)
         thicknessConstraint?.constant = thickness
-        minLengthConstraint?.constant = iconSize + 24
         glass.cornerRadius = min(32, max(14, ((iconSize + 20) * 0.3125).rounded()))
         glass.alphaValue = CGFloat(opacity)
     }
