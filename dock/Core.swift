@@ -1104,6 +1104,8 @@ struct DockMotion: Equatable, Sendable {
     var dragShiftDuration: TimeInterval { reduceMotion ? 0 : 0.16 }
     var popupOpenDuration: TimeInterval { reduceMotion ? 0 : 0.18 }
     var popupCloseDuration: TimeInterval { reduceMotion ? 0 : 0.13 }
+    var autoHideShowDuration: TimeInterval { reduceMotion ? 0 : autoHideSlideInDuration }
+    var autoHideHideDuration: TimeInterval { reduceMotion ? 0 : autoHideSlideOutDuration }
     var coldLaunchBounceDuration: TimeInterval { reduceMotion ? 0 : 0.52 }
     var runningBounceDuration: TimeInterval { reduceMotion ? 0 : 0.24 }
     var positionExitDuration: TimeInterval { reduceMotion ? 0 : 0.09 }
@@ -1876,8 +1878,13 @@ func magnifiedScale(distance: CGFloat, radius: CGFloat, maxScale: CGFloat = 1.45
     return 1 + (maxScale - 1) * t
 }
 
-/// 자동 가리기 활성화 시 포인터가 주 화면 안쪽 가장자리 영역에 들어왔는지 판정한다(인접 모니터 배제).
-func isInAutoHideTriggerZone(point: CGPoint, screen: CGRect, position: DockPosition, edgeMargin: CGFloat = 6) -> Bool {
+let autoHideTriggerThickness: CGFloat = 2.0
+let autoHideSlideInDuration: TimeInterval = 0.25
+let autoHideSlideOutDuration: TimeInterval = 0.30
+let autoHideLeaveDelay: TimeInterval = 0.40
+
+/// 자동 가리기 활성화 시 포인터가 주 화면 안쪽 가장자리 감지 띠(기본 2pt)에 들어왔는지 판정한다(인접 모니터 배제).
+func isInAutoHideTriggerZone(point: CGPoint, screen: CGRect, position: DockPosition, edgeMargin: CGFloat = autoHideTriggerThickness) -> Bool {
     guard point.x >= screen.minX && point.x <= screen.maxX
             && point.y >= screen.minY && point.y <= screen.maxY else {
         return false
@@ -1888,6 +1895,74 @@ func isInAutoHideTriggerZone(point: CGPoint, screen: CGRect, position: DockPosit
     case .left: return point.x <= screen.minX + edgeMargin
     case .right: return point.x >= screen.maxX - edgeMargin
     }
+}
+
+/// 숨은 동안 화면 가장자리에만 남기는 2pt 감지 띠 영역을 계산한다.
+func autoHideEdgeStripFrame(screen: CGRect, position: DockPosition, thickness: CGFloat = autoHideTriggerThickness) -> CGRect {
+    let t = max(1, thickness)
+    switch position {
+    case .bottom:
+        return CGRect(x: screen.minX, y: screen.minY, width: screen.width, height: t)
+    case .top:
+        return CGRect(x: screen.minX, y: screen.maxY - t, width: screen.width, height: t)
+    case .left:
+        return CGRect(x: screen.minX, y: screen.minY, width: t, height: screen.height)
+    case .right:
+        return CGRect(x: screen.maxX - t, y: screen.minY, width: t, height: screen.height)
+    }
+}
+
+struct AutoHideContext: Equatable, Sendable {
+    var autoHideEnabled: Bool
+    var isCurrentlyHidden: Bool
+    var pointer: CGPoint
+    var screen: CGRect
+    var position: DockPosition
+    var visibleBarFrame: CGRect
+    var popupFrames: [CGRect] = []
+    var hasOpenPopup: Bool = false
+    var isDragging: Bool = false
+}
+
+enum AutoHideDecision: Equatable, Sendable {
+    case showImmediately
+    case keepShown
+    case stayHidden
+    case scheduleHide(delay: TimeInterval)
+}
+
+/// 포인터 위치·열린 팝업(우클릭 메뉴·폴더 펼친 판·이름 풍선·스택·사용량·서랍)·끌기 상태를 바탕으로 자동 가리기 동작을 순수하게 판정한다.
+func evaluateAutoHideDecision(_ ctx: AutoHideContext, leaveDelay: TimeInterval = autoHideLeaveDelay) -> AutoHideDecision {
+    guard ctx.autoHideEnabled else {
+        return ctx.isCurrentlyHidden ? .showImmediately : .keepShown
+    }
+    let holdOpen = ctx.isDragging || ctx.hasOpenPopup
+    let inTrigger = isInAutoHideTriggerZone(
+        point: ctx.pointer,
+        screen: ctx.screen,
+        position: ctx.position,
+        edgeMargin: autoHideTriggerThickness
+    )
+    if ctx.isCurrentlyHidden {
+        return (inTrigger || holdOpen) ? .showImmediately : .stayHidden
+    }
+    let inBar = isInAutoHideKeepOpenZone(
+        point: ctx.pointer,
+        visibleBarFrame: ctx.visibleBarFrame,
+        screen: ctx.screen,
+        position: ctx.position,
+        margin: 12
+    )
+    let inPopup = ctx.popupFrames.contains { frame in
+        guard frame.width > 0, frame.height > 0 else { return false }
+        let expanded = frame.insetBy(dx: -6, dy: -6)
+        return ctx.pointer.x >= expanded.minX && ctx.pointer.x <= expanded.maxX
+            && ctx.pointer.y >= expanded.minY && ctx.pointer.y <= expanded.maxY
+    }
+    if holdOpen || inTrigger || inBar || inPopup {
+        return .keepShown
+    }
+    return .scheduleHide(delay: leaveDelay)
 }
 
 /// 자동 가리기에서 막대가 나와 있을 때(등장 애니메이션 중 포함) 열린 상태를 유지할 영역을 계산한다.

@@ -329,6 +329,40 @@ final class FolderPanel: NSPanel {
     }
 }
 
+/// 자동 가리기 숨김 상태에서 화면 가장자리 2pt 에만 두는 감지 띠 뷰(클릭은 가로채지 않고 포인터·외부 끌기 진입만 감지).
+@MainActor
+final class EdgeSensorView: NSView {
+    var onTrigger: (() -> Void)?
+    private var trackingArea: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { onTrigger?() }
+    override func mouseMoved(with event: NSEvent) { onTrigger?() }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        onTrigger?()
+        return []
+    }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 final class Gauge: NSView {
     let pct: Double?
     init(_ pct: Double?) {
@@ -518,9 +552,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var renderedStacksPosition: DockPosition = .bottom
     var stackPopover: NSPopover?
     var isBarAutoHidden = false
+    var autoHideTransitionToken = 0
     var visibleBarFrame: NSRect = .zero
     var openMenus = Set<ObjectIdentifier>()
     var autoHideTimer: Timer?
+    let edgeSensorPanel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    let edgeSensorView = EdgeSensorView()
     var pointerGlobalMonitor: Any?
     var pointerLocalMonitor: Any?
     var isMagnified = false
@@ -537,6 +574,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     let injectedTestResources: [String: AppResourceUsage]?
     let injectedRunningAppOrder: [String]
     let testOnlyInjectedRunning: Bool
+    let testPointerFilePath: String?
+    var lastTestPointer: NSPoint?
+    var testPointerPollTimer: Timer?
     let resourceSlotHeights = NSHashTable<NSLayoutConstraint>.weakObjects()
     var cachedWindowsByPID: [pid_t: [AXWindowSnapshot]] = [:]
     var cachedBadgesByBundleID: [String: String] = [:]
@@ -602,6 +642,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             injectedRunningAppOrder = []
         }
         testOnlyInjectedRunning = env["DOCKLAB_TEST_ONLY_INJECTED_RUNNING"] == "1"
+        testPointerFilePath = env["DOCKLAB_TEST_POINTER_FILE"].flatMap { $0.isEmpty ? nil : $0 }
         super.init()
         resourceStyle = Self.readActiveResourceStyle()
         if let injectedTestResources {
@@ -646,10 +687,24 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         resTimer.tolerance = 0.5
         startWatchingTrash()
         let lockedHoverEnv = ProcessInfo.processInfo.environment["DOCKLAB_TEST_HOVER_APP_ID"]
-        if lockedHoverEnv == nil {
+        if lockedHoverEnv == nil && testPointerFilePath == nil {
             installPointerMonitors()
-        } else {
+        } else if lockedHoverEnv != nil {
             panel.ignoresMouseEvents = true
+        }
+        if testPointerFilePath != nil {
+            let t = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let pt = self.currentPointerLocation()
+                    if self.lastTestPointer != pt {
+                        self.lastTestPointer = pt
+                        self.handlePointerMoved(at: pt)
+                    }
+                }
+            }
+            RunLoop.main.add(t, forMode: .common)
+            testPointerPollTimer = t
         }
         refreshMinimizedWindows()
         refreshAppResources()
@@ -664,8 +719,19 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 }
             }
         } else {
-            evaluateAutoHide(at: NSEvent.mouseLocation)
+            evaluateAutoHide(at: currentPointerLocation())
         }
+    }
+
+    func currentPointerLocation() -> NSPoint {
+        if let path = testPointerFilePath,
+           let raw = try? String(contentsOfFile: path, encoding: .utf8) {
+            let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ",")
+            if parts.count == 2, let x = Double(parts[0]), let y = Double(parts[1]) {
+                return NSPoint(x: x, y: y)
+            }
+        }
+        return NSEvent.mouseLocation
     }
 
     func applyLockedTestHover(appID: String) {
@@ -721,6 +787,19 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         panel.title = "DockLab"
         popover.behavior = .transient
         popover.delegate = self
+
+        edgeSensorView.onTrigger = { [weak self] in
+            guard let self else { return }
+            self.evaluateAutoHide(at: self.currentPointerLocation())
+        }
+        edgeSensorPanel.contentView = edgeSensorView
+        edgeSensorPanel.isOpaque = false
+        edgeSensorPanel.backgroundColor = .clear
+        edgeSensorPanel.hasShadow = false
+        edgeSensorPanel.level = panel.level
+        edgeSensorPanel.hidesOnDeactivate = false
+        edgeSensorPanel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        edgeSensorPanel.title = "DockLabEdgeSensor"
     }
 
     func blockPlates() -> [BlockPlateView] {
@@ -771,11 +850,23 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
     }
 
+    var autoHideEaseOut: CAMediaTimingFunction {
+        CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
+    }
+
+    var autoHideEaseIn: CAMediaTimingFunction {
+        CAMediaTimingFunction(controlPoints: 0.42, 0, 1, 1)
+    }
+
     @objc func layoutBar() {
         performLayoutBar(animatedDuration: 0)
     }
 
-    func performLayoutBar(animatedDuration: TimeInterval) {
+    func performLayoutBar(
+        animatedDuration: TimeInterval,
+        timingFunction: CAMediaTimingFunction? = nil,
+        completion: (@MainActor () -> Void)? = nil
+    ) {
         guard let screen = NSScreen.screens.first else { return }
         let position = config.appearance.position
         let preferred = config.appearance.iconSize
@@ -820,16 +911,22 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             : visibleOrigin
         let targetFrame = NSRect(origin: origin, size: size)
         if animatedDuration > 0, panel.isVisible, panel.frame.size != .zero {
-            NSAnimationContext.runAnimationGroup { ctx in
+            NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = animatedDuration
-                ctx.timingFunction = uiEaseOut
+                ctx.timingFunction = timingFunction ?? uiEaseOut
                 ctx.allowsImplicitAnimation = true
                 bar.layoutSubtreeIfNeeded()
                 panel.animator().setFrame(targetFrame, display: true)
-            }
+            }, completionHandler: {
+                if let completion {
+                    Task { @MainActor in completion() }
+                }
+            })
         } else {
             panel.setFrame(targetFrame, display: true)
+            completion?()
         }
+        syncEdgeSensorPanel()
     }
 
     /// 원래 Dock 의 위치·크기를 읽기만 한다.
@@ -1093,6 +1190,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let entries = listStackEntries(at: folderStack.expandedURL, sortBy: folderStack.sortBy)
         let pop = NSPopover()
         pop.behavior = .transient
+        pop.delegate = self
         let vc = NSViewController()
         let contentView: NSView
         if entries.isEmpty {
@@ -1267,56 +1365,96 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
     }
 
-    func canAutoHideNow() -> Bool {
-        config.appearance.autoHide
-            && openMenus.isEmpty
-            && !isDragging && !isExternalDragging
-            && folderPanel == nil && !popover.isShown
-            && !(stackPopover?.isShown ?? false)
-            && !appDrawer.isOpen
+    func syncEdgeSensorPanel() {
+        guard config.appearance.autoHide, isBarAutoHidden, let screen = NSScreen.screens.first else {
+            if edgeSensorPanel.isVisible {
+                edgeSensorPanel.orderOut(nil)
+            }
+            return
+        }
+        let strip = autoHideEdgeStripFrame(
+            screen: screen.frame,
+            position: config.appearance.position,
+            thickness: autoHideTriggerThickness
+        )
+        if edgeSensorPanel.frame != strip {
+            edgeSensorPanel.setFrame(strip, display: false)
+        }
+        if !edgeSensorPanel.isVisible {
+            edgeSensorPanel.orderFrontRegardless()
+        }
+    }
+
+    func makeAutoHideContext(at screenPoint: NSPoint, screen: NSScreen) -> AutoHideContext {
+        let barRect = visibleBarFrame.size == .zero ? panel.frame : visibleBarFrame
+        var popups: [CGRect] = []
+        if let balloon = nameBalloonPanel, balloon.isVisible {
+            popups.append(balloon.frame)
+        }
+        if let fp = folderPanel, fp.isVisible {
+            popups.append(fp.frame)
+        }
+        if let stackWin = stackPopover?.contentViewController?.view.window, stackPopover?.isShown == true {
+            popups.append(stackWin.frame)
+        }
+        if let usageWin = popover.contentViewController?.view.window, popover.isShown {
+            popups.append(usageWin.frame)
+        }
+        let modalOpen = !openMenus.isEmpty
+            || folderPanel != nil
+            || popover.isShown
+            || (stackPopover?.isShown ?? false)
+            || appDrawer.isOpen
+        return AutoHideContext(
+            autoHideEnabled: config.appearance.autoHide,
+            isCurrentlyHidden: isBarAutoHidden,
+            pointer: screenPoint,
+            screen: screen.frame,
+            position: config.appearance.position,
+            visibleBarFrame: barRect,
+            popupFrames: popups,
+            hasOpenPopup: modalOpen,
+            isDragging: isDragging || isExternalDragging
+        )
     }
 
     func setBarAutoHidden(_ hidden: Bool) {
         guard isBarAutoHidden != hidden else { return }
         isBarAutoHidden = hidden
+        autoHideTransitionToken += 1
+        let token = autoHideTransitionToken
+        panel.alphaValue = 1.0  // 불투명도 변화 없이 위치만 슬라이드
+
         if hidden {
             hideNameBalloon()
             resetMagnification()
             resetHybridResourceReveal(animated: false)
-            let dur = currentMotion.popupCloseDuration
             panel.ignoresMouseEvents = true
-            if dur > 0 {
-                performLayoutBar(animatedDuration: dur)
-                NSAnimationContext.runAnimationGroup({ ctx in
-                    ctx.duration = dur
-                    ctx.timingFunction = uiEaseOut
-                    panel.animator().alphaValue = 0
-                }, completionHandler: { [weak self] in
-                    Task { @MainActor in
-                        guard let self, self.isBarAutoHidden else { return }
-                        self.panel.orderOut(nil)
-                    }
-                })
-            } else {
-                panel.alphaValue = 0
-                panel.orderOut(nil)
-                performLayoutBar(animatedDuration: 0)
+            syncEdgeSensorPanel()
+            let dur = currentMotion.autoHideHideDuration
+            performLayoutBar(animatedDuration: dur, timingFunction: autoHideEaseIn) { [weak self] in
+                guard let self, self.autoHideTransitionToken == token, self.isBarAutoHidden else { return }
+                self.panel.orderOut(nil)
+                self.syncEdgeSensorPanel()
             }
         } else {
-            panel.ignoresMouseEvents = false
-            panel.orderFrontRegardless()
-            let dur = currentMotion.popupOpenDuration
-            if dur > 0 {
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = dur
-                    ctx.timingFunction = uiEaseOut
-                    panel.animator().alphaValue = 1
-                }
-                performLayoutBar(animatedDuration: dur)
-            } else {
-                panel.alphaValue = 1
-                performLayoutBar(animatedDuration: 0)
+            syncEdgeSensorPanel()
+            let dur = currentMotion.autoHideShowDuration
+            if !panel.isVisible, let screen = NSScreen.screens.first {
+                let baseSize = visibleBarFrame.size == .zero ? bar.fittingSize : visibleBarFrame.size
+                let visOrigin = visibleBarFrame.size == .zero
+                    ? barOrigin(size: baseSize, screen: screen.frame, visible: screen.visibleFrame,
+                                dock: readSystemDock(), replaceSystemDock: config.replaceSystemDock,
+                                position: config.appearance.position)
+                    : visibleBarFrame.origin
+                let startOrigin = hiddenBarOrigin(visibleOrigin: visOrigin, size: baseSize,
+                                                  screen: screen.frame, position: config.appearance.position)
+                panel.setFrame(NSRect(origin: startOrigin, size: baseSize), display: false)
             }
+            panel.alphaValue = 1.0
+            panel.ignoresMouseEvents = (ProcessInfo.processInfo.environment["DOCKLAB_TEST_HOVER_APP_ID"] != nil)
+            panel.orderFrontRegardless()
+            performLayoutBar(animatedDuration: dur, timingFunction: autoHideEaseOut)
             // 자동 가리기에서 복귀 시 숨어 있던 구간을 평균내지 않도록 기준을 초기화하고 즉시 재수집 + 1.6초 뒤 CPU 차분 확정.
             let sampler = resourceSampler
             resourceQueue.async { sampler.resetBaseline() }
@@ -1329,32 +1467,29 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     func evaluateAutoHide(at screenPoint: NSPoint) {
         guard let screen = NSScreen.screens.first else { return }
-        if config.appearance.autoHide {
-            let inTrigger = isInAutoHideTriggerZone(point: screenPoint, screen: screen.frame, position: config.appearance.position)
-            let barRect = visibleBarFrame.size == .zero ? panel.frame : visibleBarFrame
-            let inBar = !isBarAutoHidden && isInAutoHideKeepOpenZone(
-                point: screenPoint,
-                visibleBarFrame: barRect,
-                screen: screen.frame,
-                position: config.appearance.position
-            )
-            if inTrigger || inBar || !canAutoHideNow() {
-                autoHideTimer?.invalidate()
-                autoHideTimer = nil
-                if isBarAutoHidden { setBarAutoHidden(false) }
-            } else if !isBarAutoHidden && autoHideTimer == nil {
-                autoHideTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        self.autoHideTimer = nil
-                        if self.canAutoHideNow() { self.setBarAutoHidden(true) }
-                    }
-                }
-            }
-        } else {
+        let decision = evaluateAutoHideDecision(makeAutoHideContext(at: screenPoint, screen: screen))
+        switch decision {
+        case .showImmediately:
             autoHideTimer?.invalidate()
             autoHideTimer = nil
             if isBarAutoHidden { setBarAutoHidden(false) }
+        case .keepShown, .stayHidden:
+            autoHideTimer?.invalidate()
+            autoHideTimer = nil
+        case .scheduleHide(let delay):
+            if autoHideTimer == nil {
+                let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self, let scr = NSScreen.screens.first else { return }
+                        self.autoHideTimer = nil
+                        if case .scheduleHide = evaluateAutoHideDecision(self.makeAutoHideContext(at: self.currentPointerLocation(), screen: scr)) {
+                            self.setBarAutoHidden(true)
+                        }
+                    }
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                autoHideTimer = timer
+            }
         }
     }
 
@@ -1462,7 +1597,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         commitAppearance({ var a = $0; a.autoHide = nextVal; return a }, fallback: snapshot)
         openMenus.removeAll()
         DispatchQueue.main.async { [weak self] in
-            self?.evaluateAutoHide(at: NSEvent.mouseLocation)
+            guard let self else { return }
+            self.evaluateAutoHide(at: self.currentPointerLocation())
         }
     }
 
@@ -2900,7 +3036,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         if let closingPanel {
             animatePopupDismiss(closingPanel, animate: animate)
             if animate {
-                evaluateAutoHide(at: NSEvent.mouseLocation)
+                evaluateAutoHide(at: currentPointerLocation())
             }
         }
     }
@@ -3833,7 +3969,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 }, completionHandler: { [weak self] in
                     Task { @MainActor [weak self] in
                         guard let self, self.positionTransitionToken == token else { return }
-                        self.evaluateAutoHide(at: NSEvent.mouseLocation)
+                        self.evaluateAutoHide(at: self.currentPointerLocation())
                     }
                 })
             }
@@ -3990,7 +4126,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 applyOpacity()
                 performLayoutBar(animatedDuration: sizeChanged ? currentMotion.sizeTransitionDuration : 0)
                 if !isStartup {
-                    evaluateAutoHide(at: NSEvent.mouseLocation)
+                    evaluateAutoHide(at: currentPointerLocation())
                 }
             }
             refreshUsage()
@@ -4026,7 +4162,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         openMenus.remove(ObjectIdentifier(targetMenu))
         if openMenus.isEmpty {
             DispatchQueue.main.async { [weak self] in
-                self?.evaluateAutoHide(at: NSEvent.mouseLocation)
+                guard let self else { return }
+                self.evaluateAutoHide(at: self.currentPointerLocation())
             }
         }
     }
@@ -4280,7 +4417,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             positionItem.isEnabled = configError == nil
             targetMenu.addItem(positionItem)
 
-            let autoHideItem = NSMenuItem(title: "자동으로 Dock 가리기와 보기", action: #selector(toggleAutoHide), keyEquivalent: "")
+            let autoHideItem = NSMenuItem(title: "자동으로 가리기", action: #selector(toggleAutoHide), keyEquivalent: "")
             autoHideItem.target = self
             autoHideItem.state = config.appearance.autoHide ? .on : .off
             autoHideItem.isEnabled = configError == nil
@@ -4297,6 +4434,12 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             addStackItem.isEnabled = configError == nil
             targetMenu.addItem(addStackItem)
             targetMenu.addItem(.separator())
+        } else {
+            let autoHideItem = NSMenuItem(title: "자동으로 가리기", action: #selector(toggleAutoHide), keyEquivalent: "")
+            autoHideItem.target = self
+            autoHideItem.state = config.appearance.autoHide ? .on : .off
+            autoHideItem.isEnabled = configError == nil
+            targetMenu.addItem(autoHideItem)
         }
         let replaceItem = NSMenuItem(title: "원래 Dock 숨기기", action: #selector(toggleReplaceSystemDock), keyEquivalent: "")
         replaceItem.target = self
@@ -4314,7 +4457,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 @MainActor extension AppDelegate: NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         removeClickMonitor()
-        evaluateAutoHide(at: NSEvent.mouseLocation)
+        evaluateAutoHide(at: currentPointerLocation())
     }
 }
 

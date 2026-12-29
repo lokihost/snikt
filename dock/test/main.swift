@@ -1233,6 +1233,63 @@ do {
           && isInAutoHideKeepOpenZone(point: CGPoint(x: 40, y: 600), visibleBarFrame: leftBarWithGap, screen: fullScreen, position: .left)
           && !isInAutoHideKeepOpenZone(point: CGPoint(x: 200, y: 600), visibleBarFrame: leftBarWithGap, screen: fullScreen, position: .left)
           && !isInAutoHideKeepOpenZone(point: CGPoint(x: -5, y: 600), visibleBarFrame: leftBarWithGap, screen: fullScreen, position: .left))
+
+    // 0.6 자동 가리기 순수 판정(2pt 가장자리 감지 띠·0.25s/0.30s 슬라이드·0.4s 이탈 지연·팝업/이름풍선/끌기 유지) 검증
+    let bottomVisibleBar = CGRect(x: 560, y: 8, width: 800, height: 73)
+    let balloonRect = CGRect(x: 700, y: 92, width: 180, height: 28)
+    let baseHiddenCtx = AutoHideContext(
+        autoHideEnabled: true,
+        isCurrentlyHidden: true,
+        pointer: CGPoint(x: 960, y: 400),
+        screen: fullScreen,
+        position: .bottom,
+        visibleBarFrame: bottomVisibleBar
+    )
+    var edgeTouchCtx = baseHiddenCtx
+    edgeTouchCtx.pointer = CGPoint(x: 960, y: 1.5) // 2pt 감지 띠 안
+    var outsideTwoPtCtx = baseHiddenCtx
+    outsideTwoPtCtx.pointer = CGPoint(x: 960, y: 3.0) // 2pt 감지 띠 밖
+
+    let baseShownCtx = AutoHideContext(
+        autoHideEnabled: true,
+        isCurrentlyHidden: false,
+        pointer: CGPoint(x: 960, y: 40),
+        screen: fullScreen,
+        position: .bottom,
+        visibleBarFrame: bottomVisibleBar,
+        popupFrames: [balloonRect]
+    )
+    var overBalloonCtx = baseShownCtx
+    overBalloonCtx.pointer = CGPoint(x: 760, y: 105) // 막대 밖이지만 이름 풍선 위
+    var menuOpenAwayCtx = baseShownCtx
+    menuOpenAwayCtx.pointer = CGPoint(x: 960, y: 500)
+    menuOpenAwayCtx.hasOpenPopup = true // 우클릭 메뉴·폴더·스택 열림
+    var draggingAwayCtx = baseShownCtx
+    draggingAwayCtx.pointer = CGPoint(x: 960, y: 500)
+    draggingAwayCtx.isDragging = true // 끌어 놓기 중
+    var leftAllCtx = baseShownCtx
+    leftAllCtx.pointer = CGPoint(x: 960, y: 500) // 모두 떠남 → 0.4s 뒤 숨김 예약
+    var disabledWhileHiddenCtx = baseHiddenCtx
+    disabledWhileHiddenCtx.autoHideEnabled = false
+
+    check("0.6 자동 가리기 순수 판정: 2pt 감지 띠, 0.25s/0.30s 슬라이드 시간, 0.4s 지연, 팝업·이름풍선·끌기 중 유지",
+          DockMotion(reduceMotion: false).autoHideShowDuration == 0.25
+          && DockMotion(reduceMotion: false).autoHideHideDuration == 0.30
+          && DockMotion(reduceMotion: true).autoHideShowDuration == 0
+          && DockMotion(reduceMotion: true).autoHideHideDuration == 0
+          && autoHideEdgeStripFrame(screen: fullScreen, position: .bottom) == CGRect(x: 0, y: 0, width: 1920, height: 2)
+          && autoHideEdgeStripFrame(screen: fullScreen, position: .top) == CGRect(x: 0, y: 1198, width: 1920, height: 2)
+          && autoHideEdgeStripFrame(screen: fullScreen, position: .left) == CGRect(x: 0, y: 0, width: 2, height: 1200)
+          && autoHideEdgeStripFrame(screen: fullScreen, position: .right) == CGRect(x: 1918, y: 0, width: 2, height: 1200)
+          && evaluateAutoHideDecision(baseHiddenCtx) == .stayHidden
+          && evaluateAutoHideDecision(outsideTwoPtCtx) == .stayHidden
+          && evaluateAutoHideDecision(edgeTouchCtx) == .showImmediately
+          && evaluateAutoHideDecision(baseShownCtx) == .keepShown
+          && evaluateAutoHideDecision(overBalloonCtx) == .keepShown
+          && evaluateAutoHideDecision(menuOpenAwayCtx) == .keepShown
+          && evaluateAutoHideDecision(draggingAwayCtx) == .keepShown
+          && evaluateAutoHideDecision(leftAllCtx) == .scheduleHide(delay: 0.40)
+          && evaluateAutoHideDecision(disabledWhileHiddenCtx) == .showImmediately)
 }
 
 check("셸을 거치지 않음", try runCommand(["/bin/echo", "$HOME;", "a b"]) == Data("$HOME; a b\n".utf8))
