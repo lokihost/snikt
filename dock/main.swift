@@ -579,7 +579,6 @@ final class CircularGaugeView: NSView {
             let img = baseImg.withSymbolConfiguration(cfg) ?? baseImg
             let sz = img.size
             let dst = NSRect(x: center.x - sz.width / 2, y: center.y - sz.height / 2, width: sz.width, height: sz.height)
-            ResourceVisualStyle.makeThinShadow().set()
             img.draw(in: dst)
         }
     }
@@ -791,10 +790,9 @@ final class Gauge: NSView {
     return stack
 }
 
-/// 바탕 없이 유리 판 위에 바로 놓는 사용량·위젯 글자. 아이콘 아래 CPU·메모리 숫자와 같은 색·그림자를 쓴다.
+/// 바탕 없이 유리 판 위에 바로 놓는 사용량·위젯 글자. 아이콘 아래 CPU·메모리 숫자와 같은 색을 쓰고 그림자는 없다.
 @MainActor func applyBarTextStyle(_ field: NSTextField, color: NSColor = ResourceVisualStyle.normalColor) {
     field.textColor = color
-    field.shadow = ResourceVisualStyle.makeThinShadow()
 }
 
 @MainActor func barLabel(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular,
@@ -848,7 +846,9 @@ final class MenuSlider: NSSlider {
     let glass = NSGlassEffectView()
     glass.style = .regular
     glass.cornerRadius = radius
-    glass.contentView = inset(content, x: x, y: y)
+    let body = inset(content, x: x, y: y)
+    GlassScrimBox(radius: radius).fill(body)
+    glass.contentView = body
     return glass
 }
 
@@ -1174,9 +1174,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let env = ProcessInfo.processInfo.environment
-        if env["DOCKLAB_FORCE_LIGHT_APPEARANCE"] == "1" {
-            NSApp.appearance = NSAppearance(named: .aqua)
-        }
         buildPanel()
         applyConfigLoad(isStartup: true)
 
@@ -1315,6 +1312,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         glassContainer.onExternalExit = { [weak self] in self?.handleExternalExit() }
         glassContainer.onExternalDrop = { [weak self] urls, point in self?.handleExternalDrop(urls: urls, at: point) ?? false }
         panel.contentView = glassContainer
+        panel.appearance = NSAppearance(named: .darkAqua)  // 시스템 외형과 상관없이 어두운 유리 + 밝은 글자
         panel.isOpaque = false
         panel.backgroundColor = .clear
         let customLevel = ProcessInfo.processInfo.environment["DOCKLAB_TEST_WINDOW_LEVEL"].flatMap(Int.init)
@@ -1897,6 +1895,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         case .left: .maxX
         case .right: .minX
         }
+        pop.appearance = NSApp.effectiveAppearance
         pop.show(relativeTo: sender.bounds, of: sender, preferredEdge: edge)
         stackPopover = pop
     }
@@ -3000,6 +2999,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             let lbl = label("", size: 12, weight: .medium)
             let plate = glassPlate(lbl, radius: 8, x: 10, y: 4)
             let p = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            p.appearance = NSAppearance(named: .darkAqua)
             p.isOpaque = false
             p.backgroundColor = .clear
             p.level = NSWindow.Level(rawValue: panel.level.rawValue + 1)
@@ -3293,6 +3293,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let content = stack([iconView, badge], .vertical, spacing: 4, align: .centerX)
         let ghost = NSPanel(contentRect: NSRect(x: 0, y: 0, width: max(size + 36, 92), height: size + 28),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        ghost.appearance = NSAppearance(named: .darkAqua)
         ghost.isOpaque = false
         ghost.backgroundColor = .clear
         ghost.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
@@ -4269,6 +4270,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         glass.alphaValue = CGFloat(config.appearance.opacity)
         glass.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(glass)
+        GlassScrimBox(radius: glass.cornerRadius).fill(root, above: glass)
 
         let body = inset(vStack, x: padding.width, y: padding.height)
         body.translatesAutoresizingMaskIntoConstraints = false
@@ -4286,6 +4288,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
         let fp = FolderPanel(contentRect: metrics.frame, styleMask: [.borderless, .nonactivatingPanel],
                              backing: .buffered, defer: false)
+        fp.appearance = NSAppearance(named: .darkAqua)
         fp.isOpaque = false
         fp.backgroundColor = .clear
         fp.hasShadow = true
@@ -4923,6 +4926,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         if popover.isShown { return popover.performClose(nil) }
         popover.contentViewController = popoverContent()
         let edge = NSRectEdge(rectEdge: inwardRectEdge(for: config.appearance.position, isFlipped: usageButton.isFlipped))
+        popover.appearance = NSApp.effectiveAppearance
         popover.show(relativeTo: usageButton.bounds, of: usageButton, preferredEdge: edge)
         removeClickMonitor()
         guard popover.isShown else { return }  // 안 떴으면 닫힘 알림도 없어 감시를 뗄 곳이 없다
@@ -5438,6 +5442,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     func menuNeedsUpdate(_ targetMenu: NSMenu) {
         suppressNextFolderToggle = nil
         hideNameBalloon()
+        targetMenu.appearance = NSApp.effectiveAppearance  // 어두운 막대 창이 아니라 시스템 외형을 따른다
         targetMenu.removeAllItems()
         if let stackMenu = targetMenu as? StackIconMenu, config.stacks.indices.contains(stackMenu.stackIndex) {
             let stackObj = config.stacks[stackMenu.stackIndex]
@@ -6369,7 +6374,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
                 .applying(.init(hierarchicalColor: ResourceVisualStyle.normalColor))
             btn.image = base.withSymbolConfiguration(cfg) ?? base
-            btn.shadow = ResourceVisualStyle.makeThinShadow()
         }
         btn.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -6394,7 +6398,6 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 .applying(.init(hierarchicalColor: ResourceVisualStyle.normalColor))
             let iv = NSImageView(image: base.withSymbolConfiguration(cfg) ?? base)
             iv.translatesAutoresizingMaskIntoConstraints = false
-            iv.shadow = ResourceVisualStyle.makeThinShadow()
             box.addSubview(iv)
             NSLayoutConstraint.activate([
                 iv.centerXAnchor.constraint(equalTo: box.centerXAnchor),

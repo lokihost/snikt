@@ -2917,8 +2917,8 @@ func resourceAlertLevel(for pct: Double?) -> ResourceAlertLevel {
     return .normal
 }
 
-/// 바탕 상자 없이 유리 판 위에 바로 놓는 색·halo. 시스템 외형을 따라 그릴 때마다 다시 고른다
-/// (라이트: 짙은 글자 + 흰 halo, 다크: 밝은 글자 + 검은 halo).
+/// 바탕 상자 없이 유리 판 위에 바로 놓는 색. 놓인 창의 외형을 따라 그릴 때마다 다시 고른다
+/// (라이트: 짙은 글자, 다크: 밝은 글자). 막대 창은 darkAqua 로 고정돼 늘 밝은 글자다.
 enum ResourceVisualStyle {
     private static func adaptive(light: (CGFloat, CGFloat, CGFloat, CGFloat), dark: (CGFloat, CGFloat, CGFloat, CGFloat)) -> NSColor {
         NSColor(name: nil) { appearance in
@@ -2931,7 +2931,6 @@ enum ResourceVisualStyle {
     static var warningColor: NSColor { adaptive(light: (0.66, 0.30, 0.00, 1), dark: (1.00, 0.66, 0.26, 1)) }
     static var criticalColor: NSColor { adaptive(light: (0.75, 0.08, 0.10, 1), dark: (1.00, 0.50, 0.46, 1)) }
     static var trackColor: NSColor { adaptive(light: (0.11, 0.12, 0.14, 0.22), dark: (0.95, 0.96, 0.97, 0.28)) }
-    static var haloColor: NSColor { adaptive(light: (1, 1, 1, 0.9), dark: (0, 0, 0, 0.8)) }
 
     static func color(for pct: Double?) -> NSColor {
         switch resourceAlertLevel(for: pct) {
@@ -2939,14 +2938,6 @@ enum ResourceVisualStyle {
         case .warning: warningColor
         case .critical: criticalColor
         }
-    }
-
-    static func makeThinShadow() -> NSShadow {
-        let s = NSShadow()
-        s.shadowOffset = .zero  // 글자 둘레에 고르게 번지는 halo
-        s.shadowBlurRadius = 2
-        s.shadowColor = haloColor
-        return s
     }
 }
 
@@ -3082,8 +3073,6 @@ final class ResourceGaugeView: NSView {
         NSBezierPath(roundedRect: cpuRect, xRadius: 1, yRadius: 1).fill()
         NSBezierPath(roundedRect: ramRect, xRadius: 1, yRadius: 1).fill()
 
-        NSGraphicsContext.saveGraphicsState()
-        ResourceVisualStyle.makeThinShadow().set()
         let cpuFill = fillWidth(for: usage?.cpuPct)
         if cpuFill > 0 {
             ResourceVisualStyle.color(for: usage?.cpuPct).setFill()
@@ -3094,7 +3083,6 @@ final class ResourceGaugeView: NSView {
             ResourceVisualStyle.color(for: usage?.ramPct).setFill()
             NSBezierPath(roundedRect: NSRect(x: x0, y: y0 + h + gap, width: ramFill, height: h), xRadius: 1, yRadius: 1).fill()
         }
-        NSGraphicsContext.restoreGraphicsState()
     }
 }
 
@@ -3171,9 +3159,6 @@ final class ResourceNumberView: NSView {
         let textY = ((bounds.height - cpuSize.height) / 2.0).rounded()
         let capMidY = textY - cpuFont.descender + cpuFont.capHeight / 2.0
 
-        NSGraphicsContext.saveGraphicsState()
-        ResourceVisualStyle.makeThinShadow().set()
-
         if let cpuSym {
             let symY = (capMidY - cpuSymSize.height / 2.0).rounded()
             cpuSym.draw(in: NSRect(x: x, y: symY, width: cpuSymSize.width, height: cpuSymSize.height))
@@ -3189,8 +3174,6 @@ final class ResourceNumberView: NSView {
         }
         x += ramSymSize.width + symGap
         (pair.ram as NSString).draw(at: NSPoint(x: x, y: textY), withAttributes: ramAttrs)
-
-        NSGraphicsContext.restoreGraphicsState()
     }
 }
 
@@ -3644,9 +3627,38 @@ func shouldPerformPostOpenHide(
     return activatedFallbackPIDApp
 }
 
+/// 유리 판 바로 위·글자 아래에 까는 검은 층의 불투명도. 밝은 배경에서도 흰 글자가 4.5:1 이 되는 값이며 투명도 설정과 무관하다.
+let glassScrimAlpha: CGFloat = 0.65
+
+/// 판과 같은 둥글기의 검은 층. 클릭·끌기를 가로채지 않는다.
+final class GlassScrimBox: NSBox {
+    convenience init(radius: CGFloat) {
+        self.init(frame: .zero)
+        boxType = .custom
+        titlePosition = .noTitle
+        borderWidth = 0
+        cornerRadius = radius
+        fillColor = NSColor(white: 0, alpha: glassScrimAlpha)
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    /// `parent` 를 가득 채우도록 `sibling` 바로 위(없으면 맨 아래)에 끼운다.
+    func fill(_ parent: NSView, above sibling: NSView? = nil) {
+        parent.addSubview(self, positioned: sibling == nil ? .below : .above, relativeTo: sibling)
+        NSLayoutConstraint.activate([
+            leadingAnchor.constraint(equalTo: parent.leadingAnchor),
+            trailingAnchor.constraint(equalTo: parent.trailingAnchor),
+            topAnchor.constraint(equalTo: parent.topAnchor),
+            bottomAnchor.constraint(equalTo: parent.bottomAnchor),
+        ])
+    }
+}
+
 @MainActor
 final class BlockPlateView: NSView {
     let glass = NSGlassEffectView()
+    let scrim = GlassScrimBox(radius: 20)
     let contentStack: NSStackView
     let bodyView: NSView
     let isVertical: Bool
@@ -3669,6 +3681,7 @@ final class BlockPlateView: NSView {
         glass.alphaValue = CGFloat(opacity)
         glass.translatesAutoresizingMaskIntoConstraints = false
         addSubview(glass)
+        scrim.fill(self, above: glass)
 
         body.wantsLayer = true
         body.clipsToBounds = false
@@ -3698,6 +3711,7 @@ final class BlockPlateView: NSView {
         let thickness = isVertical ? (iconSize + 20) : uniformHorizontalPlateHeight(forIconSize: iconSize, style: resourceStyle)
         thicknessConstraint?.constant = thickness
         glass.cornerRadius = min(32, max(14, ((iconSize + 20) * 0.3125).rounded()))
+        scrim.cornerRadius = glass.cornerRadius
         glass.alphaValue = CGFloat(opacity)
     }
 }

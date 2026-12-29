@@ -2538,14 +2538,14 @@ do {
     check("0.9 설정 창: resourceStyle 격리 defaults 저장·재조회 및 환경변수 우선순위",
           defaultRes == .number && savedGauge == .gauge && envOverridden == .hybrid)
 
-    // 14. VERSION 0.10.2 및 README 갱신 확인
+    // 14. VERSION 0.10.3 및 README 갱신 확인
     let dockDirURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
     let versionText = (try? String(contentsOf: dockDirURL.appending(path: "VERSION"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
     let readmeText = (try? String(contentsOf: dockDirURL.appending(path: "README.md"), encoding: .utf8)) ?? ""
-    check("0.10.2 버전·문서: VERSION=0.10.2 및 README Snikt 이름·경로·막대 자동 숨김·손쉬운 사용 권한 안내 반영",
-          versionText == "0.10.2"
+    check("0.10.3 버전·문서: VERSION=0.10.3 및 README Snikt 이름·경로·막대 자동 숨김·손쉬운 사용 권한 안내 반영",
+          versionText == "0.10.3"
           && readmeText.contains("# Snikt")
           && readmeText.contains("Snikt.app")
           && !readmeText.contains("별도 설정 창은 없습니다")
@@ -3121,14 +3121,14 @@ do {
     }
     let iconsDirURL = dockDirURL.deletingLastPathComponent().appending(path: "assets/icons")
     let fm = FileManager.default
-    check("0.10.2 Snikt Info.plist 및 아이콘: 표시 이름·번들 ID·실행 파일·아이콘·버전",
+    check("0.10.3 Snikt Info.plist 및 아이콘: 표시 이름·번들 ID·실행 파일·아이콘·버전",
           (plistDict["CFBundleName"] as? String) == "Snikt"
           && (plistDict["CFBundleDisplayName"] as? String) == "Snikt"
           && (plistDict["CFBundleIdentifier"] as? String) == "lab.docklab"
           && (plistDict["CFBundleExecutable"] as? String) == "DockLab"
           && (plistDict["CFBundleIconFile"] as? String) == "Snikt"
-          && (plistDict["CFBundleShortVersionString"] as? String) == "0.10.2"
-          && (plistDict["CFBundleVersion"] as? String) == "0.10.2"
+          && (plistDict["CFBundleShortVersionString"] as? String) == "0.10.3"
+          && (plistDict["CFBundleVersion"] as? String) == "0.10.3"
           && buildSh.contains("Snikt.app")
           && buildSh.contains("Snikt.icns")
           && fm.fileExists(atPath: iconsDirURL.appending(path: "Snikt.icns").path)
@@ -3150,7 +3150,7 @@ do {
           && unexpectedMainDockLab.isEmpty
           && unexpectedCoreDockLab.isEmpty)
 
-    // 24. 0.10.1 사용량·위젯 영역은 배경 판 없이 유리 위에 바로 놓이고 CPU·메모리 숫자와 같은 색·그림자를 쓴다
+    // 24. 0.10.1 사용량·위젯 영역은 배경 판 없이 유리 위에 바로 놓이고 CPU·메모리 숫자와 같은 색을 쓴다
     let showUsageBody = extractBody09("func showUsage() {")
     let paintTokens = ["wrapWithContrastBacking", "scrimColor", "NSBox", "fillColor", "backgroundColor", "onHoverChange"]
     check("0.10.1 사용량 영역: 배경 판을 칠하지 않고 여백(8·5)만 유지",
@@ -3172,9 +3172,8 @@ do {
         extractBody09("func buildCalendarWidgetContent("),
         extractBody09("func buildClockWidgetContent("),
     ]
-    check("0.10.1 판 없는 글자: CPU·메모리 숫자와 같은 색·그림자, 흰색 고정 없음, 빈 구간은 trackColor",
+    check("0.10.1 판 없는 글자: CPU·메모리 숫자와 같은 색, 흰색 고정 없음, 빈 구간은 trackColor",
           barTextStyleBody.contains("color: NSColor = ResourceVisualStyle.normalColor")
-          && barTextStyleBody.contains("field.shadow = ResourceVisualStyle.makeThinShadow()")
           && barTextBodies.allSatisfy { body in
               (body.contains("barLabel(") || body.contains("applyBarTextStyle("))
                   && !body.contains(" label(") && !body.contains("[label(")
@@ -3213,14 +3212,46 @@ do {
                   && reads(ResourceVisualStyle.normalColor, badge) && reads(ResourceVisualStyle.criticalColor, badge)
           }
           && barTextBodies[5].contains("color: ResourceVisualStyle.criticalColor"))
-    check("0.10.2 halo: 글자와 반대 밝기(라이트는 흰색·다크는 검은색)로 둘레에 고르게 깔림",
-          looks.allSatisfy { look in
-              let halo = rgba(ResourceVisualStyle.makeThinShadow().shadowColor ?? .clear, look.name)
-              return halo.count == 4 && halo[3] >= 0.5 && Array(halo.prefix(3)) == look.base
+    let shadowTokens = ["NSShadow", "shadow =", "shadowColor", "shadowBlurRadius", "makeThinShadow", "haloColor"]
+    let badgeAndButtonBodies = [extractBody09("func makeWidgetLeadingBadge("), extractBody09("func makeSymbolIconButton(")]
+    let gaugeDrawBody = mainSrc.components(separatedBy: "final class CircularGaugeView").last?.components(separatedBy: "\n}").first ?? ""
+    check("0.10.3 그림자 없음: 막대 글자·기호·CPU/메모리 숫자·게이지에 halo 를 걸지 않음",
+          ([barTextStyleBody, extractBody09("func barLabel("), gaugeDrawBody] + badgeAndButtonBodies + barTextBodies).allSatisfy { body in
+              !body.isEmpty && shadowTokens.allSatisfy { !body.contains($0) }
           }
-          && ResourceVisualStyle.makeThinShadow().shadowOffset == .zero)
-    check("0.10.2 외형 따름: 글자·경고·위험·빈 구간·날짜 칸·halo 색이 외형마다 다르고 레이어에 굳히지 않음",
-          (textColors + [ResourceVisualStyle.trackColor, dateBadge, ResourceVisualStyle.haloColor]).allSatisfy {
+          && shadowTokens.allSatisfy { !coreSrc.contains($0) })
+
+    // 대장 화면 결함(라이트 외형 + 어두운 배경화면) 회귀: 막대 창에 준 외형을 그대로 적용한 창에서 색을 푼다.
+    let darkPin = ".appearance = NSAppearance(named: .darkAqua)"
+    let savedAppAppearance = NSApplication.shared.appearance
+    NSApplication.shared.appearance = NSAppearance(named: .aqua)
+    let barWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10), styleMask: [.borderless], backing: .buffered, defer: true)
+    if extractBody09("func buildPanel() {").contains("panel" + darkPin) { barWindow.appearance = NSAppearance(named: .darkAqua) }
+    let barLook = barWindow.effectiveAppearance.name
+    let settingsLook = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true).effectiveAppearance.name
+    NSApplication.shared.appearance = savedAppAppearance
+    check("0.10.3 막대 창 외형: 시스템이 aqua 여도 darkAqua 이고 글자색이 밝게(빨강 성분 0.9 이상) 풀림, 고정 안 한 창은 aqua",
+          barLook == .darkAqua && (rgba(ResourceVisualStyle.normalColor, barLook).first ?? 0) >= 0.9 && settingsLook == .aqua)
+    check("0.10.3 유리판 창 4곳(막대·이름 풍선·끌기 배지·폴더) darkAqua 고정, 메뉴·팝오버는 시스템 외형, 강제 라이트 변수 없음",
+          mainSrc.components(separatedBy: darkPin).count == 5
+          && ["p", "ghost", "fp"].allSatisfy { mainSrc.contains(" " + $0 + darkPin) }
+          && ["targetMenu", "popover", "pop"].allSatisfy { mainSrc.contains(" " + $0 + ".appearance = NSApp.effectiveAppearance") }
+          && !mainSrc.contains("DOCKLAB_FORCE_LIGHT_APPEARANCE"))
+
+    let scrimPlate = BlockPlateView(content: NSStackView(views: []), isVertical: false, opacity: 0.2)
+    scrimPlate.applyMetrics(iconSize: 96, opacity: 0.2)
+    scrimPlate.frame = NSRect(x: 0, y: 0, width: 200, height: 120)
+    scrimPlate.layoutSubtreeIfNeeded()
+    let scrimOrder = [scrimPlate.glass, scrimPlate.scrim, scrimPlate.bodyView].compactMap { scrimPlate.subviews.firstIndex(of: $0) }
+    check("0.10.3 검은 층: 유리 위·글자 아래 alpha 0.65, 투명도와 무관, 둥글기·크기는 판과 같고 클릭을 안 받음, 유리판 4곳 모두",
+          glassScrimAlpha == 0.65 && scrimPlate.scrim.fillColor == NSColor(white: 0, alpha: 0.65) && scrimPlate.scrim.alphaValue == 1
+          && scrimOrder.count == 3 && scrimOrder == scrimOrder.sorted()
+          && scrimPlate.scrim.cornerRadius == scrimPlate.glass.cornerRadius && scrimPlate.scrim.frame == scrimPlate.glass.frame
+          && scrimPlate.scrim.hitTest(NSPoint(x: 100, y: 60)) == nil
+          && mainSrc.contains("GlassScrimBox(radius: radius).fill(body)")
+          && mainSrc.contains("GlassScrimBox(radius: glass.cornerRadius).fill(root, above: glass)"))
+    check("0.10.2 외형 따름: 글자·경고·위험·빈 구간·날짜 칸 색이 외형마다 다르고 레이어에 굳히지 않음",
+          (textColors + [ResourceVisualStyle.trackColor, dateBadge]).allSatisfy {
               rgba($0, .aqua) != rgba($0, .darkAqua)
           }
           && barTextBodies[5].contains("badge.fillColor = ResourceVisualStyle.trackColor.withAlphaComponent(0.12)")
