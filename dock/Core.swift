@@ -148,6 +148,8 @@ enum DockPosition: String, Codable, CaseIterable, Equatable, Sendable {
 }
 
 enum DockHideMode: String, Codable, CaseIterable, Equatable, Sendable {
+    static let settingTitle = "막대 자동 숨김"
+
     case never, smart, always
 
     var label: String {
@@ -155,6 +157,14 @@ enum DockHideMode: String, Codable, CaseIterable, Equatable, Sendable {
         case .never: "항상 보임"
         case .smart: "스마트"
         case .always: "항상 가림"
+        }
+    }
+
+    var modeDescription: String {
+        switch self {
+        case .never: "막대를 숨기지 않습니다."
+        case .smart: "앱 창이 막대 자리와 겹칠 때만 숨깁니다."
+        case .always: "마우스가 벗어나면 숨기고, 화면 끝에 대면 나타납니다."
         }
     }
 }
@@ -2551,6 +2561,123 @@ func evaluateAutoHideDecision(_ ctx: AutoHideContext,
     return .scheduleHide(delay: leaveDelay)
 }
 
+/// 주기 숨김 점검 타이머를 돌려야 하는지 판정한다.
+/// - 항상 보임(`.never`)과 막대가 이미 숨은 항상 가림(`.always && isCurrentlyHidden`)에서는 타이머를 돌리지 않는다.
+/// - 항상 가림에서 막대가 나와 있는 동안(`!isCurrentlyHidden`)에는 포인터 이탈 되숨김 확인을 위해 돌린다.
+func shouldRunAutoHidePollTimer(hideMode: DockHideMode, isCurrentlyHidden: Bool) -> Bool {
+    switch hideMode {
+    case .never: false
+    case .smart: true
+    case .always: !isCurrentlyHidden
+    }
+}
+
+/// 자동 숨김(스마트·항상 가림) 지연 타이머와 주기 확인 타이머를 한곳에서 관리한다.
+@MainActor
+final class AutoHideTimerCoordinator {
+    let pollInterval: TimeInterval
+    let leaveDelay: TimeInterval
+    let showDelay: TimeInterval
+
+    private(set) var hideTimer: Timer?
+    private(set) var showTimer: Timer?
+    private(set) var pollTimer: Timer?
+
+    var hasActivePollTimer: Bool { pollTimer != nil }
+
+    init(pollInterval: TimeInterval = smartHidePollInterval,
+         leaveDelay: TimeInterval = autoHideLeaveDelay,
+         showDelay: TimeInterval = smartHideShowDelay) {
+        self.pollInterval = pollInterval
+        self.leaveDelay = leaveDelay
+        self.showDelay = showDelay
+    }
+
+    func invalidateAll() {
+        hideTimer?.invalidate()
+        hideTimer = nil
+        showTimer?.invalidate()
+        showTimer = nil
+        pollTimer?.invalidate()
+        pollTimer = nil
+    }
+
+    func cancelTransitionTimers() {
+        hideTimer?.invalidate()
+        hideTimer = nil
+        showTimer?.invalidate()
+        showTimer = nil
+    }
+
+    func syncPollTimer(hideMode: DockHideMode,
+                       isCurrentlyHidden: Bool,
+                       onTick: @escaping @MainActor () -> Void) {
+        guard shouldRunAutoHidePollTimer(hideMode: hideMode, isCurrentlyHidden: isCurrentlyHidden) else {
+            pollTimer?.invalidate()
+            pollTimer = nil
+            return
+        }
+        if pollTimer == nil {
+            let timer = Timer(timeInterval: pollInterval, repeats: true) { _ in
+                Task { @MainActor in onTick() }
+            }
+            timer.tolerance = min(0.15, pollInterval * 0.25)
+            RunLoop.main.add(timer, forMode: .common)
+            pollTimer = timer
+        }
+    }
+
+    func evaluate(contextProvider: @escaping @MainActor () -> AutoHideContext?,
+                  setHidden: @escaping @MainActor (Bool) -> Void) {
+        guard let ctx = contextProvider() else { return }
+        let decision = evaluateAutoHideDecision(ctx, leaveDelay: leaveDelay, showDelay: showDelay)
+        switch decision {
+        case .showImmediately:
+            cancelTransitionTimers()
+            if ctx.isCurrentlyHidden { setHidden(false) }
+        case .scheduleShow(let delay):
+            hideTimer?.invalidate()
+            hideTimer = nil
+            if showTimer == nil {
+                let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.showTimer = nil
+                        guard let latest = contextProvider() else { return }
+                        let next = evaluateAutoHideDecision(latest, leaveDelay: self.leaveDelay, showDelay: self.showDelay)
+                        if case .scheduleShow = next {
+                            setHidden(false)
+                        } else if case .showImmediately = next {
+                            setHidden(false)
+                        }
+                    }
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                showTimer = timer
+            }
+        case .keepShown, .stayHidden:
+            cancelTransitionTimers()
+        case .scheduleHide(let delay):
+            showTimer?.invalidate()
+            showTimer = nil
+            if hideTimer == nil {
+                let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.hideTimer = nil
+                        guard let latest = contextProvider() else { return }
+                        if case .scheduleHide = evaluateAutoHideDecision(latest, leaveDelay: self.leaveDelay, showDelay: self.showDelay) {
+                            setHidden(true)
+                        }
+                    }
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                hideTimer = timer
+            }
+        }
+    }
+}
+
 /// 자동 가리기에서 막대가 나와 있을 때(등장 애니메이션 중 포함) 열린 상태를 유지할 영역을 계산한다.
 /// 가장자리 감지 영역과 막대(상단 메뉴 막대·시스템 Dock 예약 여백 포함) 사이 빈 구간을 없앤다.
 func autoHideKeepOpenRect(visibleBarFrame: CGRect, screen: CGRect, position: DockPosition, margin: CGFloat = 16) -> CGRect {
@@ -2696,6 +2823,55 @@ func readPersistedResourceStyle(
 
 func savePersistedResourceStyle(_ style: ResourceStyle, defaults: UserDefaults) {
     defaults.set(style.rawValue, forKey: resourceStyleDefaultsKey)
+}
+
+let dockLabDefaultsDomain = "lab.docklab"
+let accessibilityPromptedDefaultsKey = "accessibilityPrompted"
+let accessibilitySystemSettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
+
+enum AccessibilityPermissionUI {
+    static let settingsRowTitle = "손쉬운 사용"
+    static let trustedStatus = "허용됨"
+    static let untrustedStatus = "허용 안 됨"
+    static let allowButtonTitle = "권한 허용…"
+    static let untrustedDescription = "배지, 최소화한 창, 창 목록이 보이지 않습니다."
+    static let appMenuHintTitle = "열린 창 목록 (손쉬운 사용 권한 필요)"
+}
+
+func readPersistedAccessibilityPrompted(defaults: UserDefaults) -> Bool {
+    defaults.bool(forKey: accessibilityPromptedDefaultsKey)
+}
+
+func savePersistedAccessibilityPrompted(_ prompted: Bool, defaults: UserDefaults) {
+    defaults.set(prompted, forKey: accessibilityPromptedDefaultsKey)
+}
+
+/// 손쉬운 사용 권한이 없을 때 아직 요청한 적이 없으면 한 번만 시스템 요청을 호출하고 기록한다.
+@discardableResult
+func requestAccessibilityPermissionOnceIfNeeded(
+    isTrusted: () -> Bool,
+    hasPrompted: () -> Bool,
+    markPrompted: () -> Void,
+    requestPrompt: () -> Void
+) -> Bool {
+    guard !isTrusted(), !hasPrompted() else { return false }
+    markPrompted()
+    requestPrompt()
+    return true
+}
+
+@discardableResult
+func requestAccessibilityPermissionOnceIfNeeded(
+    defaults: UserDefaults,
+    isTrusted: () -> Bool,
+    requestPrompt: () -> Void
+) -> Bool {
+    requestAccessibilityPermissionOnceIfNeeded(
+        isTrusted: isTrusted,
+        hasPrompted: { readPersistedAccessibilityPrompted(defaults: defaults) },
+        markPrompted: { savePersistedAccessibilityPrompted(true, defaults: defaults) },
+        requestPrompt: requestPrompt
+    )
 }
 
 struct AppResourceUsage: Equatable, Sendable {
@@ -4841,10 +5017,17 @@ struct SettingsWindowSnapshot: Equatable, Sendable {
     let iconSize: Int
     let transparencyPercent: Int
     let position: DockPosition
+    let hideModeTitle: String
     let hideMode: DockHideMode
+    let hideModeDescription: String
     let magnification: Bool
     let resourceStyle: ResourceStyle
     let isResourceStyleEditable: Bool
+    let isAccessibilityTrusted: Bool
+    let accessibilityStatusText: String
+    let accessibilityAllowButtonTitle: String
+    let isAccessibilityAllowButtonEnabled: Bool
+    let accessibilityDetailText: String?
     let startAtLoginTitle: String
     let startAtLoginChecked: Bool
     let startAtLoginEnabled: Bool
@@ -4864,7 +5047,8 @@ func buildSettingsWindowSnapshot(
     canManageStartAtLogin: Bool,
     startAtLoginStatus: StartAtLoginStatus,
     startAtLoginLastError: String?,
-    discoveredProviders: [Provider]
+    discoveredProviders: [Provider],
+    accessibilityTrusted: Bool = false
 ) -> SettingsWindowSnapshot {
     let editable = (configError == nil)
     let login = startAtLoginMenuDisplay(
@@ -4879,10 +5063,17 @@ func buildSettingsWindowSnapshot(
         iconSize: Int(config.appearance.iconSize.rounded()),
         transparencyPercent: Int(Appearance.transparencyPercent(fromOpacity: config.appearance.opacity).rounded()),
         position: config.appearance.position,
+        hideModeTitle: DockHideMode.settingTitle,
         hideMode: config.appearance.hideMode,
+        hideModeDescription: config.appearance.hideMode.modeDescription,
         magnification: config.appearance.magnification,
         resourceStyle: resourceStyle,
         isResourceStyleEditable: !resourceStyleOverriddenByEnv,
+        isAccessibilityTrusted: accessibilityTrusted,
+        accessibilityStatusText: accessibilityTrusted ? AccessibilityPermissionUI.trustedStatus : AccessibilityPermissionUI.untrustedStatus,
+        accessibilityAllowButtonTitle: AccessibilityPermissionUI.allowButtonTitle,
+        isAccessibilityAllowButtonEnabled: !accessibilityTrusted,
+        accessibilityDetailText: accessibilityTrusted ? nil : AccessibilityPermissionUI.untrustedDescription,
         startAtLoginTitle: login.title,
         startAtLoginChecked: login.checked,
         startAtLoginEnabled: login.enabled,

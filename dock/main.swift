@@ -978,10 +978,15 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var autoHideTransitionToken = 0
     var visibleBarFrame: NSRect = .zero
     var openMenus = Set<ObjectIdentifier>()
-    var autoHideTimer: Timer?
-    var autoHideShowTimer: Timer?
-    var smartHidePollTimer: Timer?
+    let autoHideTimers = AutoHideTimerCoordinator()
     var smartHideOverlaps = false
+    var isAccessibilityTrusted: () -> Bool = { AXIsProcessTrusted() }
+    var requestAccessibilityPrompt: () -> Void = {
+        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    }
+    var openAccessibilitySystemSettings: () -> Void = {
+        NSWorkspace.shared.open(accessibilitySystemSettingsURL)
+    }
     var startAtLoginLastError: String?
     weak var downloadsStackButton: BarButton?
     var monitoredDownloadsURL: URL?
@@ -1092,6 +1097,16 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         }
         testOnlyInjectedRunning = env["DOCKLAB_TEST_ONLY_INJECTED_RUNNING"] == "1"
         testPointerFilePath = env["DOCKLAB_TEST_POINTER_FILE"].flatMap { $0.isEmpty ? nil : $0 }
+        let isolatedSupport = !(env["DOCKLAB_SUPPORT_DIR"] ?? "").isEmpty
+        if isolatedSupport {
+            if let rawTrust = env["DOCKLAB_TEST_AX_TRUSTED"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawTrust.isEmpty {
+                let trusted = (rawTrust == "1" || rawTrust.lowercased() == "true")
+                isAccessibilityTrusted = { trusted }
+            }
+            requestAccessibilityPrompt = {}
+            openAccessibilitySystemSettings = {}
+        }
         super.init()
         resourceStyle = Self.readActiveResourceStyle()
         if let injectedTestResources {
@@ -1111,8 +1126,45 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         )
     }
 
+    static func readPersistedAccessibilityPromptFlag() -> Bool {
+        let domain = dockLabDefaultsDomain as CFString
+        CFPreferencesAppSynchronize(domain)
+        if let cfVal = CFPreferencesCopyAppValue(accessibilityPromptedDefaultsKey as CFString, domain) as? Bool {
+            return cfVal
+        }
+        return readPersistedAccessibilityPrompted(defaults: .standard)
+    }
+
+    static func writePersistedAccessibilityPromptFlag(_ value: Bool) {
+        savePersistedAccessibilityPrompted(value, defaults: .standard)
+        let domain = dockLabDefaultsDomain as CFString
+        CFPreferencesSetAppValue(accessibilityPromptedDefaultsKey as CFString, value as CFBoolean, domain)
+        CFPreferencesAppSynchronize(domain)
+    }
+
+    func promptAccessibilityOnLaunchIfNeeded() {
+        let isolatedSupport = !(ProcessInfo.processInfo.environment["DOCKLAB_SUPPORT_DIR"] ?? "").isEmpty
+        guard !isolatedSupport else { return }
+        requestAccessibilityPermissionOnceIfNeeded(
+            isTrusted: isAccessibilityTrusted,
+            hasPrompted: Self.readPersistedAccessibilityPromptFlag,
+            markPrompted: { Self.writePersistedAccessibilityPromptFlag(true) },
+            requestPrompt: requestAccessibilityPrompt
+        )
+    }
+
+    @objc func openAccessibilitySettings() {
+        openAccessibilitySystemSettings()
+    }
+
+    @objc func appDidBecomeActive() {
+        refreshMinimizedWindows()
+        refreshSettingsWindowIfOpen()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if ProcessInfo.processInfo.environment["DOCKLAB_FORCE_LIGHT_APPEARANCE"] == "1" {
+        let env = ProcessInfo.processInfo.environment
+        if env["DOCKLAB_FORCE_LIGHT_APPEARANCE"] == "1" {
             NSApp.appearance = NSAppearance(named: .aqua)
         }
         buildPanel()
@@ -1129,6 +1181,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         workspace.addObserver(self, selector: #selector(activeSpaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(layoutBar),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive),
+                                               name: NSApplication.didBecomeActiveNotification, object: nil)
         let timer = Timer.scheduledTimer(timeInterval: 300, target: self, selector: #selector(refreshUsage), userInfo: nil, repeats: true)
         timer.tolerance = 15
         let minTimer = Timer.scheduledTimer(timeInterval: 4, target: self, selector: #selector(refreshMinimizedWindows), userInfo: nil, repeats: true)
@@ -1136,8 +1190,13 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let resTimer = Timer.scheduledTimer(timeInterval: 3, target: self, selector: #selector(refreshAppResources), userInfo: nil, repeats: true)
         resTimer.tolerance = 0.5
         startWatchingTrash()
-        let lockedHoverEnv = ProcessInfo.processInfo.environment["DOCKLAB_TEST_HOVER_APP_ID"]
-        if lockedHoverEnv == nil && testPointerFilePath == nil {
+        let lockedHoverEnv = env["DOCKLAB_TEST_HOVER_APP_ID"]
+        let isolatedCapturePath: String? = {
+            guard !(env["DOCKLAB_SUPPORT_DIR"] ?? "").isEmpty,
+                  let path = env["DOCKLAB_CAPTURE_SETTINGS_PNG"], !path.isEmpty else { return nil }
+            return path
+        }()
+        if lockedHoverEnv == nil && testPointerFilePath == nil && isolatedCapturePath == nil {
             installPointerMonitors()
         } else if lockedHoverEnv != nil {
             panel.ignoresMouseEvents = true
@@ -1156,10 +1215,21 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             RunLoop.main.add(t, forMode: .common)
             testPointerPollTimer = t
         }
+        promptAccessibilityOnLaunchIfNeeded()
         refreshMinimizedWindows()
         refreshAppResources()
         DispatchQueue.main.asyncAfter(deadline: .now() + resourceFollowUpDelay) { [weak self] in
             self?.refreshAppResources()
+        }
+        if let capturePath = isolatedCapturePath {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self else { return }
+                let ctrl = SettingsWindowController(delegate: self)
+                self.settingsWindowController = ctrl
+                try? ctrl.captureFullContentPNG(to: URL(fileURLWithPath: capturePath))
+                NSApp.terminate(nil)
+            }
+            return
         }
         panel.orderFrontRegardless()
         if let lockedAppID = lockedHoverEnv {
@@ -1199,9 +1269,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        autoHideTimer?.invalidate()
-        autoHideShowTimer?.invalidate()
-        smartHidePollTimer?.invalidate()
+        autoHideTimers.invalidateAll()
         stopDownloadMonitoring()
         stopAllWidgetControllers()
         dockController.restoreIfNeeded()
@@ -1983,6 +2051,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     func setBarAutoHidden(_ hidden: Bool) {
         guard isBarAutoHidden != hidden else { return }
         isBarAutoHidden = hidden
+        syncSmartHideTimer(evaluateImmediately: false)
         autoHideTransitionToken += 1
         let token = autoHideTransitionToken
         panel.alphaValue = 1.0  // 불투명도 변화 없이 위치만 슬라이드
@@ -2028,56 +2097,19 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func evaluateAutoHide(at screenPoint: NSPoint) {
-        guard let screen = NSScreen.screens.first else { return }
-        let decision = evaluateAutoHideDecision(makeAutoHideContext(at: screenPoint, screen: screen))
-        switch decision {
-        case .showImmediately:
-            autoHideTimer?.invalidate()
-            autoHideTimer = nil
-            autoHideShowTimer?.invalidate()
-            autoHideShowTimer = nil
-            if isBarAutoHidden { setBarAutoHidden(false) }
-        case .scheduleShow(let delay):
-            autoHideTimer?.invalidate()
-            autoHideTimer = nil
-            if autoHideShowTimer == nil {
-                let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        guard let self, let scr = NSScreen.screens.first else { return }
-                        self.autoHideShowTimer = nil
-                        let next = evaluateAutoHideDecision(self.makeAutoHideContext(at: self.currentPointerLocation(), screen: scr))
-                        if case .scheduleShow = next {
-                            self.setBarAutoHidden(false)
-                        } else if case .showImmediately = next {
-                            self.setBarAutoHidden(false)
-                        }
-                    }
-                }
-                RunLoop.main.add(timer, forMode: .common)
-                autoHideShowTimer = timer
+        guard NSScreen.screens.first != nil else { return }
+        var initialPoint: NSPoint? = screenPoint
+        autoHideTimers.evaluate(
+            contextProvider: { [weak self] in
+                guard let self, let scr = NSScreen.screens.first else { return nil }
+                let pt = initialPoint ?? self.currentPointerLocation()
+                initialPoint = nil
+                return self.makeAutoHideContext(at: pt, screen: scr)
+            },
+            setHidden: { [weak self] hidden in
+                self?.setBarAutoHidden(hidden)
             }
-        case .keepShown, .stayHidden:
-            autoHideTimer?.invalidate()
-            autoHideTimer = nil
-            autoHideShowTimer?.invalidate()
-            autoHideShowTimer = nil
-        case .scheduleHide(let delay):
-            autoHideShowTimer?.invalidate()
-            autoHideShowTimer = nil
-            if autoHideTimer == nil {
-                let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        guard let self, let scr = NSScreen.screens.first else { return }
-                        self.autoHideTimer = nil
-                        if case .scheduleHide = evaluateAutoHideDecision(self.makeAutoHideContext(at: self.currentPointerLocation(), screen: scr)) {
-                            self.setBarAutoHidden(true)
-                        }
-                    }
-                }
-                RunLoop.main.add(timer, forMode: .common)
-                autoHideTimer = timer
-            }
-        }
+        )
     }
 
     func querySmartHideOverlap(screen: NSScreen) -> Bool {
@@ -2121,30 +2153,38 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         )
     }
 
+    func pollAutoHideTick() {
+        switch config.appearance.hideMode {
+        case .never:
+            smartHideOverlaps = false
+        case .smart:
+            refreshSmartHideOverlapAndEvaluate()
+        case .always:
+            smartHideOverlaps = false
+            guard !isBarAutoHidden else { return }
+            evaluateAutoHide(at: currentPointerLocation())
+        }
+    }
+
     func refreshSmartHideOverlapAndEvaluate() {
         guard config.appearance.hideMode == .smart, let screen = NSScreen.screens.first else { return }
         smartHideOverlaps = querySmartHideOverlap(screen: screen)
         evaluateAutoHide(at: currentPointerLocation())
     }
 
-    func syncSmartHideTimer() {
-        guard config.appearance.hideMode == .smart else {
-            smartHidePollTimer?.invalidate()
-            smartHidePollTimer = nil
+    func syncSmartHideTimer(evaluateImmediately: Bool = true) {
+        if config.appearance.hideMode != .smart {
             smartHideOverlaps = false
-            return
         }
-        if smartHidePollTimer == nil {
-            let timer = Timer(timeInterval: smartHidePollInterval, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.refreshSmartHideOverlapAndEvaluate()
-                }
-            }
-            timer.tolerance = 0.15
-            RunLoop.main.add(timer, forMode: .common)
-            smartHidePollTimer = timer
+        autoHideTimers.syncPollTimer(
+            hideMode: config.appearance.hideMode,
+            isCurrentlyHidden: isBarAutoHidden
+        ) { [weak self] in
+            self?.pollAutoHideTick()
         }
-        refreshSmartHideOverlapAndEvaluate()
+        if evaluateImmediately && config.appearance.hideMode == .smart {
+            refreshSmartHideOverlapAndEvaluate()
+        }
     }
 
     // MARK: 로그인 시 자동 시작 (SMAppService.mainApp)
@@ -2555,7 +2595,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     @objc func refreshMinimizedWindows() {
         guard !isDragging, !isExternalDragging else { return }
-        guard AXIsProcessTrusted() else {
+        guard isAccessibilityTrusted() else {
             cachedWindowsByPID = [:]
             if !cachedBadgesByBundleID.isEmpty || !cachedBadgesByTitle.isEmpty {
                 cachedBadgesByBundleID = [:]
@@ -3823,7 +3863,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
               let app = runningApp(for: payload.appID, preferredPID: payload.pid) else { return }
         let pid = app.processIdentifier
         if app.isHidden { app.unhide() }
-        if AXIsProcessTrusted() {
+        if isAccessibilityTrusted() {
             axQueue.async {
                 unminimizeAllAXWindowsOffMain(pid: pid)
                 DispatchQueue.main.async {
@@ -5291,10 +5331,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 @MainActor extension AppDelegate: NSMenuDelegate {
     func menuWillOpen(_ targetMenu: NSMenu) {
         openMenus.insert(ObjectIdentifier(targetMenu))
-        autoHideTimer?.invalidate()
-        autoHideTimer = nil
-        autoHideShowTimer?.invalidate()
-        autoHideShowTimer = nil
+        autoHideTimers.cancelTransitionTimers()
     }
 
     func menuDidClose(_ targetMenu: NSMenu) {
@@ -5308,13 +5345,14 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     private func makeHideModeMenuItem() -> NSMenuItem {
-        let hideModeItem = NSMenuItem(title: "가리기", action: nil, keyEquivalent: "")
-        let hideModeMenu = NSMenu(title: "가리기")
+        let hideModeItem = NSMenuItem(title: DockHideMode.settingTitle, action: nil, keyEquivalent: "")
+        let hideModeMenu = NSMenu(title: DockHideMode.settingTitle)
         hideModeMenu.autoenablesItems = false
         for mode in DockHideMode.allCases {
             let sub = NSMenuItem(title: mode.label, action: #selector(changeHideMode(_:)), keyEquivalent: "")
             sub.target = self
             sub.representedObject = mode.rawValue
+            sub.toolTip = mode.modeDescription
             sub.state = config.appearance.hideMode == mode ? .on : .off
             sub.isEnabled = configError == nil
             hideModeMenu.addItem(sub)
@@ -5486,7 +5524,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 targetMenu.addItem(instHeader)
             }
             if let running {
-                if AXIsProcessTrusted() {
+                if isAccessibilityTrusted() {
                     let wins = cachedWindowsByPID[running.processIdentifier] ?? []
                     if !wins.isEmpty {
                         for win in wins.prefix(12) {
@@ -5500,8 +5538,13 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                         targetMenu.addItem(.separator())
                     }
                 } else {
-                    let hint = NSMenuItem(title: "열린 창 목록 (손쉬운 사용 권한 필요)", action: nil, keyEquivalent: "")
-                    hint.isEnabled = false
+                    let hint = NSMenuItem(
+                        title: AccessibilityPermissionUI.appMenuHintTitle,
+                        action: #selector(openAccessibilitySettings),
+                        keyEquivalent: ""
+                    )
+                    hint.target = self
+                    hint.isEnabled = true
                     targetMenu.addItem(hint)
                     targetMenu.addItem(.separator())
                 }
@@ -6688,7 +6731,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             canManageStartAtLogin: canManageCurrentStartAtLogin,
             startAtLoginStatus: currentStartAtLoginStatus(),
             startAtLoginLastError: startAtLoginLastError,
-            discoveredProviders: providers
+            discoveredProviders: providers,
+            accessibilityTrusted: isAccessibilityTrusted()
         )
     }
 
@@ -6779,6 +6823,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     private let positionSegment: NSSegmentedControl
     private let hideModeSegment: NSSegmentedControl
+    private let hideModeDescriptionLabel = NSTextField(labelWithString: "")
     private let magnificationCheck: NSButton
     private let resourceStyleSegment: NSSegmentedControl
     private let widgetsPerSetSegment: NSSegmentedControl
@@ -6789,6 +6834,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let providersRowsStack = stack([], .vertical, spacing: 6, align: .leading)
     private let refreshUsageButton: NSButton
 
+    private let accessibilityStatusLabel = NSTextField(labelWithString: "")
+    private let accessibilityAllowButton: NSButton
+    private let accessibilityDetailLabel = NSTextField(labelWithString: "")
+    private var accessibilityHintRow: NSView?
     private let startAtLoginCheck: NSButton
     private let replaceDockCheck: NSButton
 
@@ -6815,6 +6864,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.widgetsPerSetSegment = NSSegmentedControl(labels: WidgetsPerSet.allCases.map(\.label), trackingMode: .selectOne, target: nil, action: nil)
         self.addStackButton = NSButton(title: "폴더 스택 추가…", target: nil, action: nil)
         self.refreshUsageButton = NSButton(title: "사용량 지금 갱신", target: nil, action: nil)
+        self.accessibilityAllowButton = NSButton(title: AccessibilityPermissionUI.allowButtonTitle, target: nil, action: nil)
         self.startAtLoginCheck = NSButton(checkboxWithTitle: "로그인 시 자동 시작", target: nil, action: nil)
         self.replaceDockCheck = NSButton(checkboxWithTitle: "원래 Dock 숨기기", target: nil, action: nil)
 
@@ -6831,7 +6881,24 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
+        delegate?.refreshMinimizedWindows()
         refreshControls()
+    }
+
+    func captureFullContentPNG(to url: URL) throws {
+        refreshControls()
+        let targetWidth: CGFloat = 540
+        docView.layoutSubtreeIfNeeded()
+        let fittingHeight = max(640, ceil(docView.fittingSize.height) + 8)
+        window.setContentSize(NSSize(width: targetWidth, height: fittingHeight))
+        guard let contentView = window.contentView else { return }
+        contentView.layoutSubtreeIfNeeded()
+        let bounds = contentView.bounds
+        guard let rep = contentView.bitmapImageRepForCachingDisplay(in: bounds) else { return }
+        contentView.cacheDisplay(in: bounds, to: rep)
+        if let png = rep.representation(using: .png, properties: [:]) {
+            try png.write(to: url, options: .atomic)
+        }
     }
 
     private func makeSectionCard(title: String, rows: [NSView]) -> NSView {
@@ -6875,6 +6942,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         var items: [NSView] = [lbl, control]
         if let trailing { items.append(trailing) }
         return stack(items, .horizontal, spacing: 10, align: .centerY)
+    }
+
+    private func makeIndentedDetailRow(_ detailView: NSView) -> NSView {
+        let spacer = NSView()
+        spacer.translatesAutoresizingMaskIntoConstraints = false
+        spacer.widthAnchor.constraint(equalToConstant: 108).isActive = true
+        spacer.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        return stack([spacer, detailView], .horizontal, spacing: 10, align: .centerY)
     }
 
     private func setupUI() {
@@ -6959,10 +7034,19 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         addStackButton.action = #selector(addStackClicked)
         refreshUsageButton.target = self
         refreshUsageButton.action = #selector(refreshUsageClicked)
+        accessibilityAllowButton.target = self
+        accessibilityAllowButton.action = #selector(allowAccessibilityClicked)
+        accessibilityAllowButton.controlSize = .small
         startAtLoginCheck.target = self
         startAtLoginCheck.action = #selector(startAtLoginClicked)
         replaceDockCheck.target = self
         replaceDockCheck.action = #selector(replaceDockClicked)
+
+        hideModeDescriptionLabel.font = .systemFont(ofSize: 11.5)
+        hideModeDescriptionLabel.textColor = .secondaryLabelColor
+        accessibilityStatusLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+        accessibilityDetailLabel.font = .systemFont(ofSize: 11.5)
+        accessibilityDetailLabel.textColor = .secondaryLabelColor
 
         errorBannerBox.boxType = .custom
         errorBannerBox.cornerRadius = 10
@@ -6976,11 +7060,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         errorBannerBox.contentView = errorBannerLabel
         errorBannerBox.isHidden = true
 
+        let hideModeBlock = stack([
+            makeLabeledRow(DockHideMode.settingTitle, control: hideModeSegment),
+            makeIndentedDetailRow(hideModeDescriptionLabel),
+        ], .vertical, spacing: 4, align: .leading)
+
         let appearanceSection = makeSectionCard(title: "모양 · 배치", rows: [
             makeLabeledRow("아이콘 크기", control: sizeSlider, trailing: sizeValueLabel),
             makeLabeledRow("유리 판 투명도", control: opacitySlider, trailing: opacityValueLabel),
             makeLabeledRow("화면 위치", control: positionSegment),
-            makeLabeledRow("자동 가리기", control: hideModeSegment),
+            hideModeBlock,
             makeLabeledRow("CPU·메모리 표시", control: resourceStyleSegment),
             magnificationCheck,
         ])
@@ -7008,7 +7097,19 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let reloadCfgBtn = NSButton(title: "설정 다시 읽기", target: self, action: #selector(reloadConfigClicked))
         let cfgButtonsRow = stack([openCfgBtn, reloadCfgBtn], .horizontal, spacing: 8, align: .centerY)
 
+        let axHintRow = makeIndentedDetailRow(accessibilityDetailLabel)
+        accessibilityHintRow = axHintRow
+        let accessibilityBlock = stack([
+            makeLabeledRow(
+                AccessibilityPermissionUI.settingsRowTitle,
+                control: accessibilityStatusLabel,
+                trailing: accessibilityAllowButton
+            ),
+            axHintRow,
+        ], .vertical, spacing: 4, align: .leading)
+
         let systemSection = makeSectionCard(title: "시스템 · 설정 파일", rows: [
+            accessibilityBlock,
             startAtLoginCheck,
             replaceDockCheck,
             cfgButtonsRow,
@@ -7071,6 +7172,19 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             hideModeSegment.selectedSegment = hideIdx
         }
         hideModeSegment.isEnabled = snap.isConfigEditable
+        hideModeDescriptionLabel.stringValue = snap.hideModeDescription
+
+        accessibilityStatusLabel.stringValue = snap.accessibilityStatusText
+        accessibilityStatusLabel.textColor = snap.isAccessibilityTrusted ? .secondaryLabelColor : .systemOrange
+        accessibilityAllowButton.title = snap.accessibilityAllowButtonTitle
+        accessibilityAllowButton.isEnabled = snap.isAccessibilityAllowButtonEnabled
+        if let detail = snap.accessibilityDetailText {
+            accessibilityDetailLabel.stringValue = detail
+            accessibilityHintRow?.isHidden = false
+        } else {
+            accessibilityDetailLabel.stringValue = ""
+            accessibilityHintRow?.isHidden = true
+        }
 
         magnificationCheck.state = snap.magnification ? .on : .off
         magnificationCheck.isEnabled = snap.isConfigEditable
@@ -7216,6 +7330,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let idx = sender.selectedSegment
         guard DockHideMode.allCases.indices.contains(idx) else { return }
         delegate?.applyHideModeFromSettings(DockHideMode.allCases[idx])
+    }
+
+    @objc private func allowAccessibilityClicked() {
+        delegate?.openAccessibilitySettings()
     }
 
     @objc private func magnificationToggled(_ sender: NSButton) {

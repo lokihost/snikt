@@ -2539,17 +2539,21 @@ do {
     check("0.9 설정 창: resourceStyle 격리 defaults 저장·재조회 및 환경변수 우선순위",
           defaultRes == .number && savedGauge == .gauge && envOverridden == .hybrid)
 
-    // 14. VERSION 0.9.1 및 README 갱신 확인
+    // 14. VERSION 0.9.2 및 README 갱신 확인
     let dockDirURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
     let versionText = (try? String(contentsOf: dockDirURL.appending(path: "VERSION"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
     let readmeText = (try? String(contentsOf: dockDirURL.appending(path: "README.md"), encoding: .utf8)) ?? ""
-    check("0.9.1 버전·문서: VERSION=0.9.1 및 README 예전 제한 문구 제거·새 기능 반영",
-          versionText == "0.9.1"
+    check("0.9.2 버전·문서: VERSION=0.9.2 및 README 예전 제한 문구 제거·막대 자동 숨김·손쉬운 사용 권한 안내 반영",
+          versionText == "0.9.2"
           && !readmeText.contains("별도 설정 창은 없습니다")
           && !readmeText.contains("회사 로고 파일은 저장소에 없습니다")
+          && !readmeText.contains("권한 창을 강제로 띄우지 않습니다")
           && readmeText.contains("설정…")
+          && readmeText.contains("막대 자동 숨김")
+          && readmeText.contains("권한 허용…")
+          && readmeText.contains("accessibilityPrompted")
           && readmeText.contains("\"widgets\"")
           && readmeText.contains("\"widgetsPerSet\"")
           && readmeText.contains("totalPercentUsed"))
@@ -2774,6 +2778,269 @@ do {
           && commitWpsBody.contains(".widgetsPerSet(next)")
           && commitWpsBody.contains("invalidateWidgetsAndRelayout()")
           && snapNormal.widgetsPerSet == .two)
+
+    // 19. 0.9.2 막대 자동 숨김 이름·설명 단일 원천 및 손쉬운 사용 설정 창 스냅샷 검증
+    let appHideSpec = appContextMenuSpec(
+        appID: "com.apple.Safari",
+        isPinned: true,
+        inFolder: false,
+        isRunning: true,
+        isHidden: false,
+        hasURL: true,
+        configEditable: true
+    )
+    var cfgNever = sampleCfg
+    cfgNever.appearance.hideMode = .never
+    var cfgSmart = sampleCfg
+    cfgSmart.appearance.hideMode = .smart
+    var cfgAlways = sampleCfg
+    cfgAlways.appearance.hideMode = .always
+    let snapHideNever = buildSettingsWindowSnapshot(
+        config: cfgNever, configError: nil, resourceStyle: .number, resourceStyleOverriddenByEnv: false,
+        canManageStartAtLogin: false, startAtLoginStatus: .notRegistered, startAtLoginLastError: nil,
+        discoveredProviders: [], accessibilityTrusted: false
+    )
+    let snapHideSmart = buildSettingsWindowSnapshot(
+        config: cfgSmart, configError: nil, resourceStyle: .number, resourceStyleOverriddenByEnv: false,
+        canManageStartAtLogin: false, startAtLoginStatus: .notRegistered, startAtLoginLastError: nil,
+        discoveredProviders: [], accessibilityTrusted: false
+    )
+    let snapHideAlwaysTrusted = buildSettingsWindowSnapshot(
+        config: cfgAlways, configError: nil, resourceStyle: .number, resourceStyleOverriddenByEnv: false,
+        canManageStartAtLogin: false, startAtLoginStatus: .notRegistered, startAtLoginLastError: nil,
+        discoveredProviders: [], accessibilityTrusted: true
+    )
+    check("0.9.2 막대 자동 숨김 이름·모드별 설명·앱 가리기 보존·손쉬운 사용 허용/미허용 스냅샷",
+          DockHideMode.settingTitle == "막대 자동 숨김"
+          && DockHideMode.never.label == "항상 보임"
+          && DockHideMode.smart.label == "스마트"
+          && DockHideMode.always.label == "항상 가림"
+          && DockHideMode.never.modeDescription == "막대를 숨기지 않습니다."
+          && DockHideMode.smart.modeDescription == "앱 창이 막대 자리와 겹칠 때만 숨깁니다."
+          && DockHideMode.always.modeDescription == "마우스가 벗어나면 숨기고, 화면 끝에 대면 나타납니다."
+          && DockHideMode.never.rawValue == "never"
+          && DockHideMode.smart.rawValue == "smart"
+          && DockHideMode.always.rawValue == "always"
+          && appHideSpec.actions.contains(where: { $0.title == "가리기" && $0.action == .hide })
+          && snapHideNever.hideModeTitle == DockHideMode.settingTitle
+          && snapHideNever.hideModeDescription == DockHideMode.never.modeDescription
+          && snapHideSmart.hideModeDescription == DockHideMode.smart.modeDescription
+          && snapHideAlwaysTrusted.hideModeDescription == DockHideMode.always.modeDescription
+          && !snapHideNever.isAccessibilityTrusted
+          && snapHideNever.accessibilityStatusText == "허용 안 됨"
+          && snapHideNever.accessibilityAllowButtonTitle == "권한 허용…"
+          && snapHideNever.isAccessibilityAllowButtonEnabled
+          && snapHideNever.accessibilityDetailText == "배지, 최소화한 창, 창 목록이 보이지 않습니다."
+          && snapHideAlwaysTrusted.isAccessibilityTrusted
+          && snapHideAlwaysTrusted.accessibilityStatusText == "허용됨"
+          && !snapHideAlwaysTrusted.isAccessibilityAllowButtonEnabled
+          && snapHideAlwaysTrusted.accessibilityDetailText == nil)
+
+    // 20. 0.9.2 항상 가림 되숨김: 포인터 이벤트 없이 주기 확인으로 되숨김 · 숨은 동안/항상 보임 타이머 없음 · 유지 조건 보존
+    check("0.9.2 숨김 점검 타이머 조건: 항상 보임·숨은 항상 가림은 꺼짐, 나와 있는 항상 가림·스마트는 켜짐",
+          !shouldRunAutoHidePollTimer(hideMode: .never, isCurrentlyHidden: false)
+          && !shouldRunAutoHidePollTimer(hideMode: .never, isCurrentlyHidden: true)
+          && shouldRunAutoHidePollTimer(hideMode: .always, isCurrentlyHidden: false)
+          && !shouldRunAutoHidePollTimer(hideMode: .always, isCurrentlyHidden: true)
+          && shouldRunAutoHidePollTimer(hideMode: .smart, isCurrentlyHidden: false)
+          && shouldRunAutoHidePollTimer(hideMode: .smart, isCurrentlyHidden: true))
+
+    MainActor.assumeIsolated {
+        let testScreen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let testBar = CGRect(x: 660, y: 8, width: 600, height: 72)
+        let coord = AutoHideTimerCoordinator(pollInterval: 0.025, leaveDelay: 0.025, showDelay: 0.02)
+        defer { coord.invalidateAll() }
+
+        var mode: DockHideMode = .always
+        var hidden = false
+        var pointer = CGPoint(x: 960, y: 30)
+        var holdPopup = false
+        var dragging = false
+
+        @MainActor func makeCtx() -> AutoHideContext {
+            AutoHideContext(
+                hideMode: mode,
+                hasOverlappingWindow: false,
+                isCurrentlyHidden: hidden,
+                pointer: pointer,
+                screen: testScreen,
+                position: .bottom,
+                visibleBarFrame: testBar,
+                popupFrames: [],
+                hasOpenPopup: holdPopup,
+                isDragging: dragging
+            )
+        }
+
+        @MainActor func setHiddenState(_ next: Bool) {
+            guard hidden != next else { return }
+            hidden = next
+            coord.syncPollTimer(hideMode: mode, isCurrentlyHidden: hidden) {
+                guard mode == .always, !hidden else { return }
+                coord.evaluate(contextProvider: { makeCtx() }, setHidden: { setHiddenState($0) })
+            }
+        }
+
+        @MainActor func pumpRunLoop(seconds: TimeInterval) {
+            let deadline = Date().addingTimeInterval(seconds)
+            while Date() < deadline {
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.008))
+            }
+        }
+
+        // 1) 항상 보임에서는 타이머가 돌지 않음
+        mode = .never
+        coord.syncPollTimer(hideMode: mode, isCurrentlyHidden: false) {}
+        let noTimerInNever = !coord.hasActivePollTimer
+
+        // 2) 항상 가림 + 막대가 나와 있는 동안 타이머 가동
+        mode = .always
+        hidden = false
+        pointer = CGPoint(x: 960, y: 30)
+        coord.syncPollTimer(hideMode: mode, isCurrentlyHidden: hidden) {
+            guard mode == .always, !hidden else { return }
+            coord.evaluate(contextProvider: { makeCtx() }, setHidden: { setHiddenState($0) })
+        }
+        let timerRunsWhileAlwaysShown = coord.hasActivePollTimer
+
+        // 3) 포인터가 바깥으로 벗어났지만 메뉴/서랍/폴더/끌기 유지 중이면 포인터 이벤트 없이 주기 점검이 돌아도 안 숨음
+        pointer = CGPoint(x: 960, y: 600)
+        holdPopup = true
+        pumpRunLoop(seconds: 0.09)
+        let keptOpenDuringPopup = !hidden && coord.hasActivePollTimer
+
+        holdPopup = false
+        dragging = true
+        pumpRunLoop(seconds: 0.09)
+        let keptOpenDuringDrag = !hidden && coord.hasActivePollTimer
+
+        // 4) 유지 조건 해제 후 포인터 이벤트를 한 번도 보내지 않아도 주기 타이머만으로 기존 숨김 경로를 타서 숨고, 숨은 뒤 타이머가 꺼짐
+        dragging = false
+        let waitDeadline = Date().addingTimeInterval(0.35)
+        while !hidden && Date() < waitDeadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.008))
+        }
+        let hidWithoutPointerEvent = hidden
+        let noTimerWhileAlwaysHidden = !coord.hasActivePollTimer
+
+        // 5) 화면 끝 2pt 진입으로 다시 나타나면 타이머가 다시 켜짐
+        pointer = CGPoint(x: 960, y: 1)
+        coord.evaluate(contextProvider: { makeCtx() }, setHidden: { setHiddenState($0) })
+        let shownAtEdgeAndTimerRestarted = !hidden && coord.hasActivePollTimer
+
+        check("0.9.2 항상 가림 실행 검증: 포인터 이벤트 없이 되숨김·유지 조건 보존·숨은 동안/항상 보임 타이머 정지",
+              noTimerInNever
+              && timerRunsWhileAlwaysShown
+              && keptOpenDuringPopup
+              && keptOpenDuringDrag
+              && hidWithoutPointerEvent
+              && noTimerWhileAlwaysHidden
+              && shownAtEdgeAndTimerRestarted)
+    }
+
+    // 21. 0.9.2 손쉬운 사용 권한 요청: 주입 함수로 미허용일 때 한 번만 요청(실제 시스템 창·실제 defaults 미접촉)
+    let axSuiteName = "lab.docklab.test.accessibility.\(UUID().uuidString)"
+    let axDefaults = UserDefaults(suiteName: axSuiteName)!
+    defer { axDefaults.removePersistentDomain(forName: axSuiteName) }
+    var fakeTrusted = true
+    var promptCallCount = 0
+
+    let askedWhenTrusted = requestAccessibilityPermissionOnceIfNeeded(
+        defaults: axDefaults,
+        isTrusted: { fakeTrusted },
+        requestPrompt: { promptCallCount += 1 }
+    )
+    let untouchedWhenTrusted = !readPersistedAccessibilityPrompted(defaults: axDefaults) && promptCallCount == 0
+
+    fakeTrusted = false
+    let askedFirstUntrusted = requestAccessibilityPermissionOnceIfNeeded(
+        defaults: axDefaults,
+        isTrusted: { fakeTrusted },
+        requestPrompt: { promptCallCount += 1 }
+    )
+    let persistedAfterFirst = readPersistedAccessibilityPrompted(defaults: axDefaults) && promptCallCount == 1
+
+    let askedSecondUntrusted = requestAccessibilityPermissionOnceIfNeeded(
+        defaults: axDefaults,
+        isTrusted: { fakeTrusted },
+        requestPrompt: { promptCallCount += 1 }
+    )
+    let askedThirdUntrusted = requestAccessibilityPermissionOnceIfNeeded(
+        defaults: axDefaults,
+        isTrusted: { fakeTrusted },
+        requestPrompt: { promptCallCount += 1 }
+    )
+    check("0.9.2 손쉬운 사용 권한 요청: 허용 시 0회·미허용 첫 시작 1회 요청 후 defaults 기록·재실행 시 되묻지 않음",
+          !askedWhenTrusted
+          && untouchedWhenTrusted
+          && askedFirstUntrusted
+          && persistedAfterFirst
+          && !askedSecondUntrusted
+          && !askedThirdUntrusted
+          && promptCallCount == 1)
+
+    // 22. 0.9.2 호출부 회귀 잠금: 두 화면 동일 enum 문구 · 되숨김 타이머 연결 · 권한 요청/설정 열기/앞으로 올 때 갱신
+    let makeHideMenuBody = extractBody09("private func makeHideModeMenuItem()")
+    let settingsInitBody = extractBody09("init(delegate: AppDelegate)")
+    let setBarHiddenBody = extractBody09("func setBarAutoHidden(")
+    let evalAutoHideBody = extractBody09("func evaluateAutoHide(at ")
+    let pollAutoHideBody = extractBody09("func pollAutoHideTick()")
+    let syncSmartTimerBody = extractBody09("func syncSmartHideTimer(")
+    let changeHideMenuBody = extractBody09("@objc func changeHideMode(")
+    let applyHideSettingsBody = extractBody09("func applyHideModeFromSettings(")
+    let appFinishLaunchBody = extractBody09("func applicationDidFinishLaunching(")
+    let promptLaunchBody = extractBody09("func promptAccessibilityOnLaunchIfNeeded()")
+    let openAxBody = extractBody09("@objc func openAccessibilitySettings()")
+    let appActiveBody = extractBody09("@objc func appDidBecomeActive()")
+    let makeSnapBody = extractBody09("func makeSettingsSnapshot()")
+    let winBecomeKeyBody = extractBody09("func windowDidBecomeKey(")
+    let allowAxClickBody = extractBody09("@objc private func allowAccessibilityClicked()")
+
+    let promptIdxInLaunch = appFinishLaunchBody.range(of: "promptAccessibilityOnLaunchIfNeeded()")?.lowerBound
+    let minWinIdxInLaunch = appFinishLaunchBody.range(of: "refreshMinimizedWindows()\n        refreshAppResources()")?.lowerBound
+
+    check("0.9.2 회귀 잠금 10: 두 화면 단일 enum 문구·되숨김 타이머·손쉬운 사용 1회 요청/화면 열기/포그라운드 갱신 호출부 연결",
+          makeHideMenuBody.contains("NSMenuItem(title: DockHideMode.settingTitle,")
+          && makeHideMenuBody.contains("NSMenu(title: DockHideMode.settingTitle)")
+          && makeHideMenuBody.contains("title: mode.label,")
+          && makeHideMenuBody.contains("sub.toolTip = mode.modeDescription")
+          && !makeHideMenuBody.contains("\"가리기\"")
+          && !makeHideMenuBody.contains("\"막대 자동 숨김\"")
+          && settingsInitBody.contains("DockHideMode.allCases.map(\\.label)")
+          && setupSettingsBody.contains("makeLabeledRow(DockHideMode.settingTitle, control: hideModeSegment)")
+          && !setupSettingsBody.contains("\"자동 가리기\"")
+          && !setupSettingsBody.contains("\"막대 자동 숨김\"")
+          && refreshControlsBody.contains("hideModeDescriptionLabel.stringValue = snap.hideModeDescription")
+          && setBarHiddenBody.contains("syncSmartHideTimer(evaluateImmediately: false)")
+          && evalAutoHideBody.contains("autoHideTimers.evaluate(")
+          && pollAutoHideBody.contains("case .always:")
+          && pollAutoHideBody.contains("guard !isBarAutoHidden else { return }")
+          && pollAutoHideBody.contains("evaluateAutoHide(at: currentPointerLocation())")
+          && syncSmartTimerBody.contains("autoHideTimers.syncPollTimer(")
+          && syncSmartTimerBody.contains("self?.pollAutoHideTick()")
+          && changeHideMenuBody.contains("syncSmartHideTimer()")
+          && applyHideSettingsBody.contains("syncSmartHideTimer()")
+          && promptIdxInLaunch != nil && minWinIdxInLaunch != nil && promptIdxInLaunch! < minWinIdxInLaunch!
+          && appFinishLaunchBody.contains("NSApplication.didBecomeActiveNotification")
+          && promptLaunchBody.contains("requestAccessibilityPermissionOnceIfNeeded(")
+          && promptLaunchBody.contains("isTrusted: isAccessibilityTrusted")
+          && promptLaunchBody.contains("hasPrompted: Self.readPersistedAccessibilityPromptFlag")
+          && promptLaunchBody.contains("markPrompted: { Self.writePersistedAccessibilityPromptFlag(true) }")
+          && promptLaunchBody.contains("requestPrompt: requestAccessibilityPrompt")
+          && menuNeedsUpdateBody.contains("if isAccessibilityTrusted() {")
+          && menuNeedsUpdateBody.contains("title: AccessibilityPermissionUI.appMenuHintTitle")
+          && menuNeedsUpdateBody.contains("action: #selector(openAccessibilitySettings)")
+          && menuNeedsUpdateBody.contains("hint.isEnabled = true")
+          && makeSnapBody.contains("accessibilityTrusted: isAccessibilityTrusted()")
+          && setupSettingsBody.contains("AccessibilityPermissionUI.settingsRowTitle")
+          && setupSettingsBody.contains("accessibilityAllowButton.action = #selector(allowAccessibilityClicked)")
+          && refreshControlsBody.contains("accessibilityStatusLabel.stringValue = snap.accessibilityStatusText")
+          && refreshControlsBody.contains("accessibilityAllowButton.isEnabled = snap.isAccessibilityAllowButtonEnabled")
+          && refreshControlsBody.contains("accessibilityDetailLabel.stringValue = detail")
+          && allowAxClickBody.contains("delegate?.openAccessibilitySettings()")
+          && openAxBody.contains("openAccessibilitySystemSettings()")
+          && winBecomeKeyBody.contains("refreshControls()")
+          && appActiveBody.contains("refreshSettingsWindowIfOpen()"))
 } catch {
     check("0.9 위젯 검사 블록", false)
 }
