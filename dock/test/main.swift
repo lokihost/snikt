@@ -381,6 +381,227 @@ do {
           && parseGrokUsageOutput(Data(#"{"status":"ok","period":"weekly","usedPercent":-1,"resetsAt":"2027-01-05T01:42:44Z"}"#.utf8)) == nil)
 }
 
+// 내장 사용량 수집기: 선택·키체인 차단·백오프·격리 HOME·토큰 비노출
+do {
+    final class UsageRecorder: @unchecked Sendable {
+        var runCalls: [[String]] = []
+        var keychainCalls: [[String]] = []
+        var httpCalls: [URLRequest] = []
+    }
+    func withFakeHome(_ body: (URL) throws -> Void) rethrows {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("snikt-usage-test-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try body(dir)
+    }
+    func writeText(_ base: URL, _ rel: String, _ text: String) throws {
+        let url = base.appendingPathComponent(rel)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: url)
+    }
+    let t0 = Date(timeIntervalSince1970: 1_798_600_000)
+
+    // 1) 로그인 표시 없음 → 빈 결과, run·http 미호출
+    withFakeHome { home in
+        let rec = UsageRecorder()
+        let agyBin = home.appendingPathComponent(".local/bin/agy").path
+        let grokBin = home.appendingPathComponent(".grok/bin/grok").path
+        let env = UsageEnv(
+            home: home.path,
+            environment: ["PATH": "/usr/bin"],
+            now: t0,
+            run: { argv, _, _, _ in rec.runCalls.append(argv); return nil },
+            keychain: { args in rec.keychainCalls.append(args); return (44, Data()) },
+            http: { req in rec.httpCalls.append(req); return nil },
+            isExecutable: { $0 == agyBin || $0 == grokBin },
+            realHome: true
+        )
+        let res = collectBuiltinUsage(env, state: UsageState())
+        check("로그인 표시 없으면 공급자 없음·agy/grok run 미호출·http 미호출",
+              res.providers.isEmpty && rec.runCalls.isEmpty && rec.httpCalls.isEmpty)
+    }
+
+    // 2) 파일 토큰 있으면 keychain -w 미호출 + 정상 조회
+    try withFakeHome { home in
+        let futureMs = (t0.timeIntervalSince1970 + 3600) * 1000
+        try writeText(home, ".claude/.credentials.json",
+                      #"{"claudeAiOauth":{"accessToken":"fake-file-token","expiresAt":\#(Int64(futureMs))}}"#)
+        let rec = UsageRecorder()
+        let env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { argv, _, _, _ in rec.runCalls.append(argv); return nil },
+            keychain: { args in rec.keychainCalls.append(args); return (0, Data()) },
+            http: { req in
+                rec.httpCalls.append(req)
+                return (200, Data(#"{"five_hour":{"utilization":20,"resets_at":"2026-12-30T09:00:00Z"},"seven_day":{"utilization":5,"resets_at":"2027-01-03T00:00:00Z"}}"#.utf8), nil)
+            },
+            isExecutable: { _ in false },
+            realHome: true
+        )
+        let res = collectBuiltinUsage(env, state: UsageState())
+        check("Claude 파일 토큰이 있으면 keychain 미호출·정상 수집",
+              res.providers.map(\.provider) == ["claude"]
+              && res.providers[0].session?.leftPct == 80
+              && res.providers[0].weekly?.leftPct == 95
+              && rec.keychainCalls.isEmpty
+              && rec.httpCalls.first?.value(forHTTPHeaderField: "Authorization") == "Bearer fake-file-token")
+    }
+
+    // 3) keychain -w 거절 → keychainBlocked, 다음 호출에서 -w 미호출
+    withFakeHome { home in
+        let rec = UsageRecorder()
+        let env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { _, _, _, _ in nil },
+            keychain: { args in
+                rec.keychainCalls.append(args)
+                if args.contains("-w") { return (128, Data()) }
+                return (0, Data())
+            },
+            http: { req in rec.httpCalls.append(req); return nil },
+            isExecutable: { _ in false },
+            realHome: true
+        )
+        let r1 = collectBuiltinUsage(env, state: UsageState())
+        let wCalls1 = rec.keychainCalls.filter { $0.contains("-w") }.count
+        let r2 = collectBuiltinUsage(env, state: r1.state)
+        let wCalls2 = rec.keychainCalls.filter { $0.contains("-w") }.count
+        check("keychain -w 거절 시 keychainBlocked 설정·다음 자동 갱신에서 -w 미호출",
+              r1.state.keychainBlocked
+              && r1.providers.first?.note?.contains("키체인 접근이 허용되지 않았습니다") == true
+              && wCalls1 == 1 && wCalls2 == 1 && r2.providers.count == 1 && rec.httpCalls.isEmpty)
+    }
+
+    // 4) 429 백오프(Retry-After 전 http 미호출) + 15분 이내 직전 값 유지 + 만료된 창 nil + 15분 초과 nil
+    try withFakeHome { home in
+        let futureMs = (t0.timeIntervalSince1970 + 7200) * 1000
+        try writeText(home, ".claude/.credentials.json",
+                      #"{"claudeAiOauth":{"accessToken":"fake-429-token","expiresAt":\#(Int64(futureMs))}}"#)
+        let rec = UsageRecorder()
+        let sReset = Int64(t0.timeIntervalSince1970 + 600)   // +10분
+        let wReset = Int64(t0.timeIntervalSince1970 + 3600)  // +60분
+        var env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { _, _, _, _ in nil },
+            keychain: { _ in (44, Data()) },
+            http: { req in
+                rec.httpCalls.append(req)
+                if rec.httpCalls.count == 1 {
+                    return (200, Data(#"{"five_hour":{"utilization":30,"resets_at":\#(sReset)},"seven_day":{"utilization":10,"resets_at":\#(wReset)}}"#.utf8), nil)
+                }
+                return (429, Data(), "420")
+            },
+            isExecutable: { _ in false },
+            realHome: true
+        )
+        let r1 = collectBuiltinUsage(env, state: UsageState())
+        env.now = t0.addingTimeInterval(300) // +5분: 429 발생, Retry-After 420초(nextAt = +720초)
+        let r2 = collectBuiltinUsage(env, state: r1.state)
+        env.now = t0.addingTimeInterval(660) // +11분: Retry-After 전이라 http 미호출, 15분 이내지만 session reset(+10분)은 지남
+        let r3 = collectBuiltinUsage(env, state: r2.state)
+        env.now = t0.addingTimeInterval(1000) // +16.6분: nextAt(+720) 지났으므로 재시도(429), good 는 15분 초과로 폐기
+        let r4 = collectBuiltinUsage(env, state: r3.state)
+        check("429 백오프·Retry-After 준수·15분 이내 직전 값 유지·지난 reset 창만 nil·15분 초과 폐기",
+              r2.providers.first?.session?.leftPct == 70
+              && r2.providers.first?.weekly?.leftPct == 90
+              && r2.providers.first?.note == "사용량 API 호출 제한(429)"
+              && rec.httpCalls.count == 3 // r1(1), r2(2), r3(미호출=2), r4(3)
+              && r3.providers.first?.session == nil
+              && r3.providers.first?.weekly?.leftPct == 90
+              && r4.providers.first?.session == nil
+              && r4.providers.first?.weekly == nil)
+    }
+
+    // 5) 401 응답 시 note 에 토큰 문자열이 섞이지 않음
+    try withFakeHome { home in
+        let secretToken = "sk-ant-fake-secret-9999"
+        let futureMs = (t0.timeIntervalSince1970 + 3600) * 1000
+        try writeText(home, ".claude/.credentials.json",
+                      #"{"claudeAiOauth":{"accessToken":"\#(secretToken)","expiresAt":\#(Int64(futureMs))}}"#)
+        let env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { _, _, _, _ in nil },
+            keychain: { _ in (44, Data()) },
+            http: { _ in (401, Data("{\"error\":\"invalid \(secretToken)\"}".utf8), nil) },
+            isExecutable: { _ in false },
+            realHome: true
+        )
+        let res = collectBuiltinUsage(env, state: UsageState())
+        let noteText = res.providers.first?.note ?? ""
+        check("401 실패 note 에 토큰·응답 본문이 섞이지 않음",
+              noteText == "사용량 API 응답 401" && !noteText.contains(secretToken))
+    }
+
+    // 6) realHome == false → agy·grok 미실행 + 격리 안내 note
+    try withFakeHome { home in
+        try writeText(home, ".gemini/antigravity-cli/antigravity-oauth-token", "fake")
+        try writeText(home, ".grok/auth.json", "{}")
+        let rec = UsageRecorder()
+        let agyBin = home.appendingPathComponent(".local/bin/agy").path
+        let grokBin = home.appendingPathComponent(".grok/bin/grok").path
+        let env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { argv, _, _, _ in rec.runCalls.append(argv); return Data() },
+            keychain: { _ in (44, Data()) },
+            http: { _ in nil },
+            isExecutable: { $0 == agyBin || $0 == grokBin },
+            realHome: false
+        )
+        let res = collectBuiltinUsage(env, state: UsageState())
+        check("realHome == false 면 agy·grok 미실행·격리 note 표시",
+              res.providers.map(\.provider) == ["gemini", "grok"]
+              && res.providers.allSatisfy { $0.note == "격리 HOME 이라 조회 안 함" }
+              && rec.runCalls.isEmpty)
+    }
+
+    // 7) Codex 최근 세션 없음 → 안내 note, 전체 4개 순서 확인
+    try withFakeHome { home in
+        let futureMs = (t0.timeIntervalSince1970 + 3600) * 1000
+        try writeText(home, ".claude/.credentials.json",
+                      #"{"claudeAiOauth":{"accessToken":"fake-all-token","expiresAt":\#(Int64(futureMs))}}"#)
+        try writeText(home, ".codex/auth.json", "{}")
+        try writeText(home, ".gemini/antigravity-cli/antigravity-oauth-token", "fake")
+        try writeText(home, ".grok/auth.json", "{}")
+        let agyBin = home.appendingPathComponent(".local/bin/agy").path
+        let grokBin = home.appendingPathComponent(".grok/bin/grok").path
+        let env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { argv, _, _, _ in
+                if argv.first == agyBin {
+                    return Data("Gemini Models\tFive Hour Limit Remaining\t81%\t2026-12-30T09:15:25Z\n".utf8)
+                }
+                if argv.first == grokBin {
+                    return Data(#"{"status":"ok","period":"weekly","usedPercent":15.7,"resetsAt":"2027-01-05T01:42:44Z"}"#.utf8)
+                }
+                return nil
+            },
+            keychain: { _ in (44, Data()) },
+            http: { _ in (200, Data(#"{"five_hour":{"utilization":10,"resets_at":"2026-12-30T09:00:00Z"}}"#.utf8), nil) },
+            isExecutable: { $0 == agyBin || $0 == grokBin },
+            realHome: true
+        )
+        let res = collectBuiltinUsage(env, state: UsageState())
+        check("공급자 순서 claude·codex·gemini·grok 및 codex 기록 없음 안내",
+              res.providers.map(\.provider) == ["claude", "codex", "gemini", "grok"]
+              && res.providers.map(\.label) == ["Claude", "Codex", "Gemini", "Grok"]
+              && res.providers[1].note == "최근 한도 기록 없음 — codex 를 한 번 쓰면 표시됩니다"
+              && res.providers[2].session?.leftPct == 81
+              && res.providers[3].weekly?.leftPct == 84.3)
+    }
+}
+
 // 사용량 명령을 띄울지
 func runs(_ command: [String] = ["/bin/x"], running: Bool = false, configBroken: Bool = false, shown: [Block.Kind] = [.apps, .usage]) -> Bool {
     shouldRunUsage(command: command, running: running, configBroken: configBroken, shown: shown.map { ShownBlock(type: $0) })

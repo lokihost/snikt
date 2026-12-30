@@ -198,3 +198,514 @@ func parseGrokUsageOutput(_ data: Data) -> (weekly: Provider.Window?, billing: P
     }
     return (nil, Provider.Billing(totalPercentUsed: used, cycleEnd: resetsMs))
 }
+
+// MARK: 수집 환경·상태
+
+struct UsageEnv: Sendable {
+    var home: String
+    var environment: [String: String]
+    var now: Date
+    var run: @Sendable (_ argv: [String], _ cwd: URL, _ environment: [String: String], _ timeout: TimeInterval) -> Data?
+    var keychain: @Sendable (_ args: [String]) -> (status: Int32, output: Data)?
+    var http: @Sendable (URLRequest) -> (status: Int, data: Data, retryAfter: String?)?
+    var isExecutable: @Sendable (String) -> Bool
+    var realHome: Bool
+
+    static func live() -> UsageEnv {
+        let env = ProcessInfo.processInfo.environment
+        let nsHome = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL.path
+        let pwHome: String? = getpwuid(getuid())
+            .flatMap { $0.pointee.pw_dir }
+            .map { URL(fileURLWithPath: String(cString: $0)).standardizedFileURL.path }
+        let envHome = env["HOME"].map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+        let isRealHome = (pwHome != nil && pwHome == nsHome && envHome == nsHome)
+
+        return UsageEnv(
+            home: nsHome,
+            environment: env,
+            now: Date(),
+            run: { argv, cwd, childEnv, timeout in
+                guard let result = try? runProcess(argv, cwd: cwd, environment: childEnv, timeout: timeout),
+                      result.exited, result.status == 0 else { return nil }
+                return result.output
+            },
+            keychain: { args in
+                runKeychainSecurity(args)
+            },
+            http: { request in
+                performUsageHTTP(request)
+            },
+            isExecutable: { path in
+                var isDir: ObjCBool = false
+                return FileManager.default.fileExists(atPath: path, isDirectory: &isDir)
+                    && !isDir.boolValue
+                    && FileManager.default.isExecutableFile(atPath: path)
+            },
+            realHome: isRealHome
+        )
+    }
+}
+
+struct UsageState: Sendable {
+    struct Good: Sendable, Equatable {
+        var provider: Provider
+        var at: Date
+    }
+    var nextAt: [String: Date] = [:]
+    var good: [String: Good] = [:]
+    var notes: [String: String] = [:]
+    var keychainBlocked = false
+}
+
+// MARK: live 실행기 (키체인·HTTP·바이너리 탐색)
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func set() { lock.lock(); value = true; lock.unlock() }
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+}
+
+private final class ResultBox<T>: @unchecked Sendable {
+    var value: T
+    init(_ value: T) { self.value = value }
+}
+
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+/// /usr/bin/security 는 Pipe 로만 읽는다(비밀 값이 임시 파일로 디스크에 닿지 않게).
+private func runKeychainSecurity(_ args: [String], timeout: TimeInterval = 25) -> (status: Int32, output: Data)? {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+    process.arguments = args
+    process.standardInput = FileHandle.nullDevice
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = FileHandle.nullDevice
+    do { try process.run() } catch { return nil }
+
+    let timedOut = LockedFlag()
+    let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+    timer.schedule(deadline: .now() + timeout)
+    timer.setEventHandler {
+        timedOut.set()
+        process.terminate()
+    }
+    timer.resume()
+
+    let output = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
+    try? pipe.fileHandleForReading.close()
+    process.waitUntilExit()
+    timer.cancel()
+
+    if timedOut.isSet { return nil }
+    return (process.terminationStatus, output)
+}
+
+private func performUsageHTTP(_ request: URLRequest) -> (status: Int, data: Data, retryAfter: String?)? {
+    let config = URLSessionConfiguration.ephemeral
+    config.timeoutIntervalForRequest = 5
+    config.timeoutIntervalForResource = 5
+    let delegate = NoRedirectDelegate()
+    let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    defer { session.finishTasksAndInvalidate() }
+
+    var req = request
+    req.timeoutInterval = 5
+    let sem = DispatchSemaphore(value: 0)
+    let box = ResultBox<(status: Int, data: Data, retryAfter: String?)?>(nil)
+    let task = session.dataTask(with: req) { data, response, error in
+        defer { sem.signal() }
+        guard error == nil, let http = response as? HTTPURLResponse else { return }
+        box.value = (http.statusCode, data ?? Data(), http.value(forHTTPHeaderField: "Retry-After"))
+    }
+    task.resume()
+    if sem.wait(timeout: .now() + 6) == .timedOut {
+        task.cancel()
+        return nil
+    }
+    return box.value
+}
+
+func candidateBinDirs(for name: String, env: UsageEnv) -> [String] {
+    var dirs = [
+        (env.home as NSString).appendingPathComponent(".local/bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    if name == "grok" {
+        dirs.append((env.home as NSString).appendingPathComponent(".grok/bin"))
+    }
+    return dirs
+}
+
+func findBinary(_ name: String, env: UsageEnv) -> String? {
+    let pathDirs = (env.environment["PATH"] ?? "").split(separator: ":").map(String.init).filter { !$0.isEmpty }
+    var seen = Set<String>()
+    for dir in candidateBinDirs(for: name, env: env) + pathDirs {
+        guard seen.insert(dir).inserted else { continue }
+        let candidate = (dir as NSString).appendingPathComponent(name)
+        if env.isExecutable(candidate) { return candidate }
+    }
+    return nil
+}
+
+private func cliEnvironment(for name: String, env: UsageEnv) -> [String: String] {
+    var merged = env.environment
+    var parts = (merged["PATH"] ?? "").split(separator: ":").map(String.init).filter { !$0.isEmpty }
+    for dir in candidateBinDirs(for: name, env: env) where !parts.contains(dir) {
+        parts.append(dir)
+    }
+    merged["PATH"] = parts.joined(separator: ":")
+    return merged
+}
+
+private func withTempCwd<T>(_ body: (URL) -> T) -> T {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("snikt-usage-\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    return body(dir)
+}
+
+// MARK: 공통 실패·캐시 처리
+
+private let goodCacheMaxAge: TimeInterval = 15 * 60
+
+private func fallbackProvider(id: String, label: String, now: Date, state: UsageState) -> Provider {
+    let note = state.notes[id]
+    if let good = state.good[id], now.timeIntervalSince(good.at) <= goodCacheMaxAge {
+        let nowMs = now.timeIntervalSince1970 * 1000
+        func liveWindow(_ w: Provider.Window?) -> Provider.Window? {
+            guard let w else { return nil }
+            if let r = w.resetsAt, r <= nowMs { return nil }
+            return w
+        }
+        let billing: Provider.Billing? = {
+            guard let b = good.provider.billing else { return nil }
+            if let end = b.cycleEnd, end <= nowMs { return nil }
+            return b
+        }()
+        return Provider(
+            provider: id, label: label, available: true,
+            session: liveWindow(good.provider.session),
+            weekly: liveWindow(good.provider.weekly),
+            tokens: nil, billing: billing, note: note
+        )
+    }
+    return Provider(provider: id, label: label, available: true, session: nil, weekly: nil, tokens: nil, billing: nil, note: note)
+}
+
+private func recordFailure(id: String, label: String, note: String, backoff: TimeInterval?,
+                           now: Date, state: inout UsageState) -> Provider {
+    state.notes[id] = note
+    if let backoff {
+        state.nextAt[id] = now.addingTimeInterval(backoff)
+    }
+    return fallbackProvider(id: id, label: label, now: now, state: state)
+}
+
+private func recordSuccess(_ provider: Provider, now: Date, state: inout UsageState) -> Provider {
+    state.good[provider.provider] = UsageState.Good(provider: provider, at: now)
+    state.notes.removeValue(forKey: provider.provider)
+    state.nextAt.removeValue(forKey: provider.provider)
+    return provider
+}
+
+private func parseRetryAfterSeconds(_ header: String?, now: Date) -> TimeInterval? {
+    guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+    if let sec = Double(raw), sec.isFinite { return max(0, sec) }
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = TimeZone(secondsFromGMT: 0)
+    for format in ["EEE, dd MMM yyyy HH:mm:ss zzz", "EEEE, dd-MMM-yy HH:mm:ss zzz", "EEE MMM d HH:mm:ss yyyy"] {
+        formatter.dateFormat = format
+        if let date = formatter.date(from: raw) {
+            return max(0, date.timeIntervalSince(now))
+        }
+    }
+    return nil
+}
+
+// MARK: 공급자별 수집
+
+private struct ClaudeOAuthCred {
+    let token: String
+    let expiresAtMs: Double?
+}
+
+private func parseClaudeCredJSON(_ data: Data) -> ClaudeOAuthCred? {
+    struct OAuth: Decodable {
+        let accessToken: String?
+        let expiresAt: Double?
+    }
+    struct Root: Decodable {
+        let claudeAiOauth: OAuth?
+    }
+    guard let root = try? JSONDecoder().decode(Root.self, from: data),
+          let oauth = root.claudeAiOauth,
+          let token = oauth.accessToken, !token.isEmpty else { return nil }
+    let expires = oauth.expiresAt.flatMap { $0.isFinite ? $0 : nil }
+    return ClaudeOAuthCred(token: token, expiresAtMs: expires)
+}
+
+private func collectClaude(_ env: UsageEnv, state: inout UsageState) -> Provider? {
+    let id = "claude"
+    let label = "Claude"
+    let nowMs = env.now.timeIntervalSince1970 * 1000
+    let configDir = env.environment["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 }
+        ?? (env.home as NSString).appendingPathComponent(".claude")
+    let credPath = (configDir as NSString).appendingPathComponent(".credentials.json")
+
+    let fileCred = (try? Data(contentsOf: URL(fileURLWithPath: credPath))).flatMap(parseClaudeCredJSON)
+    let liveFileCred: ClaudeOAuthCred? = {
+        guard let c = fileCred else { return nil }
+        if let exp = c.expiresAtMs, exp <= nowMs { return nil }
+        return c
+    }()
+
+    var hasKeychainItem = false
+    if liveFileCred == nil {
+        hasKeychainItem = env.keychain(["find-generic-password", "-s", "Claude Code-credentials"])?.status == 0
+        if !hasKeychainItem {
+            if fileCred != nil {
+                // 파일에 만료된 토큰만 있고 키체인 항목은 없음
+                if let next = state.nextAt[id], env.now < next {
+                    return fallbackProvider(id: id, label: label, now: env.now, state: state)
+                }
+                return recordFailure(
+                    id: id, label: label,
+                    note: "로그인 토큰 만료 — Claude Code 를 한 번 실행하면 갱신됩니다",
+                    backoff: 240, now: env.now, state: &state
+                )
+            }
+            return nil
+        }
+    }
+
+    if let next = state.nextAt[id], env.now < next {
+        return fallbackProvider(id: id, label: label, now: env.now, state: state)
+    }
+
+    let token: String
+    if let liveFileCred {
+        token = liveFileCred.token
+    } else {
+        if state.keychainBlocked {
+            state.notes[id] = "키체인 접근이 허용되지 않았습니다 — 오른쪽 클릭 ‘사용량 지금 갱신’ 으로 다시 시도"
+            return fallbackProvider(id: id, label: label, now: env.now, state: state)
+        }
+        guard let secret = env.keychain(["find-generic-password", "-s", "Claude Code-credentials", "-w"]),
+              secret.status == 0 else {
+            state.keychainBlocked = true
+            return recordFailure(
+                id: id, label: label,
+                note: "키체인 접근이 허용되지 않았습니다 — 오른쪽 클릭 ‘사용량 지금 갱신’ 으로 다시 시도",
+                backoff: nil, now: env.now, state: &state
+            )
+        }
+        let trimmedData = Data(String(decoding: secret.output, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+        guard let cred = parseClaudeCredJSON(trimmedData) else {
+            return recordFailure(id: id, label: label, note: "응답 형식이 바뀌었습니다", backoff: 240, now: env.now, state: &state)
+        }
+        if let exp = cred.expiresAtMs, exp <= nowMs {
+            return recordFailure(
+                id: id, label: label,
+                note: "로그인 토큰 만료 — Claude Code 를 한 번 실행하면 갱신됩니다",
+                backoff: 240, now: env.now, state: &state
+            )
+        }
+        token = cred.token
+    }
+
+    guard let url = URL(string: "https://api.anthropic.com/api/oauth/usage") else { return nil }
+    var request = URLRequest(url: url)
+    request.httpMethod = "GET"
+    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+
+    guard let response = env.http(request) else {
+        return recordFailure(id: id, label: label, note: "사용량 API 연결 실패", backoff: 240, now: env.now, state: &state)
+    }
+    if response.status == 200 {
+        guard let parsed = parseClaudeUsageResponse(response.data) else {
+            return recordFailure(id: id, label: label, note: "응답 형식이 바뀌었습니다", backoff: 240, now: env.now, state: &state)
+        }
+        let provider = Provider(
+            provider: id, label: label, available: true,
+            session: parsed.session, weekly: parsed.weekly, tokens: nil
+        )
+        return recordSuccess(provider, now: env.now, state: &state)
+    }
+    if response.status == 429 {
+        let retrySec = parseRetryAfterSeconds(response.retryAfter, now: env.now) ?? 0
+        return recordFailure(
+            id: id, label: label,
+            note: "사용량 API 호출 제한(429)",
+            backoff: max(retrySec, 300), now: env.now, state: &state
+        )
+    }
+    if response.status == 401 || response.status == 403 {
+        return recordFailure(
+            id: id, label: label,
+            note: "사용량 API 응답 \(response.status)",
+            backoff: 1800, now: env.now, state: &state
+        )
+    }
+    return recordFailure(
+        id: id, label: label,
+        note: "사용량 API 응답 \(response.status)",
+        backoff: 240, now: env.now, state: &state
+    )
+}
+
+private func readTailUTF8(_ url: URL, maxBytes: UInt64 = 1_048_576) -> String? {
+    guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+    defer { try? fh.close() }
+    guard let end = try? fh.seekToEnd() else { return nil }
+    let start = end > maxBytes ? end - maxBytes : 0
+    if start > 0 {
+        guard (try? fh.seek(toOffset: start)) != nil else { return nil }
+    }
+    guard let data = try? fh.readToEnd() else { return nil }
+    return String(decoding: data, as: UTF8.self)
+}
+
+private func collectCodex(_ env: UsageEnv) -> Provider? {
+    let codexHome = env.environment["CODEX_HOME"].flatMap { $0.isEmpty ? nil : $0 }
+        ?? (env.home as NSString).appendingPathComponent(".codex")
+    let authPath = (codexHome as NSString).appendingPathComponent("auth.json")
+    guard FileManager.default.fileExists(atPath: authPath) else { return nil }
+
+    let sessionsURL = URL(fileURLWithPath: (codexHome as NSString).appendingPathComponent("sessions"))
+    let cutoff = env.now.addingTimeInterval(-31 * 86_400)
+    var files: [(url: URL, mtime: Date)] = []
+    if let enumerator = FileManager.default.enumerator(
+        at: sessionsURL,
+        includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey]
+    ) {
+        for case let url as URL in enumerator {
+            guard url.pathExtension == "jsonl",
+                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
+                  values.isRegularFile == true,
+                  let mtime = values.contentModificationDate,
+                  mtime >= cutoff else { continue }
+            files.append((url, mtime))
+        }
+    }
+    files.sort { $0.mtime > $1.mtime }
+
+    var snapshots: [CodexSnapshot] = []
+    for file in files.prefix(20) {
+        guard let text = readTailUTF8(file.url) else { continue }
+        for line in text.split(whereSeparator: \.isNewline) {
+            snapshots.append(contentsOf: parseCodexRateLimitLine(String(line)))
+        }
+    }
+    let picked = selectCodexWindows(snapshots, now: env.now)
+    if picked.session == nil && picked.weekly == nil {
+        return Provider(
+            provider: "codex", label: "Codex", available: true,
+            session: nil, weekly: nil, tokens: nil,
+            note: "최근 한도 기록 없음 — codex 를 한 번 쓰면 표시됩니다"
+        )
+    }
+    return Provider(
+        provider: "codex", label: "Codex", available: true,
+        session: picked.session, weekly: picked.weekly, tokens: nil
+    )
+}
+
+private func collectGemini(_ env: UsageEnv, state: inout UsageState) -> Provider? {
+    let id = "gemini"
+    let label = "Gemini"
+    guard let bin = findBinary("agy", env: env) else { return nil }
+    let tokenPath = (env.home as NSString).appendingPathComponent(".gemini/antigravity-cli/antigravity-oauth-token")
+    let loggedIn = FileManager.default.fileExists(atPath: tokenPath)
+        || env.keychain(["find-generic-password", "-s", "gemini", "-a", "antigravity-unified"])?.status == 0
+    guard loggedIn else { return nil }
+
+    if !env.realHome {
+        return Provider(
+            provider: id, label: label, available: true,
+            session: nil, weekly: nil, tokens: nil,
+            note: "격리 HOME 이라 조회 안 함"
+        )
+    }
+    if let next = state.nextAt[id], env.now < next {
+        return fallbackProvider(id: id, label: label, now: env.now, state: state)
+    }
+    let output = withTempCwd { cwd in
+        env.run([bin, "-p", "/usage"], cwd, cliEnvironment(for: "agy", env: env), 20)
+    }
+    guard let output else {
+        return recordFailure(
+            id: id, label: label,
+            note: "agy 한도 조회 실패 — 터미널에서 agy 로그인 상태를 확인하세요",
+            backoff: 1800, now: env.now, state: &state
+        )
+    }
+    guard let parsed = parseAgyUsageOutput(String(decoding: output, as: UTF8.self)) else {
+        return recordFailure(
+            id: id, label: label,
+            note: "agy 출력 형식이 바뀌었습니다",
+            backoff: 1800, now: env.now, state: &state
+        )
+    }
+    let provider = Provider(
+        provider: id, label: label, available: true,
+        session: parsed.session, weekly: parsed.weekly, tokens: nil
+    )
+    return recordSuccess(provider, now: env.now, state: &state)
+}
+
+private func collectGrok(_ env: UsageEnv, state: inout UsageState) -> Provider? {
+    let id = "grok"
+    let label = "Grok"
+    guard let bin = findBinary("grok", env: env) else { return nil }
+    let authPath = (env.home as NSString).appendingPathComponent(".grok/auth.json")
+    guard FileManager.default.fileExists(atPath: authPath) else { return nil }
+
+    if !env.realHome {
+        return Provider(
+            provider: id, label: label, available: true,
+            session: nil, weekly: nil, tokens: nil,
+            note: "격리 HOME 이라 조회 안 함"
+        )
+    }
+    if let next = state.nextAt[id], env.now < next {
+        return fallbackProvider(id: id, label: label, now: env.now, state: state)
+    }
+    let output = withTempCwd { cwd in
+        env.run([bin, "usage", "--json"], cwd, cliEnvironment(for: "grok", env: env), 10)
+    }
+    guard let output, let parsed = parseGrokUsageOutput(output) else {
+        return recordFailure(
+            id: id, label: label,
+            note: "grok 한도 조회 실패",
+            backoff: 240, now: env.now, state: &state
+        )
+    }
+    let provider = Provider(
+        provider: id, label: label, available: true,
+        session: nil, weekly: parsed.weekly, tokens: nil, billing: parsed.billing
+    )
+    return recordSuccess(provider, now: env.now, state: &state)
+}
+
+func collectBuiltinUsage(_ env: UsageEnv, state: UsageState) -> (providers: [Provider], state: UsageState) {
+    var next = state
+    var providers: [Provider] = []
+    if let claude = collectClaude(env, state: &next) { providers.append(claude) }
+    if let codex = collectCodex(env) { providers.append(codex) }
+    if let gemini = collectGemini(env, state: &next) { providers.append(gemini) }
+    if let grok = collectGrok(env, state: &next) { providers.append(grok) }
+    return (providers, next)
+}
