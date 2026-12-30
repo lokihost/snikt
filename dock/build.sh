@@ -5,7 +5,7 @@ version=$(cat VERSION)
 app=${APP_OUT:-$PWD/Snikt.app}  # install.sh 는 임시 폴더(절대경로)에 만든다
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp ../assets/icons/Snikt.icns ../assets/icons/grok.svg "$app/Contents/Resources/"
+cp ../assets/icons/Snikt.icns ../assets/icons/claude.svg ../assets/icons/codex.svg ../assets/icons/gemini.svg ../assets/icons/grok.svg "$app/Contents/Resources/"
 swiftc -swift-version 6 -O -warnings-as-errors -target arm64-apple-macos26.0 \
     Core.swift Usage.swift main.swift -o "$app/Contents/MacOS/DockLab"
 cat > "$app/Contents/Info.plist" <<PLIST

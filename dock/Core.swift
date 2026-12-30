@@ -3859,7 +3859,7 @@ enum IconSource: Equatable {
     case badge(letter: String, color: Int)
 }
 
-/// 실제 설치된 앱에서 확인한 번들 ID 만 넣는다. 전용 Mac 앱이 없는 공급자는 번들 로고(providerBundledIcons)를 둔다.
+/// 실제 설치된 앱에서 확인한 번들 ID 만 넣는다. 앱이 없어도 번들 로고(providerBundledIcons)로 폴백한다.
 let providerApps = [
     "claude": "com.anthropic.claudefordesktop",
     "codex": "com.openai.codex",
@@ -3867,6 +3867,9 @@ let providerApps = [
 ]
 
 let providerBundledIcons = [
+    "claude": "claude.svg",
+    "codex": "codex.svg",
+    "gemini": "gemini.svg",
     "cursor": "grok.svg",
     "grok": "grok.svg",
 ]

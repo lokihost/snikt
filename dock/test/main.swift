@@ -763,16 +763,29 @@ check("Grok 아이콘 우선순위: 설정 파일 > 번들 로고 > 글자 배�
       && icon("cursor", "Grok", icons: ["cursor": "/bad.png"], bundled: true) == .bundled("grok.svg")
       && icon("cursor", "Grok", bundled: true) == .bundled("grok.svg")
       && icon("cursor", "Grok", bundled: false) == .badge(letter: "G", color: "cursor".utf8.reduce(0) { $0 + Int($1) } % 4))
-let repoGrokSVG = URL(fileURLWithPath: #filePath)
+check("Claude·Codex·Gemini 아이콘 우선순위: 설정 파일 > 설치된 앱 > 번들 로고 > 글자 배지",
+      icon("claude", "Claude", icons: ["claude": "/ok.png"], installed: true, bundled: true) == .file("/ok.png")
+      && icon("claude", "Claude", icons: ["claude": "/bad.png"], installed: true, bundled: true) == .app("com.anthropic.claudefordesktop")
+      && icon("claude", "Claude", installed: false, bundled: true) == .bundled("claude.svg")
+      && icon("claude", "Claude", installed: false, bundled: false) == .badge(letter: "C", color: "claude".utf8.reduce(0) { $0 + Int($1) } % 4)
+      && icon("codex", "Codex", installed: true, bundled: true) == .app("com.openai.codex")
+      && icon("codex", "Codex", installed: false, bundled: true) == .bundled("codex.svg")
+      && icon("codex", "Codex", installed: false, bundled: false) == .badge(letter: "C", color: "codex".utf8.reduce(0) { $0 + Int($1) } % 4)
+      && icon("gemini", "Gemini", installed: true, bundled: true) == .app("com.google.GeminiMacOS")
+      && icon("gemini", "Gemini", installed: false, bundled: true) == .bundled("gemini.svg")
+      && icon("gemini", "Gemini", installed: false, bundled: false) == .badge(letter: "G", color: "gemini".utf8.reduce(0) { $0 + Int($1) } % 4))
+let repoIconsDir = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()
     .deletingLastPathComponent()
     .deletingLastPathComponent()
-    .appendingPathComponent("assets/icons/grok.svg")
-check("번들용 grok.svg 파일 존재 및 이미지 로드 가능",
-      FileManager.default.fileExists(atPath: repoGrokSVG.path)
-      && NSImage(contentsOfFile: repoGrokSVG.path) != nil)
+    .appendingPathComponent("assets/icons")
+check("번들용 공급자 SVG 4종 파일 존재 및 이미지 로드 가능",
+      ["claude.svg", "codex.svg", "gemini.svg", "grok.svg"].allSatisfy { name in
+          let path = repoIconsDir.appendingPathComponent(name).path
+          return FileManager.default.fileExists(atPath: path) && NSImage(contentsOfFile: path) != nil
+      })
 check("앱이 없거나 모르는 공급자는 글자 배지", icon("ab", " grok") == .badge(letter: "G", color: (97 + 98) % 4)
-    && icon("claude", "", installed: false) == .badge(letter: "?", color: 2))
+    && icon("claude", "", installed: false, bundled: false) == .badge(letter: "?", color: 2))
 
 // 표기
 check("퍼센트", percentText(nil) == "—" && percentText(0) == "0%" && percentText(0.4) == "1% 미만" && percentText(99.9) == "99%")
