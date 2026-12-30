@@ -6,7 +6,7 @@
 
 **화면 가장자리에 뜨는 Liquid Glass 앱 막대 — macOS Dock 대체 앱**
 
-macOS 26 이상 · Apple 실리콘 · 버전 0.10.3
+macOS 26 이상 · Apple 실리콘 · 버전 0.11.0
 
 </div>
 
@@ -154,12 +154,21 @@ dock/restore-dock.sh
 
 ### AI 사용량
 
-Snikt 는 직접 사용량을 조회하지 않고, 설정한 `usageCommand` 의 출력을 보여 줍니다. 명령은 셸 없이 5분마다 실행하며 30초 안에 종료 코드 0 으로 끝나야 합니다.
+`usageCommand` 가 비어 있으면(기본값) Snikt 가 5분마다 로그인된 AI 도구의 남은 사용량을 직접 조회합니다. 설치되지 않았거나 로그인 표시가 없는 공급자는 자동으로 숨깁니다.
 
-- 블록을 클릭하면 초기화 시각, 오늘·30일 토큰, 마지막 갱신 시각이 나옵니다.
+| 공급자 | 출처 |
+|---|---|
+| Claude (`claude`) | `$CLAUDE_CONFIG_DIR/.credentials.json` 또는 키체인의 OAuth 토큰으로 `api.anthropic.com` 한도 조회 |
+| Codex (`codex`) | `$CODEX_HOME/sessions/**/*.jsonl` 최근 세션의 한도(`token_count`) 기록 읽기 |
+| Gemini (`gemini`) | `agy -p /usage` 실행 |
+| Grok (`grok`) | `grok usage --json` 실행 |
+
+`usageCommand` 를 설정하면 내장 조회를 끄고 해당 명령의 출력으로 덮어씁니다. 명령은 셸 없이 5분마다 실행하며 30초 안에 종료 코드 0 으로 끝나야 합니다.
+
+- 블록을 클릭하면 초기화 시각, 공급자별 상태 안내, 마지막 갱신 시각이 나옵니다(오늘·30일 토큰 열은 값이 있을 때만 표시합니다).
 - 블록이나 팝오버를 오른쪽 클릭하면 공급자별로 표시를 켜고 끌 수 있습니다(`hiddenProviders`). 전부 꺼도 "표시할 에이전트 없음" 안내가 남습니다.
 - 공급자 아이콘은 `icons` 에 적은 파일, 설치된 앱 아이콘(`claude`, `codex`, `gemini`), 앱에 포함된 로고(`cursor`·`grok`), 첫 글자 배지 순으로 고릅니다.
-- 값이 없으면 `—` 로 표시합니다. 갱신에 실패하면 이전 값을 흐리게 두고 팝오버에 이유를 적습니다.
+- 값이 없으면 `—` 로 표시합니다. 갱신에 실패하면 최근 값(내장 조회는 15분 이내)을 유지하고 팝오버에 이유를 적습니다.
 
 <details>
 <summary><b>usageCommand 가 출력해야 하는 JSON 형식</b></summary>
@@ -215,7 +224,13 @@ Snikt 는 직접 사용량을 조회하지 않고, 설정한 `usageCommand` 의 
 
 ## 필요 권한
 
-앱 실행·종료·고정 편집·폴더 스택·앱 서랍에는 추가 권한이 필요하지 않습니다. 로그인 토큰, 키체인, 대화 파일은 읽지 않습니다.
+앱 실행·종료·고정 편집·폴더 스택·앱 서랍에는 추가 권한이 필요하지 않습니다.
+
+내장 AI 사용량 조회(`usageCommand` 미설정 시)는 로그인 표시가 있는 공급자에 한해 아래만 읽거나 실행합니다.
+
+- **Claude**: `~/.claude/.credentials.json` 또는 macOS 키체인(`/usr/bin/security`)에서 OAuth 토큰을 읽어 `https://api.anthropic.com/api/oauth/usage` 로만 보냅니다. 토큰과 응답 본문은 파일·로그·화면에 남기지 않습니다. 키체인을 읽을 때 처음 한 번 macOS 접근 허용 팝업이 뜰 수 있으며, 거부되면 오른쪽 클릭 **사용량 지금 갱신**을 누르기 전까지 다시 묻지 않습니다.
+- **Codex**: `~/.codex/sessions/**/*.jsonl` 최근 세션 파일 끝부분의 한도(`token_count`) 줄만 읽습니다.
+- **Gemini (agy) · Grok (Grok Build)**: 로그인 표시가 있을 때만 로컬 `agy`·`grok` CLI 를 실행합니다.
 
 | 권한 | 언제 필요한가 |
 |---|---|
@@ -240,7 +255,7 @@ Snikt 는 직접 사용량을 조회하지 않고, 설정한 `usageCommand` 의 
 | 키 | 기본값 | 뜻 |
 |---|---|---|
 | `blocks` | `apps`(Finder·Safari·시스템 설정), `running`, `usage` | 순서대로 놓을 블록(가로는 왼쪽→오른쪽, 세로는 위→아래) |
-| `usageCommand` | `[]` | 사용량 JSON 을 출력하는 명령. 첫 값은 절대경로, 나머지는 인자 |
+| `usageCommand` | `[]` | 비어 있으면 내장 조회를 사용합니다. 설정하면 내장 조회 대신 이 명령의 JSON 출력을 사용합니다(첫 값은 절대경로, 나머지는 인자) |
 | `icons` | `{}` | 공급자(`provider` 값)별 아이콘 파일 |
 | `replaceSystemDock` | `false` | 원래 Dock 을 숨기고 그 자리를 사용 |
 | `startAtLogin` | `true` | 로그인할 때 자동 시작. `/Applications` 설치본에서만 적용하며, 시스템 설정에서 끈 항목은 다시 켜지 않습니다. |
@@ -319,6 +334,9 @@ defaults write lab.docklab resourceStyle number   # number | gauge | hybrid
 - 시스템 도우미·WebKit 의 CPU·메모리 합산에는 macOS 비공개 함수(`responsibility_get_pid_responsible_for_pid`)를 런타임에 조회해 씁니다. 함수가 없으면 일부 도우미 몫이 빠질 수 있습니다.
 - 사용량·위젯 블록은 마우스로 끌어 옮길 수 없습니다. 위젯 순서는 오른쪽 클릭 메뉴나 설정 창에서 바꿉니다.
 - 창이 모두 최소화된 앱을 누르면 다시 열기 이벤트를 보냅니다. 앱이 이 이벤트에서 창을 복원하지 않으면 macOS 기본 동작을 따릅니다.
+- 내장 AI 사용량 조회는 남은 한도와 초기화 시각만 표시하며, 오늘·30일 토큰 수와 비용은 표시하지 않습니다.
+- 내장 조회에서 `agy -p /usage` 는 실행할 때 사용자의 agy MCP 서버를 함께 띄울 수 있습니다(5분 주기).
+- 내장 조회의 Codex 한도는 로컬 세션 파일에서 읽으므로 마지막으로 Codex 를 사용한 시점의 값입니다.
 - `SIGKILL`(`kill -9`)이나 전원 차단으로 끝나면 Dock 복구가 실행되지 않습니다. [복구 방법](#복구-방법)을 참고하세요.
 
 ## 빌드와 시험
@@ -334,6 +352,7 @@ dock/test.sh        # 화면과 무관한 로직 검사
 | 파일 | 내용 |
 |---|---|
 | `dock/Core.swift` | 화면과 무관한 로직(설정, 배치, 끌기 판정, Dock 복구 등) |
+| `dock/Usage.swift` | 내장 AI 사용량 파서·수집기·상태 |
 | `dock/main.swift` | 막대·메뉴·설정 창·앱 서랍·위젯 화면 |
 | `dock/test/main.swift` | 로직 검사 |
 | `dock/restore-dock.sh` | 원래 Dock 복구 스크립트 |

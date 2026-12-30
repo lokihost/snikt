@@ -2825,14 +2825,14 @@ do {
     check("0.9 설정 창: resourceStyle 격리 defaults 저장·재조회 및 환경변수 우선순위",
           defaultRes == .number && savedGauge == .gauge && envOverridden == .hybrid)
 
-    // 14. VERSION 0.10.3 및 README 갱신 확인
+    // 14. VERSION 0.11.0 및 README 갱신 확인
     let dockDirURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
     let versionText = (try? String(contentsOf: dockDirURL.appending(path: "VERSION"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
     let readmeText = (try? String(contentsOf: dockDirURL.deletingLastPathComponent().appending(path: "README.md"), encoding: .utf8)) ?? ""
-    check("0.10.3 버전·문서: VERSION=0.10.3 및 README Snikt 이름·경로·막대 자동 숨김·손쉬운 사용 권한 안내 반영",
-          versionText == "0.10.3"
+    check("0.11.0 버전·문서: VERSION=0.11.0 및 README Snikt 이름·경로·막대 자동 숨김·손쉬운 사용 권한 안내 반영",
+          versionText == "0.11.0"
           && readmeText.contains("# Snikt")
           && readmeText.contains("Snikt.app")
           && !readmeText.contains("별도 설정 창은 없습니다")
@@ -3408,14 +3408,14 @@ do {
     }
     let iconsDirURL = dockDirURL.deletingLastPathComponent().appending(path: "assets/icons")
     let fm = FileManager.default
-    check("0.10.3 Snikt Info.plist 및 아이콘: 표시 이름·번들 ID·실행 파일·아이콘·버전",
+    check("0.11.0 Snikt Info.plist 및 아이콘: 표시 이름·번들 ID·실행 파일·아이콘·버전",
           (plistDict["CFBundleName"] as? String) == "Snikt"
           && (plistDict["CFBundleDisplayName"] as? String) == "Snikt"
           && (plistDict["CFBundleIdentifier"] as? String) == "lab.docklab"
           && (plistDict["CFBundleExecutable"] as? String) == "DockLab"
           && (plistDict["CFBundleIconFile"] as? String) == "Snikt"
-          && (plistDict["CFBundleShortVersionString"] as? String) == "0.10.3"
-          && (plistDict["CFBundleVersion"] as? String) == "0.10.3"
+          && (plistDict["CFBundleShortVersionString"] as? String) == "0.11.0"
+          && (plistDict["CFBundleVersion"] as? String) == "0.11.0"
           && buildSh.contains("Snikt.app")
           && buildSh.contains("Snikt.icns")
           && fm.fileExists(atPath: iconsDirURL.appending(path: "Snikt.icns").path)
