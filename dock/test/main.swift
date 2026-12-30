@@ -721,6 +721,200 @@ do {
               res.providers.map(\.provider) == ["grok"]
               && res.providers[0].note == "grok 한도 조회 실패")
     }
+
+    // 13) S3(a): agy 실패 시 1800초 백오프로 즉시 재호출 차단, 1800초 후 재시도
+    try withFakeHome { home in
+        try writeText(home, ".gemini/antigravity-cli/antigravity-oauth-token", "fake")
+        let agyBin = home.appendingPathComponent(".local/bin/agy").path
+        let rec = UsageRecorder()
+        var env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { argv, _, _, _ in rec.runCalls.append(argv); return nil },
+            keychain: { _ in (44, Data()) },
+            http: { _ in nil },
+            isExecutable: { $0 == agyBin },
+            realHome: true
+        )
+        let r1 = collectBuiltinUsage(env, state: UsageState())
+        env.now = t0.addingTimeInterval(1799)
+        let r2 = collectBuiltinUsage(env, state: r1.state)
+        env.now = t0.addingTimeInterval(1800)
+        let r3 = collectBuiltinUsage(env, state: r2.state)
+        check("agy 실패 시 1800초 백오프로 즉시 재호출 차단 후 만료 시 재시도",
+              r1.providers.first?.note == "agy 한도 조회 실패 — 터미널에서 agy 로그인 상태를 확인하세요"
+              && r1.state.nextAt["gemini"] == t0.addingTimeInterval(1800)
+              && r2.providers.first?.note == r1.providers.first?.note
+              && r3.providers.first?.provider == "gemini"
+              && rec.runCalls.count == 2)
+    }
+
+    // 14) S3(b): Claude 401 시 1800초 백오프로 즉시 재호출 차단, 1800초 후 재시도
+    try withFakeHome { home in
+        let futureMs = (t0.timeIntervalSince1970 + 7200) * 1000
+        try writeText(home, ".claude/.credentials.json",
+                      #"{"claudeAiOauth":{"accessToken":"fake-401-backoff","expiresAt":\#(Int64(futureMs))}}"#)
+        let rec = UsageRecorder()
+        var env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { _, _, _, _ in nil },
+            keychain: { _ in (44, Data()) },
+            http: { req in rec.httpCalls.append(req); return (401, Data(), nil) },
+            isExecutable: { _ in false },
+            realHome: true
+        )
+        let r1 = collectBuiltinUsage(env, state: UsageState())
+        env.now = t0.addingTimeInterval(1799)
+        let r2 = collectBuiltinUsage(env, state: r1.state)
+        env.now = t0.addingTimeInterval(1800)
+        let r3 = collectBuiltinUsage(env, state: r2.state)
+        check("Claude 401 시 1800초 백오프로 즉시 재호출 차단 후 만료 시 재시도",
+              r1.providers.first?.note == "사용량 API 응답 401"
+              && r1.state.nextAt["claude"] == t0.addingTimeInterval(1800)
+              && r2.providers.first?.note == "사용량 API 응답 401"
+              && r3.providers.first?.provider == "claude"
+              && rec.httpCalls.count == 2)
+    }
+
+    // 15) S3(c): 키체인 -w 가 만료된 토큰을 돌려줄 때 만료 note·HTTP 미호출·캐시 미저장
+    withFakeHome { home in
+        let pastMs = Int64((t0.timeIntervalSince1970 - 60) * 1000)
+        let expiredJSON = Data(#"{"claudeAiOauth":{"accessToken":"fake-expired-kc","expiresAt":\#(pastMs)}}"#.utf8)
+        let rec = UsageRecorder()
+        let env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { _, _, _, _ in nil },
+            keychain: { args in
+                rec.keychainCalls.append(args)
+                return args.contains("-w") ? (0, expiredJSON) : (0, Data())
+            },
+            http: { req in rec.httpCalls.append(req); return nil },
+            isExecutable: { _ in false },
+            realHome: true
+        )
+        let res = collectBuiltinUsage(env, state: UsageState())
+        check("키체인 -w 만료 토큰 반환 시 만료 note·HTTP 미호출·캐시 미저장",
+              res.providers.first?.note == "로그인 토큰 만료 — Claude Code 를 한 번 실행하면 갱신됩니다"
+              && rec.httpCalls.isEmpty
+              && res.state.claudeKeychainToken == nil)
+    }
+
+    // 16) S3(d): Codex 세션 .jsonl 실제 파일(1MiB 초과 앞부분 + tail 1MiB 끝) 읽어 session/weekly 채움
+    try withFakeHome { home in
+        try writeText(home, ".codex/auth.json", "{}")
+        let sReset = Int64(t0.timeIntervalSince1970 + 3600)
+        let wReset = Int64(t0.timeIntervalSince1970 + 86_400)
+        let isoNow = ISO8601DateFormatter().string(from: t0.addingTimeInterval(-60))
+        // 앞 1.1MiB 는 더미 줄로 채워 tail 1MiB 경계 읽기까지 함께 검증
+        let padLine = #"{"type":"other","pad":""# + String(repeating: "x", count: 1000) + "\"}\n"
+        let padding = String(repeating: padLine, count: 1120)
+        let freshLine = #"{"type":"event_msg","timestamp":"\#(isoNow)","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":22.5,"window_minutes":300,"resets_at":\#(sReset)},"secondary":{"used_percent":14.0,"window_minutes":10080,"resets_at":\#(wReset)}}}}"# + "\n"
+        try writeText(home, ".codex/sessions/2026/12/30/rollout-test.jsonl", padding + freshLine)
+        let env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { _, _, _, _ in nil },
+            keychain: { _ in (44, Data()) },
+            http: { _ in nil },
+            isExecutable: { _ in false },
+            realHome: true
+        )
+        let res = collectBuiltinUsage(env, state: UsageState())
+        check("Codex 세션 .jsonl tail 1MiB 파일 읽기로 session·weekly 창 채움",
+              res.providers.map(\.provider) == ["codex"]
+              && res.providers[0].session?.leftPct == 77.5
+              && res.providers[0].weekly?.leftPct == 86.0
+              && res.providers[0].note == nil)
+    }
+
+    // 17) S1: 키체인 토큰 메모리 캐시(2회차 -w 미호출, 401 무효화 및 만료 후 -w 재호출)
+    withFakeHome { home in
+        let exp1 = Int64((t0.timeIntervalSince1970 + 1000) * 1000)
+        let exp2 = Int64((t0.timeIntervalSince1970 + 5000) * 1000)
+        let kcJSON1 = Data(#"{"claudeAiOauth":{"accessToken":"fake-kc-tok-1","expiresAt":\#(exp1)}}"#.utf8)
+        let kcJSON2 = Data(#"{"claudeAiOauth":{"accessToken":"fake-kc-tok-2","expiresAt":\#(exp2)}}"#.utf8)
+        let okBody = Data(#"{"five_hour":{"utilization":20,"resets_at":"2026-12-30T09:00:00Z"}}"#.utf8)
+        let rec = UsageRecorder()
+        var env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { _, _, _, _ in nil },
+            keychain: { args in
+                rec.keychainCalls.append(args)
+                guard args.contains("-w") else { return (0, Data()) }
+                let wCount = rec.keychainCalls.filter { $0.contains("-w") }.count
+                return (0, wCount == 1 ? kcJSON1 : kcJSON2)
+            },
+            http: { req in
+                rec.httpCalls.append(req)
+                if rec.httpCalls.count == 3 { return (401, Data(), nil) }
+                return (200, okBody, nil)
+            },
+            isExecutable: { _ in false },
+            realHome: true
+        )
+        let r1 = collectBuiltinUsage(env, state: UsageState())
+        env.now = t0.addingTimeInterval(300)
+        let r2 = collectBuiltinUsage(env, state: r1.state)
+        let wAfter2 = rec.keychainCalls.filter { $0.contains("-w") }.count
+        env.now = t0.addingTimeInterval(600)
+        let r3 = collectBuiltinUsage(env, state: r2.state)  // 401 → 캐시 무효화
+        var stAfter401 = r3.state
+        stAfter401.prepareManualRefresh()
+        let r4 = collectBuiltinUsage(env, state: stAfter401)  // -w 재호출 → tok-2
+        let wAfter4 = rec.keychainCalls.filter { $0.contains("-w") }.count
+        env.now = t0.addingTimeInterval(5100)  // exp2 만료 → -w 재호출
+        let _ = collectBuiltinUsage(env, state: r4.state)
+        let wAfterExp = rec.keychainCalls.filter { $0.contains("-w") }.count
+        check("S1 키체인 토큰 메모리 캐시: 2회차 -w 미호출·401 무효화·만료 시 -w 재호출",
+              r1.providers.first?.session?.leftPct == 80
+              && r2.providers.first?.session?.leftPct == 80
+              && wAfter2 == 1
+              && r3.state.claudeKeychainToken == nil
+              && wAfter4 == 2
+              && rec.httpCalls.last?.value(forHTTPHeaderField: "Authorization") == "Bearer fake-kc-tok-2"
+              && wAfterExp == 3)
+    }
+
+    // 18) S2: 수동 갱신(prepareManualRefresh)은 keychainBlocked·비-429 백오프 해제, 429 백오프는 유지
+    try withFakeHome { home in
+        let futureMs = (t0.timeIntervalSince1970 + 7200) * 1000
+        try writeText(home, ".claude/.credentials.json",
+                      #"{"claudeAiOauth":{"accessToken":"fake-s2-tok","expiresAt":\#(Int64(futureMs))}}"#)
+        try writeText(home, ".gemini/antigravity-cli/antigravity-oauth-token", "fake")
+        let agyBin = home.appendingPathComponent(".local/bin/agy").path
+        let rec = UsageRecorder()
+        var env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { argv, _, _, _ in rec.runCalls.append(argv); return nil },
+            keychain: { _ in (44, Data()) },
+            http: { req in rec.httpCalls.append(req); return (429, Data(), "600") },
+            isExecutable: { $0 == agyBin },
+            realHome: true
+        )
+        let r1 = collectBuiltinUsage(env, state: UsageState())
+        var manualState = r1.state
+        manualState.keychainBlocked = true
+        manualState.prepareManualRefresh()
+        env.now = t0.addingTimeInterval(10)
+        let r2 = collectBuiltinUsage(env, state: manualState)
+        check("S2 수동 갱신 시 keychainBlocked·비-429(agy) 백오프 해제, 429(claude) 백오프 유지",
+              !manualState.keychainBlocked
+              && manualState.nextAt["gemini"] == nil
+              && manualState.nextAt["claude"] != nil
+              && rec.runCalls.count == 2
+              && rec.httpCalls.count == 1
+              && r2.providers.first(where: { $0.provider == "claude" })?.note == "사용량 API 호출 제한(429)")
+    }
 }
 
 // 사용량 조회를 띄울지

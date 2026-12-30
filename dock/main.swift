@@ -4773,7 +4773,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         if command.isEmpty {
             var initialState = usageState
             if usageManual {
-                initialState.keychainBlocked = false
+                initialState.prepareManualRefresh()
                 usageManual = false
             }
             let stateSnapshot = initialState

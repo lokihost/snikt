@@ -251,10 +251,21 @@ struct UsageState: Sendable {
         var provider: Provider
         var at: Date
     }
+    struct CachedToken: Sendable, Equatable {
+        var token: String
+        var expiresAtMs: Double?
+    }
     var nextAt: [String: Date] = [:]
+    var rateLimited: Set<String> = []
     var good: [String: Good] = [:]
     var notes: [String: String] = [:]
     var keychainBlocked = false
+    var claudeKeychainToken: CachedToken?
+
+    mutating func prepareManualRefresh() {
+        keychainBlocked = false
+        nextAt = nextAt.filter { rateLimited.contains($0.key) }
+    }
 }
 
 // MARK: live 실행기 (키체인·HTTP·바이너리 탐색)
@@ -403,10 +414,15 @@ private func fallbackProvider(id: String, label: String, now: Date, state: Usage
 }
 
 private func recordFailure(id: String, label: String, note: String, backoff: TimeInterval?,
-                           now: Date, state: inout UsageState) -> Provider {
+                           rateLimited: Bool = false, now: Date, state: inout UsageState) -> Provider {
     state.notes[id] = note
     if let backoff {
         state.nextAt[id] = now.addingTimeInterval(backoff)
+        if rateLimited {
+            state.rateLimited.insert(id)
+        } else {
+            state.rateLimited.remove(id)
+        }
     }
     return fallbackProvider(id: id, label: label, now: now, state: state)
 }
@@ -415,6 +431,7 @@ private func recordSuccess(_ provider: Provider, now: Date, state: inout UsageSt
     state.good[provider.provider] = UsageState.Good(provider: provider, at: now)
     state.notes.removeValue(forKey: provider.provider)
     state.nextAt.removeValue(forKey: provider.provider)
+    state.rateLimited.remove(provider.provider)
     return provider
 }
 
@@ -474,6 +491,7 @@ private func collectClaude(_ env: UsageEnv, state: inout UsageState) -> Provider
     if liveFileCred == nil {
         hasKeychainItem = env.keychain(["find-generic-password", "-s", "Claude Code-credentials"])?.status == 0
         if !hasKeychainItem {
+            state.claudeKeychainToken = nil
             if fileCred != nil {
                 // 파일에 만료된 토큰만 있고 키체인 항목은 없음
                 if let next = state.nextAt[id], env.now < next {
@@ -496,7 +514,11 @@ private func collectClaude(_ env: UsageEnv, state: inout UsageState) -> Provider
     let token: String
     if let liveFileCred {
         token = liveFileCred.token
+    } else if let cached = state.claudeKeychainToken,
+              cached.expiresAtMs.map({ $0 > nowMs }) ?? true {
+        token = cached.token
     } else {
+        state.claudeKeychainToken = nil
         if state.keychainBlocked {
             state.notes[id] = "키체인 접근이 허용되지 않았습니다 — 오른쪽 클릭 ‘사용량 지금 갱신’ 으로 다시 시도"
             return fallbackProvider(id: id, label: label, now: env.now, state: state)
@@ -522,6 +544,7 @@ private func collectClaude(_ env: UsageEnv, state: inout UsageState) -> Provider
                 backoff: 240, now: env.now, state: &state
             )
         }
+        state.claudeKeychainToken = UsageState.CachedToken(token: cred.token, expiresAtMs: cred.expiresAtMs)
         token = cred.token
     }
 
@@ -549,10 +572,11 @@ private func collectClaude(_ env: UsageEnv, state: inout UsageState) -> Provider
         return recordFailure(
             id: id, label: label,
             note: "사용량 API 호출 제한(429)",
-            backoff: max(retrySec, 300), now: env.now, state: &state
+            backoff: max(retrySec, 300), rateLimited: true, now: env.now, state: &state
         )
     }
     if response.status == 401 || response.status == 403 {
+        state.claudeKeychainToken = nil
         return recordFailure(
             id: id, label: label,
             note: "사용량 API 응답 \(response.status)",
