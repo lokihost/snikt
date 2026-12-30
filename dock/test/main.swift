@@ -401,7 +401,7 @@ do {
     }
     let t0 = Date(timeIntervalSince1970: 1_798_600_000)
 
-    // 1) 로그인 표시 없음 → 빈 결과, run·http 미호출
+    // 1) 로그인 표시 없음 → agy 설치 시 로그인 안내 note(미실행), 나머지 공급자 없음·run·http 미호출
     withFakeHome { home in
         let rec = UsageRecorder()
         let agyBin = home.appendingPathComponent(".local/bin/agy").path
@@ -417,8 +417,12 @@ do {
             realHome: true
         )
         let res = collectBuiltinUsage(env, state: UsageState())
-        check("로그인 표시 없으면 공급자 없음·agy/grok run 미호출·http 미호출",
-              res.providers.isEmpty && rec.runCalls.isEmpty && rec.httpCalls.isEmpty)
+        check("로그인 표시 없으면 agy 는 로그인 안내 note 만 표시(미실행)·나머지 공급자 없음·http 미호출",
+              res.providers.map(\.provider) == ["gemini"]
+              && res.providers[0].session == nil
+              && res.providers[0].weekly == nil
+              && res.providers[0].note == "agy 로그인을 찾지 못했습니다 — 터미널에서 agy 로 로그인하세요"
+              && rec.runCalls.isEmpty && rec.httpCalls.isEmpty)
     }
 
     // 2) 파일 토큰 있으면 keychain -w 미호출 + 정상 조회
@@ -1039,6 +1043,97 @@ do {
         check("R3 키체인 조회 시간초과(nil)는 캐시 유지, status 44 일 때만 캐시 제거",
               rTimeout.state.claudeKeychainToken?.token == "fake-keep-tok"
               && rNotFound.state.claudeKeychainToken == nil)
+    }
+
+    // 22) G3(a): Gemini 키체인 account=antigravity 만 있을 때 unified 먼저, 없을 때 antigravity 조회 후 agy 실행
+    withFakeHome { home in
+        let agyBin = home.appendingPathComponent(".local/bin/agy").path
+        let rec = UsageRecorder()
+        let env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { argv, _, _, _ in
+                rec.runCalls.append(argv)
+                return Data("Gemini Models\tFive Hour Limit Remaining\t77%\t2026-12-30T09:15:25Z\n".utf8)
+            },
+            keychain: { args in
+                rec.keychainCalls.append(args)
+                if args == ["find-generic-password", "-s", "gemini", "-a", "antigravity"] {
+                    return (0, Data())
+                }
+                return (44, Data())
+            },
+            http: { _ in nil },
+            isExecutable: { $0 == agyBin },
+            realHome: true
+        )
+        let res = collectBuiltinUsage(env, state: UsageState())
+        let geminiCalls = rec.keychainCalls.filter { $0.contains("gemini") }
+        check("G3(a) account=antigravity 만 있을 때 unified→antigravity 순 조회 후 agy 실행·값 채움",
+              res.providers.map(\.provider) == ["gemini"]
+              && res.providers[0].session?.leftPct == 77
+              && res.providers[0].note == nil
+              && rec.runCalls.count == 1
+              && geminiCalls == [
+                  ["find-generic-password", "-s", "gemini", "-a", "antigravity-unified"],
+                  ["find-generic-password", "-s", "gemini", "-a", "antigravity"],
+              ])
+    }
+
+    // 23) G3(b): Gemini 키체인 account=antigravity-unified 만 있을 때 두 번째 조회 없이 agy 실행
+    withFakeHome { home in
+        let agyBin = home.appendingPathComponent(".local/bin/agy").path
+        let rec = UsageRecorder()
+        let env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { argv, _, _, _ in
+                rec.runCalls.append(argv)
+                return Data("Gemini Models\tWeekly Limit Remaining\t64%\t2027-01-03T00:00:00Z\n".utf8)
+            },
+            keychain: { args in
+                rec.keychainCalls.append(args)
+                if args == ["find-generic-password", "-s", "gemini", "-a", "antigravity-unified"] {
+                    return (0, Data())
+                }
+                return (44, Data())
+            },
+            http: { _ in nil },
+            isExecutable: { $0 == agyBin },
+            realHome: true
+        )
+        let res = collectBuiltinUsage(env, state: UsageState())
+        let geminiCalls = rec.keychainCalls.filter { $0.contains("gemini") }
+        check("G3(b) account=antigravity-unified 만 있을 때 두 번째 조회 없이 agy 실행·값 채움",
+              res.providers.map(\.provider) == ["gemini"]
+              && res.providers[0].weekly?.leftPct == 64
+              && res.providers[0].note == nil
+              && rec.runCalls.count == 1
+              && geminiCalls == [["find-generic-password", "-s", "gemini", "-a", "antigravity-unified"]])
+    }
+
+    // 24) G3(d): agy 실행 파일이 없으면 Gemini 없음
+    withFakeHome { home in
+        let rec = UsageRecorder()
+        let env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { argv, _, _, _ in rec.runCalls.append(argv); return nil },
+            keychain: { args in
+                rec.keychainCalls.append(args)
+                if args.contains("gemini") { return (0, Data()) }
+                return (44, Data())
+            },
+            http: { _ in nil },
+            isExecutable: { _ in false },
+            realHome: true
+        )
+        let res = collectBuiltinUsage(env, state: UsageState())
+        check("G3(d) agy 실행 파일이 없으면 Gemini 없음·run 미호출",
+              res.providers.isEmpty && rec.runCalls.isEmpty)
     }
 }
 
@@ -3278,14 +3373,14 @@ do {
     check("0.9 설정 창: resourceStyle 격리 defaults 저장·재조회 및 환경변수 우선순위",
           defaultRes == .number && savedGauge == .gauge && envOverridden == .hybrid)
 
-    // 14. VERSION 0.11.0 및 README 갱신 확인
+    // 14. VERSION 0.11.1 및 README 갱신 확인
     let dockDirURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
     let versionText = (try? String(contentsOf: dockDirURL.appending(path: "VERSION"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
     let readmeText = (try? String(contentsOf: dockDirURL.deletingLastPathComponent().appending(path: "README.md"), encoding: .utf8)) ?? ""
-    check("0.11.0 버전·문서: VERSION=0.11.0 및 README Snikt 이름·경로·막대 자동 숨김·손쉬운 사용 권한 안내 반영",
-          versionText == "0.11.0"
+    check("0.11.1 버전·문서: VERSION=0.11.1 및 README Snikt 이름·경로·막대 자동 숨김·손쉬운 사용 권한 안내 반영",
+          versionText == "0.11.1"
           && readmeText.contains("# Snikt")
           && readmeText.contains("Snikt.app")
           && !readmeText.contains("별도 설정 창은 없습니다")
@@ -3861,14 +3956,14 @@ do {
     }
     let iconsDirURL = dockDirURL.deletingLastPathComponent().appending(path: "assets/icons")
     let fm = FileManager.default
-    check("0.11.0 Snikt Info.plist 및 아이콘: 표시 이름·번들 ID·실행 파일·아이콘·버전",
+    check("0.11.1 Snikt Info.plist 및 아이콘: 표시 이름·번들 ID·실행 파일·아이콘·버전",
           (plistDict["CFBundleName"] as? String) == "Snikt"
           && (plistDict["CFBundleDisplayName"] as? String) == "Snikt"
           && (plistDict["CFBundleIdentifier"] as? String) == "lab.docklab"
           && (plistDict["CFBundleExecutable"] as? String) == "DockLab"
           && (plistDict["CFBundleIconFile"] as? String) == "Snikt"
-          && (plistDict["CFBundleShortVersionString"] as? String) == "0.11.0"
-          && (plistDict["CFBundleVersion"] as? String) == "0.11.0"
+          && (plistDict["CFBundleShortVersionString"] as? String) == "0.11.1"
+          && (plistDict["CFBundleVersion"] as? String) == "0.11.1"
           && buildSh.contains("Snikt.app")
           && buildSh.contains("Snikt.icns")
           && fm.fileExists(atPath: iconsDirURL.appending(path: "Snikt.icns").path)

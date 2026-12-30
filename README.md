@@ -6,7 +6,7 @@
 
 **화면 가장자리에 뜨는 Liquid Glass 앱 막대 — macOS Dock 대체 앱**
 
-macOS 26 이상 · Apple 실리콘 · 버전 0.11.0
+macOS 26 이상 · Apple 실리콘 · 버전 0.11.1
 
 </div>
 
@@ -154,7 +154,7 @@ dock/restore-dock.sh
 
 ### AI 사용량
 
-`usageCommand` 가 비어 있으면(기본값) Snikt 가 5분마다 로그인된 AI 도구의 남은 사용량을 직접 조회합니다. 설치되지 않았거나 로그인 표시가 없는 공급자는 자동으로 숨깁니다(단, Grok Build 가 아닌 다른 `grok` CLI 만 설치된 경우에는 `다른 grok CLI 가 설치됨 — Grok Build 필요` 안내가 표시됩니다).
+`usageCommand` 가 비어 있으면(기본값) Snikt 가 5분마다 로그인된 AI 도구의 남은 사용량을 직접 조회합니다. 설치되지 않았거나 로그인 표시가 없는 공급자는 자동으로 숨깁니다(단, `agy` 는 설치돼 있으나 로그인 표시가 없으면 로그인 안내가, Grok Build 가 아닌 다른 `grok` CLI 만 설치된 경우에는 `다른 grok CLI 가 설치됨 — Grok Build 필요` 안내가 표시됩니다).
 
 | 공급자 | 출처 |
 |---|---|

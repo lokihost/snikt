@@ -712,7 +712,14 @@ private func collectGemini(_ env: UsageEnv, state: inout UsageState) -> Provider
     let tokenPath = (env.home as NSString).appendingPathComponent(".gemini/antigravity-cli/antigravity-oauth-token")
     let loggedIn = FileManager.default.fileExists(atPath: tokenPath)
         || env.keychain(["find-generic-password", "-s", "gemini", "-a", "antigravity-unified"])?.status == 0
-    guard loggedIn else { return nil }
+        || env.keychain(["find-generic-password", "-s", "gemini", "-a", "antigravity"])?.status == 0
+    guard loggedIn else {
+        return Provider(
+            provider: id, label: label, available: true,
+            session: nil, weekly: nil, tokens: nil,
+            note: "agy 로그인을 찾지 못했습니다 — 터미널에서 agy 로 로그인하세요"
+        )
+    }
 
     if !env.realHome {
         return Provider(
