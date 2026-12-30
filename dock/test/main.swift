@@ -602,13 +602,13 @@ do {
     }
 }
 
-// 사용량 명령을 띄울지
-func runs(_ command: [String] = ["/bin/x"], running: Bool = false, configBroken: Bool = false, shown: [Block.Kind] = [.apps, .usage]) -> Bool {
-    shouldRunUsage(command: command, running: running, configBroken: configBroken, shown: shown.map { ShownBlock(type: $0) })
+// 사용량 조회를 띄울지
+func runs(running: Bool = false, configBroken: Bool = false, shown: [Block.Kind] = [.apps, .usage]) -> Bool {
+    shouldRunUsage(running: running, configBroken: configBroken, shown: shown.map { ShownBlock(type: $0) })
 }
-check("평소에는 실행", runs())
+check("명령이 비어도 내장 조회 실행", runs())
 check("실행 중이면 건너뜀", !runs(running: true))
-check("설정 오류·usage 블록 없음·명령 없음이면 실행 안 함", !runs(configBroken: true) && !runs(shown: [.apps]) && !runs([]))
+check("설정 오류·usage 블록 없음이면 실행 안 함", !runs(configBroken: true) && !runs(shown: [.apps]))
 
 // 공급자 걸러내기 (hiddenProviders)
 let allProviders = ["claude", "codex", "gemini"].map {
@@ -616,10 +616,12 @@ let allProviders = ["claude", "codex", "gemini"].map {
 }
 check("끈 공급자 제외, 새 공급자는 기본 표시", visibleProviders(allProviders, hidden: ["codex"]).map(\.provider) == ["claude", "gemini"])
 check("옛 설정(빈 hidden)은 전부 표시", visibleProviders(allProviders, hidden: []).map(\.provider) == ["claude", "codex", "gemini"])
-check("전부 끄면 빈 목록 + 작은 안내",
+check("전부 끄면 빈 목록 + 작은 안내, 로그인 AI 없으면 안내 문구",
       visibleProviders(allProviders, hidden: ["claude", "codex", "gemini"]).isEmpty
-      && usageNotice(configBroken: false, commandEmpty: false, totalProviders: 3, visibleProviders: 0, updated: true, failed: false) == "표시할 에이전트 없음"
-      && usageNotice(configBroken: false, commandEmpty: false, totalProviders: 3, visibleProviders: 1, updated: true, failed: false) == nil)
+      && usageNotice(configBroken: false, totalProviders: 3, visibleProviders: 0, updated: true, failed: false) == "표시할 에이전트 없음"
+      && usageNotice(configBroken: false, totalProviders: 3, visibleProviders: 1, updated: true, failed: false) == nil
+      && usageNotice(configBroken: false, totalProviders: 0, visibleProviders: 0, updated: true, failed: false) == "— 로그인한 AI 없음"
+      && usageNotice(configBroken: false, totalProviders: 0, visibleProviders: 0, updated: false, failed: false) == "— 읽는 중")
 check("토글·명시 지정 시 목록에 없는 기존 id 유지",
       togglingHiddenProvider("codex", in: ["stale"]) == ["stale", "codex"]
       && togglingHiddenProvider("codex", in: ["stale", "codex"]) == ["stale"]

@@ -3887,9 +3887,9 @@ struct Failure: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-/// 사용량 명령을 지금 띄울지. 겹쳐 띄우지 않고, 결과를 보일 자리가 없으면 띄우지 않는다.
-func shouldRunUsage(command: [String], running: Bool, configBroken: Bool, shown: [ShownBlock]) -> Bool {
-    !command.isEmpty && !running && !configBroken && shown.contains { $0.type == .usage }
+/// 사용량을 지금 조회할지. 겹쳐 돌리지 않고, 결과를 보일 자리가 없으면 돌리지 않는다.
+func shouldRunUsage(running: Bool, configBroken: Bool, shown: [ShownBlock]) -> Bool {
+    !running && !configBroken && shown.contains { $0.type == .usage }
 }
 
 /// hiddenProviders 에 없는 공급자만 남긴다. 새로 생긴 공급자는 기본으로 보인다.
@@ -3912,14 +3912,13 @@ func togglingHiddenProvider(_ id: String, in hidden: [String]) -> [String] {
 }
 
 /// 사용량 블록에서 공급자 대신 보일 안내. nil 이면 공급자를 그린다.
-func usageNotice(configBroken: Bool, commandEmpty: Bool, totalProviders: Int, visibleProviders: Int,
+func usageNotice(configBroken: Bool, totalProviders: Int, visibleProviders: Int,
                  updated: Bool, failed: Bool) -> String? {
     if configBroken { return "설정 파일 오류" }
-    if commandEmpty { return "usageCommand 를 설정하세요" }
     if visibleProviders > 0 { return nil }
     if totalProviders > 0 { return "표시할 에이전트 없음" }
     if failed { return "— 읽지 못함" }
-    return updated ? "— 표시할 공급자 없음" : "— 읽는 중"
+    return updated ? "— 로그인한 AI 없음" : "— 읽는 중"
 }
 
 /// 계약에 안 맞는 항목은 빼고 수를 세며(broken), 쓸 항목이 하나도 없으면 실패로 본다. available 이 false 면 숨긴다.

@@ -937,6 +937,8 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var usageError: String?
     var usageBroken = 0  // 마지막 성공 출력에서 읽지 못한 항목 수
     var usageRunning = false
+    var usageState = UsageState()
+    var usageManual = false
 
     let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     let usageButton = BarButton(title: "", target: nil, action: nil)
@@ -4759,10 +4761,39 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     // MARK: 사용량
 
+    @objc func refreshUsageNow() {
+        usageManual = true
+        refreshUsage()
+    }
+
     @objc func refreshUsage() {
         let command = config.usageCommand
-        guard shouldRunUsage(command: command, running: usageRunning, configBroken: configError != nil, shown: shown) else { return }
+        guard shouldRunUsage(running: usageRunning, configBroken: configError != nil, shown: shown) else { return }
         usageRunning = true
+        if command.isEmpty {
+            var initialState = usageState
+            if usageManual {
+                initialState.keychainBlocked = false
+                usageManual = false
+            }
+            let stateSnapshot = initialState
+            DispatchQueue.global(qos: .utility).async {
+                let collected = collectBuiltinUsage(.live(), state: stateSnapshot)
+                DispatchQueue.main.async {
+                    self.usageRunning = false
+                    guard command == self.config.usageCommand else { return }  // 그사이 명령이 바뀌었으면 버린다
+                    self.providers = collected.providers
+                    self.usageState = collected.state
+                    self.usageBroken = 0
+                    self.usageError = nil
+                    self.updatedAt = Date()
+                    self.showUsage()
+                    self.refreshSettingsWindowIfOpen()
+                }
+            }
+            return
+        }
+        usageManual = false
         DispatchQueue.global(qos: .utility).async {
             let result = Result { try parseUsage(runCommand(command)) }
             DispatchQueue.main.async {
@@ -4834,7 +4865,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     /// 공급자 대신 보일 안내. nil 이면 공급자를 그린다.
     var usageMessage: String? {
-        usageNotice(configBroken: configError != nil, commandEmpty: config.usageCommand.isEmpty,
+        usageNotice(configBroken: configError != nil,
                     totalProviders: providers.count, visibleProviders: shownProviders.count,
                     updated: updatedAt != nil, failed: usageError != nil)
     }
@@ -4946,15 +4977,19 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         if let configError {
             rows.append(label("설정 파일을 읽지 못했습니다", weight: .semibold))
             rows.append(note(configError))
-        } else if config.usageCommand.isEmpty {
-            rows.append(label("AI 사용량 명령이 없습니다", weight: .semibold))
-            rows.append(note("설정 파일의 usageCommand 에 JSON 을 출력하는 명령을 절대경로로 적고, 막대를 오른쪽 클릭해 ‘설정 다시 읽기’를 고르세요."))
         } else {
             let visible = shownProviders
             if !visible.isEmpty {
                 rows.append(usageTable(visible))
+                for provider in visible {
+                    if let text = provider.note, !text.isEmpty {
+                        rows.append(note("\(provider.label): \(text)"))
+                    }
+                }
             } else if !providers.isEmpty {
                 rows.append(label("표시할 에이전트 없음", color: .secondaryLabelColor))
+            } else if updatedAt != nil {
+                rows.append(note("Claude Code, Codex, agy, Grok Build 중 하나에 로그인하면 여기에 표시됩니다."))
             }
             rows.append(label("마지막 갱신 \(timeText(updatedAt))", size: 11, color: .secondaryLabelColor))
             if let usageError {
@@ -4966,7 +5001,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         if let lastError {
             rows.append(note(lastError))
         }
-        if configError != nil || config.usageCommand.isEmpty {
+        if configError != nil {
             rows.append(NSButton(title: "설정 파일 열기", target: self, action: #selector(openConfig)))
         }
         let content = stack(rows, .vertical, spacing: 10, align: .leading)
@@ -4980,9 +5015,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     func usageTable(_ visible: [Provider]) -> NSView {
         let showBilling = visible.contains { !$0.hasSessionOrWeekly && ($0.billing?.totalPercentUsed != nil || $0.billingResetAt != nil) }
+        let showTokens = visible.contains { $0.tokens?.today != nil || $0.tokens?.last30d != nil }
         var headers = ["", "세션 초기화", "주간 초기화"]
         if showBilling { headers.append("한도 초기화") }
-        headers.append(contentsOf: ["오늘 토큰", "30일 토큰"])
+        if showTokens { headers.append(contentsOf: ["오늘 토큰", "30일 토큰"]) }
         let head = headers.map { label($0, size: 11, color: .secondaryLabelColor) }
         let grid = NSGridView(views: [head] + visible.map { provider in
             var row: [NSView] = [
@@ -4991,16 +5027,20 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 label(resetText(provider.weekly)),
             ]
             if showBilling { row.append(label(billingResetText(provider))) }
-            row.append(contentsOf: [
-                label(tokenText(provider.tokens?.today)),
-                label(tokenText(provider.tokens?.last30d)),
-            ])
+            if showTokens {
+                row.append(contentsOf: [
+                    label(tokenText(provider.tokens?.today)),
+                    label(tokenText(provider.tokens?.last30d)),
+                ])
+            }
             return row
         })
         grid.columnSpacing = 18
         grid.rowSpacing = 8
-        let tokenStart = showBilling ? 4 : 3
-        for column in tokenStart...(tokenStart + 1) { grid.column(at: column).xPlacement = .trailing }
+        if showTokens {
+            let tokenStart = showBilling ? 4 : 3
+            for column in tokenStart...(tokenStart + 1) { grid.column(at: column).xPlacement = .trailing }
+        }
         return grid
     }
 
@@ -5275,6 +5315,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             let sizeChanged = !isStartup && loaded.appearance.iconSize != oldSize
             if loaded.usageCommand != config.usageCommand {
                 (providers, usageBroken, updatedAt, usageError) = ([], 0, nil, nil)
+                usageState = UsageState()
             }
             if loaded.appearance.position != config.appearance.position {
                 if popover.isShown { popover.performClose(nil) }
@@ -5727,7 +5768,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let settingsItem = NSMenuItem(title: "설정…", action: #selector(openSettingsWindow), keyEquivalent: ",")
         settingsItem.target = self
         targetMenu.addItem(settingsItem)
-        for (title, action) in [("사용량 지금 갱신", #selector(refreshUsage)), ("설정 파일 열기", #selector(openConfig)),
+        for (title, action) in [("사용량 지금 갱신", #selector(refreshUsageNow)), ("설정 파일 열기", #selector(openConfig)),
                                 ("설정 다시 읽기", #selector(reloadConfig)), ("Snikt 종료", #selector(quit))] {
             targetMenu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
         }
@@ -7433,7 +7474,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     @objc private func refreshUsageClicked() {
-        delegate?.refreshUsage()
+        delegate?.refreshUsageNow()
     }
 
     @objc private func startAtLoginClicked() {
@@ -8714,6 +8755,21 @@ final class DrawerSearchIconView: NSView {
         }
         rebuildPages(keepCurrentPage: true)
     }
+}
+
+if CommandLine.arguments.contains("--usage-dump") {
+    func formatWindow(_ w: Provider.Window?) -> String {
+        let left = w?.leftPct.map { String($0) } ?? "-"
+        let reset = w?.resetsAt.map { String(Int64($0)) } ?? "-"
+        return "\(left)/\(reset)"
+    }
+    let collected = collectBuiltinUsage(.live(), state: UsageState())
+    for provider in collected.providers {
+        let billing = provider.billing?.totalPercentUsed.map { String($0) } ?? "-"
+        let note = provider.note ?? "-"
+        print("\(provider.provider) session=\(formatWindow(provider.session)) weekly=\(formatWindow(provider.weekly)) billing=\(billing) note=\(note)")
+    }
+    exit(0)
 }
 
 let app = NSApplication.shared
