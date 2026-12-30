@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="../assets/icons/snikt.png" width="128" height="128" alt="Snikt 앱 아이콘">
+<img src="assets/icons/snikt.png" width="128" height="128" alt="Snikt 앱 아이콘">
 
 # Snikt
 
@@ -15,7 +15,7 @@ Snikt 의 막대는 사이를 띄운 Liquid Glass(`NSGlassEffectContainerView` �
 기본값에서는 원래 Dock 을 건드리지 않습니다. 원하면 [대체 모드](#원래-dock-대체와-복구)를 켜서 원래 Dock 자리에 놓을 수 있습니다.
 
 > [!IMPORTANT]
-> 원래 Dock 을 숨긴 뒤 되돌리고 싶으면 리포의 `dock` 폴더에서 `./restore-dock.sh` 를 실행하세요. 자세한 내용은 [원래 Dock 대체와 복구](#원래-dock-대체와-복구)에 있습니다.
+> 원래 Dock 을 숨긴 뒤 되돌리고 싶으면 리포 루트에서 `dock/restore-dock.sh` 를 실행하세요. 자세한 내용은 [원래 Dock 대체와 복구](#원래-dock-대체와-복구)에 있습니다.
 
 ## 목차
 
@@ -37,23 +37,23 @@ Snikt 의 막대는 사이를 띄운 Liquid Glass(`NSGlassEffectContainerView` �
 
 ## 설치와 실행
 
-Xcode 없이 명령줄 도구(`swiftc`)만 있으면 빌드할 수 있습니다.
+macOS 26 이상 · Apple 실리콘이 필요합니다. Xcode 없이 명령줄 도구(`swiftc`)만 있으면 빌드할 수 있습니다.
 
-빌드해서 바로 써 보려면 `dock` 폴더에서 실행합니다.
+빌드해서 바로 써 보려면 리포 루트에서 실행합니다.
 
 ```sh
-./build.sh          # Snikt.app 을 만든다
-open -g Snikt.app
+dock/build.sh            # dock/Snikt.app 을 만든다
+open -g dock/Snikt.app
 ```
 
 `/Applications/Snikt.app` 으로 설치하거나 교체하려면 리포 루트에서 실행합니다.
 
 ```sh
-./install.sh dock
+./install.sh
 open -g /Applications/Snikt.app    # 처음 설치했을 때
 ```
 
-- **서명 인증서가 필요합니다.** `build.sh` 는 기본으로 `Baton Local Signing` 이라는 이름의 코드 서명 인증서를 찾고, 없으면 ad-hoc 으로 서명합니다. `install.sh` 는 ad-hoc 서명 앱의 설치를 거절합니다. 다른 인증서를 쓰려면 `SIGN_ID="인증서 이름" ./install.sh dock` 처럼 지정하세요.
+- **서명 인증서가 필요합니다.** `build.sh` 는 기본으로 `Baton Local Signing` 이라는 이름의 코드 서명 인증서를 찾고, 없으면 ad-hoc 으로 서명합니다. `install.sh` 는 ad-hoc 서명 앱의 설치를 거절합니다. 다른 인증서를 쓰려면 `SIGN_ID="인증서 이름" ./install.sh` 처럼 지정하세요.
 - 기존 `/Applications/Snikt.app` 이나 옛 이름의 `/Applications/DockLab.app` 이 있으면 `~/.baton/backup/apps`(`BACKUP_DIR` 로 변경 가능)에 zip 으로 백업한 뒤 교체합니다. 실행 중이었다면 끄고 새 앱을 다시 켭니다.
 - Dock 이나 메뉴 막대에는 Snikt 아이콘이 없습니다. 설정과 종료는 막대를 **오른쪽 클릭**해서 합니다.
 - `/Applications` 설치본은 기본적으로 로그인할 때 자동 시작하도록 등록합니다(`startAtLogin`).
@@ -62,10 +62,10 @@ open -g /Applications/Snikt.app    # 처음 설치했을 때
 
 ### 복구 방법
 
-가장 쉬운 방법은 막대를 오른쪽 클릭해 **원래 Dock 숨기기**를 끄는 것입니다. 앱을 쓸 수 없는 상태라면 `dock` 폴더에서 복구 스크립트를 실행합니다.
+가장 쉬운 방법은 막대를 오른쪽 클릭해 **원래 Dock 숨기기**를 끄는 것입니다. 앱을 쓸 수 없는 상태라면 리포 루트에서 복구 스크립트를 실행합니다.
 
 ```sh
-./restore-dock.sh
+dock/restore-dock.sh
 ```
 
 스크립트는 저장해 둔 원래 값으로 되돌리고 `killall Dock` 으로 적용한 뒤 복구 파일을 지웁니다. 복구 파일이 없으면 아무것도 바꾸지 않고 알려 줍니다. `replaceSystemDock` 이 `true` 인 채로 Snikt 를 다시 켜면 원래 Dock 은 다시 숨겨집니다.
@@ -323,21 +323,24 @@ defaults write lab.docklab resourceStyle number   # number | gauge | hybrid
 
 ## 빌드와 시험
 
-`dock` 폴더에서 실행합니다.
+리포 루트에서 실행합니다.
 
 ```sh
-./build.sh          # Snikt.app 을 만든다 (arm64, macOS 26 대상)
-./test.sh           # 화면과 무관한 로직 검사
+dock/build.sh       # dock/Snikt.app 을 만든다 (arm64, macOS 26 대상)
+dock/test.sh        # 화면과 무관한 로직 검사
+./test-install.sh   # 설치 스크립트 검사 (가짜 앱 사용, /Applications 는 건드리지 않음)
 ```
 
 | 파일 | 내용 |
 |---|---|
-| `Core.swift` | 화면과 무관한 로직(설정, 배치, 끌기 판정, Dock 복구 등) |
-| `main.swift` | 막대·메뉴·설정 창·앱 서랍·위젯 화면 |
-| `test/main.swift` | 로직 검사 |
-| `restore-dock.sh` | 원래 Dock 복구 스크립트 |
-| `VERSION` | 버전 |
+| `dock/Core.swift` | 화면과 무관한 로직(설정, 배치, 끌기 판정, Dock 복구 등) |
+| `dock/main.swift` | 막대·메뉴·설정 창·앱 서랍·위젯 화면 |
+| `dock/test/main.swift` | 로직 검사 |
+| `dock/restore-dock.sh` | 원래 Dock 복구 스크립트 |
+| `dock/VERSION` | 버전 |
+| `install.sh` | 빌드 후 `/Applications` 에 설치·교체 |
+| `assets/icons/` | 앱 아이콘, 번들 로고, icns 생성 스크립트 |
 
 ## 라이선스
 
-MIT
+[MIT](LICENSE)

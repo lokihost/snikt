@@ -2543,7 +2543,7 @@ do {
         .deletingLastPathComponent()
         .deletingLastPathComponent()
     let versionText = (try? String(contentsOf: dockDirURL.appending(path: "VERSION"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
-    let readmeText = (try? String(contentsOf: dockDirURL.appending(path: "README.md"), encoding: .utf8)) ?? ""
+    let readmeText = (try? String(contentsOf: dockDirURL.deletingLastPathComponent().appending(path: "README.md"), encoding: .utf8)) ?? ""
     check("0.10.3 버전·문서: VERSION=0.10.3 및 README Snikt 이름·경로·막대 자동 숨김·손쉬운 사용 권한 안내 반영",
           versionText == "0.10.3"
           && readmeText.contains("# Snikt")
