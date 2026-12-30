@@ -3792,18 +3792,21 @@ func listStackEntries(at directoryURL: URL, sortBy: StackSortBy, limit: Int = 40
 
 // MARK: 사용량
 
-struct Provider: Decodable, Equatable {
-    struct Window: Decodable, Equatable {
+struct Provider: Decodable, Equatable, Sendable {
+    struct Window: Decodable, Equatable, Sendable {
         let leftPct: Double?
         let resetsAt: Double?  // epoch 밀리초
     }
-    struct Billing: Decodable, Equatable {
+    struct Billing: Decodable, Equatable, Sendable {
         let totalPercentUsed: Double?
         let cycleEnd: Double?  // epoch 밀리초
     }
-    struct Tokens: Decodable, Equatable {
+    struct Tokens: Decodable, Equatable, Sendable {
         let today: Double?
         let last30d: Double?
+    }
+    enum CodingKeys: String, CodingKey {
+        case provider, label, available, session, weekly, tokens, billing
     }
     let provider: String
     let label: String
@@ -3812,8 +3815,9 @@ struct Provider: Decodable, Equatable {
     let weekly: Window?
     let tokens: Tokens?
     let billing: Billing?
+    var note: String? = nil
 
-    init(provider: String, label: String, available: Bool, session: Window?, weekly: Window?, tokens: Tokens?, billing: Billing? = nil) {
+    init(provider: String, label: String, available: Bool, session: Window?, weekly: Window?, tokens: Tokens?, billing: Billing? = nil, note: String? = nil) {
         self.provider = provider
         self.label = label
         self.available = available
@@ -3821,6 +3825,7 @@ struct Provider: Decodable, Equatable {
         self.weekly = weekly
         self.tokens = tokens
         self.billing = billing
+        self.note = note
     }
 
     var hasSessionOrWeekly: Bool {
@@ -3931,8 +3936,9 @@ func parseUsage(_ data: Data) throws -> (providers: [Provider], broken: Int) {
     return (providers.filter(\.available), items.count - providers.count)
 }
 
-/// 셸 없이 실행하고 표준 출력을 돌려준다. 끝날 때까지 스레드를 막으므로 메인에서 부르지 않는다.
-func runCommand(_ argv: [String], timeout: TimeInterval = 30) throws -> Data {
+/// 셸 없이 프로세스를 실행하고 종료 상태와 표준 출력을 돌려준다. 끝날 때까지 스레드를 막으므로 메인에서 부르지 않는다.
+func runProcess(_ argv: [String], cwd: URL? = nil, environment: [String: String]? = nil,
+                timeout: TimeInterval) throws -> (status: Int32, exited: Bool, output: Data) {
     guard let path = argv.first, path.hasPrefix("/") else { throw Failure("usageCommand 의 첫 값은 절대경로여야 합니다.") }
 
     // 파이프 대신 이름을 지운 임시 파일: 출력이 커도 막히지 않고 디스크에 남지 않는다.
@@ -3947,6 +3953,8 @@ func runCommand(_ argv: [String], timeout: TimeInterval = 30) throws -> Data {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: path)
     process.arguments = Array(argv.dropFirst())
+    if let cwd { process.currentDirectoryURL = cwd }
+    if let environment { process.environment = environment }
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = output
     process.standardError = FileHandle.nullDevice
@@ -3959,11 +3967,19 @@ func runCommand(_ argv: [String], timeout: TimeInterval = 30) throws -> Data {
         if done.wait(timeout: .now() + 1) == .timedOut { kill(process.processIdentifier, SIGKILL) }
         throw Failure("명령이 \(Int(timeout))초 안에 끝나지 않았습니다.")
     }
-    guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-        throw Failure("명령이 실패했습니다(코드 \(process.terminationStatus)).")
-    }
     try output.seek(toOffset: 0)
-    return try output.readToEnd() ?? Data()
+    let data = try output.readToEnd() ?? Data()
+    return (process.terminationStatus, process.terminationReason == .exit, data)
+}
+
+/// 셸 없이 실행하고 표준 출력을 돌려준다. 끝날 때까지 스레드를 막으므로 메인에서 부르지 않는다.
+func runCommand(_ argv: [String], timeout: TimeInterval = 30) throws -> Data {
+    guard let path = argv.first, path.hasPrefix("/") else { throw Failure("usageCommand 의 첫 값은 절대경로여야 합니다.") }
+    let result = try runProcess(argv, timeout: timeout)
+    guard result.exited, result.status == 0 else {
+        throw Failure("명령이 실패했습니다(코드 \(result.status)).")
+    }
+    return result.output
 }
 
 // MARK: 표기

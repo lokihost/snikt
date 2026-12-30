@@ -316,6 +316,70 @@ check("배열이 아니면 실패", message { _ = try parse("{}") } != nil && me
 check("읽지 못한 항목 수: 숨긴 공급자는 안 셈", try parseUsage(Data(#"[{"provider":"a","label":"A","available":true},{"label":"B"},3,{"provider":"d","label":"D","available":false}]"#.utf8)).broken == 2
     && parseUsage(Data("[]".utf8)).broken == 0)
 check("쓸 항목이 없으면 실패", message { _ = try parse("[1,2]") } != nil)
+check("외부 usageCommand JSON 의 note 필드는 무시",
+      try parse(#"[{"provider":"claude","label":"Claude","available":true,"note":"외부 메모"}]"#).first?.note == nil)
+
+// 내장 사용량 파서 4종
+do {
+    let claudeNormal = parseClaudeUsageResponse(Data(#"""
+    {"five_hour":{"utilization":24.44,"resets_at":"2026-12-30T09:15:25.123456+00:00"},"seven_day":{"utilization":10.0,"resets_at":1798934400}}
+    """#.utf8))
+    check("Claude 파서: 정상·소수 초 ISO8601·epoch 초",
+          claudeNormal?.session?.leftPct == 75.6
+          && claudeNormal?.session?.resetsAt == parseISO8601Ms("2026-12-30T09:15:25Z")
+          && claudeNormal?.weekly?.leftPct == 90.0
+          && claudeNormal?.weekly?.resetsAt == 1_798_934_400_000)
+
+    let claudeNullSession = parseClaudeUsageResponse(Data(#"""
+    {"five_hour":null,"seven_day":{"utilization":105.0,"resets_at":"2027-01-03T00:00:00Z"}}
+    """#.utf8))
+    check("Claude 파서: five_hour null 정상·음수 클램프",
+          claudeNullSession?.session == nil && claudeNullSession?.weekly?.leftPct == 0)
+
+    check("Claude 파서: 둘 다 없으면 nil",
+          parseClaudeUsageResponse(Data(#"{"five_hour":null,"seven_day":null}"#.utf8)) == nil
+          && parseClaudeUsageResponse(Data("{}".utf8)) == nil)
+
+    let nowCodex = Date(timeIntervalSince1970: 1_798_600_000) // 2026-12-30 부근
+    let codexLines = [
+        #"{"type":"event_msg","timestamp":"2026-12-30T01:00:00Z","payload":{"type":"token_count","rate_limits":{"primary":{"window_minutes":300,"used_percent":20,"resets_at":1798620000},"secondary":{"window_minutes":10080,"used_percent":10,"resets_at":1799000000}}}}"#,
+        #"{"type":"event_msg","timestamp":"2026-12-30T02:00:00.500Z","payload":{"type":"token_count","rate_limits":{"primary":{"window_minutes":300,"used_percent":35.44,"resets_at":1798620000},"secondary":null}}}"#,
+        #"{"type":"event_msg","timestamp":"2026-12-30T04:00:00Z","payload":{"type":"token_count","rate_limits":{"primary":{"window_minutes":300,"used_percent":99,"resets_at":1798620000}}}}"#, // now(03:06:40Z) 보다 5분 넘게 미래
+        #"{"type":"event_msg","timestamp":"2026-12-30T02:30:00Z","payload":{"type":"token_count","rate_limits":{"primary":null,"secondary":{"window_minutes":1440,"used_percent":50,"resets_at":1798500000}}}}"#, // 지난 reset
+    ]
+    let snaps = codexLines.flatMap(parseCodexRateLimitLine)
+    let codexPicked = selectCodexWindows(snaps, now: nowCodex)
+    check("Codex 파서: 주/세션 분류·최신 선택·5분 초과 미래 제외·지난 reset 제외·null primary 건너뜀",
+          codexPicked.session?.leftPct == 64.6
+          && codexPicked.session?.resetsAt == 1_798_620_000_000
+          && codexPicked.weekly == nil)
+
+    let agyText = [
+        "Gemini Models\tWeekly Limit Remaining\t45%\t2027-01-03T00:11:18Z",
+        "Gemini Models\tFive Hour Limit Remaining\t100%\t",
+        "Claude and GPT models\tFive Hour Limit Remaining\t10%\t2026-12-30T09:15:25Z",
+    ].joined(separator: "\n")
+    let agyParsed = parseAgyUsageOutput(agyText)
+    check("agy 파서: Gemini Models 만·빈 reset 칸 nil·형식 깨짐 실패",
+          agyParsed?.weekly?.leftPct == 45
+          && agyParsed?.weekly?.resetsAt == parseISO8601Ms("2027-01-03T00:11:18Z")
+          && agyParsed?.session?.leftPct == 100
+          && agyParsed?.session?.resetsAt == nil
+          && parseAgyUsageOutput("형식 깨짐") == nil
+          && parseAgyUsageOutput("Gemini Models\tWeekly Limit Remaining\t150%\t2027-01-03T00:11:18Z") == nil)
+
+    let grokWeekly = parseGrokUsageOutput(Data(#"{"status":"ok","plan":"Premium","period":"weekly","usedPercent":15.7,"resetsAt":"2027-01-05T01:42:44Z"}"#.utf8))
+    let grokBilling = parseGrokUsageOutput(Data(#"{"status":"ok","plan":"Premium","period":"monthly","usedPercent":42.5,"resetsAt":"2027-01-05T01:42:44Z"}"#.utf8))
+    check("grok 파서: weekly·다른 period→billing·비정상 status/범위 밖 거절",
+          grokWeekly?.weekly?.leftPct == 84.3
+          && grokWeekly?.billing == nil
+          && grokBilling?.weekly == nil
+          && grokBilling?.billing?.totalPercentUsed == 42.5
+          && grokBilling?.billing?.cycleEnd == parseISO8601Ms("2027-01-05T01:42:44Z")
+          && parseGrokUsageOutput(Data(#"{"status":"error","period":"weekly","usedPercent":10,"resetsAt":"2027-01-05T01:42:44Z"}"#.utf8)) == nil
+          && parseGrokUsageOutput(Data(#"{"status":"ok","period":"weekly","usedPercent":101,"resetsAt":"2027-01-05T01:42:44Z"}"#.utf8)) == nil
+          && parseGrokUsageOutput(Data(#"{"status":"ok","period":"weekly","usedPercent":-1,"resetsAt":"2027-01-05T01:42:44Z"}"#.utf8)) == nil)
+}
 
 // 사용량 명령을 띄울지
 func runs(_ command: [String] = ["/bin/x"], running: Bool = false, configBroken: Bool = false, shown: [Block.Kind] = [.apps, .usage]) -> Bool {

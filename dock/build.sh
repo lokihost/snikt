@@ -7,7 +7,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp ../assets/icons/Snikt.icns ../assets/icons/grok.svg "$app/Contents/Resources/"
 swiftc -swift-version 6 -O -warnings-as-errors -target arm64-apple-macos26.0 \
-    Core.swift main.swift -o "$app/Contents/MacOS/DockLab"
+    Core.swift Usage.swift main.swift -o "$app/Contents/MacOS/DockLab"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
