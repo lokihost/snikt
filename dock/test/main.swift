@@ -600,6 +600,127 @@ do {
               && res.providers[2].session?.leftPct == 81
               && res.providers[3].weekly?.leftPct == 84.3)
     }
+
+    // 8) grok 다중 후보 판별: ① 앞 후보 다른 CLI + 뒤 후보 유효 JSON → 값 사용
+    try withFakeHome { home in
+        try writeText(home, ".grok/auth.json", "{}")
+        let rec = UsageRecorder()
+        let otherBin = "/opt/homebrew/bin/grok"
+        let customDir = home.appendingPathComponent("custom-bin").path
+        let buildBin = (customDir as NSString).appendingPathComponent("grok")
+        let env = UsageEnv(
+            home: home.path,
+            environment: ["PATH": customDir],
+            now: t0,
+            run: { argv, _, _, _ in
+                rec.runCalls.append(argv)
+                if argv.first == otherBin { return nil }
+                if argv.first == buildBin {
+                    return Data(#"{"status":"ok","period":"weekly","usedPercent":25.0,"resetsAt":"2027-01-05T01:42:44Z"}"#.utf8)
+                }
+                return nil
+            },
+            keychain: { _ in (44, Data()) },
+            http: { _ in nil },
+            isExecutable: { $0 == otherBin || $0 == buildBin },
+            realHome: true
+        )
+        let res = collectBuiltinUsage(env, state: UsageState())
+        check("grok fixture ①: 첫 후보 실패(다른 CLI) 후 뒤 후보의 유효 JSON 사용",
+              res.providers.map(\.provider) == ["grok"]
+              && res.providers[0].weekly?.leftPct == 75.0
+              && res.providers[0].note == nil
+              && rec.runCalls.map(\.first) == [otherBin, buildBin])
+    }
+
+    // 9) grok 다중 후보 판별: ② 다른 CLI 만 있음 + auth.json 있음 → 다른 grok CLI 안내
+    try withFakeHome { home in
+        try writeText(home, ".grok/auth.json", "{}")
+        let rec = UsageRecorder()
+        let otherBin = "/opt/homebrew/bin/grok"
+        let env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { argv, _, _, _ in rec.runCalls.append(argv); return nil },
+            keychain: { _ in (44, Data()) },
+            http: { _ in nil },
+            isExecutable: { $0 == otherBin },
+            realHome: true
+        )
+        let res = collectBuiltinUsage(env, state: UsageState())
+        check("grok fixture ②: 다른 CLI 만 + auth.json 있음 → 다른 grok CLI 안내",
+              res.providers.map(\.provider) == ["grok"]
+              && res.providers[0].weekly == nil
+              && res.providers[0].note == "다른 grok CLI 가 설치됨 — Grok Build 필요"
+              && rec.runCalls.map(\.first) == [otherBin])
+    }
+
+    // 10) grok 다중 후보 판별: ③ 다른 CLI 만 있음 + auth.json 없음 → run 미호출, 같은 안내
+    withFakeHome { home in
+        let rec = UsageRecorder()
+        let otherBin = "/opt/homebrew/bin/grok"
+        let env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { argv, _, _, _ in rec.runCalls.append(argv); return nil },
+            keychain: { _ in (44, Data()) },
+            http: { _ in nil },
+            isExecutable: { $0 == otherBin },
+            realHome: true
+        )
+        let res = collectBuiltinUsage(env, state: UsageState())
+        check("grok fixture ③: 다른 CLI 만 + auth.json 없음 → run 미호출·다른 grok CLI 안내",
+              res.providers.map(\.provider) == ["grok"]
+              && res.providers[0].note == "다른 grok CLI 가 설치됨 — Grok Build 필요"
+              && rec.runCalls.isEmpty)
+    }
+
+    // 11) grok 다중 후보 판별: ④ Grok Build 경로(심링크 포함)만 있고 auth.json 없음 → 숨김
+    try withFakeHome { home in
+        let agentHost = home.appendingPathComponent(".grok/bin/agent-host")
+        try writeText(home, ".grok/bin/agent-host", "#!/bin/sh\n")
+        let localBin = home.appendingPathComponent(".local/bin")
+        try FileManager.default.createDirectory(at: localBin, withIntermediateDirectories: true)
+        let localGrok = localBin.appendingPathComponent("grok")
+        try FileManager.default.createSymbolicLink(at: localGrok, withDestinationURL: agentHost)
+
+        let rec = UsageRecorder()
+        let env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { argv, _, _, _ in rec.runCalls.append(argv); return nil },
+            keychain: { _ in (44, Data()) },
+            http: { _ in nil },
+            isExecutable: { $0 == localGrok.path },
+            realHome: true
+        )
+        let res = collectBuiltinUsage(env, state: UsageState())
+        check("grok fixture ④: Grok Build 설치 경로(~/.grok/ 심링크 포함)만 + auth.json 없음 → 숨김",
+              res.providers.isEmpty && rec.runCalls.isEmpty)
+    }
+
+    // 12) grok 다중 후보 판별: Grok Build 경로 + auth.json 있음 + 실패 → grok 한도 조회 실패
+    try withFakeHome { home in
+        try writeText(home, ".grok/auth.json", "{}")
+        let buildBin = home.appendingPathComponent(".grok/bin/grok").path
+        let env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { _, _, _, _ in nil },
+            keychain: { _ in (44, Data()) },
+            http: { _ in nil },
+            isExecutable: { $0 == buildBin },
+            realHome: true
+        )
+        let res = collectBuiltinUsage(env, state: UsageState())
+        check("grok fixture ⑤: Grok Build 경로 + auth.json 있음 + 실행 실패 → grok 한도 조회 실패",
+              res.providers.map(\.provider) == ["grok"]
+              && res.providers[0].note == "grok 한도 조회 실패")
+    }
 }
 
 // 사용량 조회를 띄울지

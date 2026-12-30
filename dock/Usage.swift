@@ -666,12 +666,60 @@ private func collectGemini(_ env: UsageEnv, state: inout UsageState) -> Provider
     return recordSuccess(provider, now: env.now, state: &state)
 }
 
+func findGrokCandidates(env: UsageEnv) -> [String] {
+    let home = env.home as NSString
+    var raw = [
+        home.appendingPathComponent(".grok/bin/grok"),
+        home.appendingPathComponent(".grok/bin/agent-host"),
+        home.appendingPathComponent(".local/bin/grok"),
+        "/opt/homebrew/bin/grok",
+        "/usr/local/bin/grok",
+    ]
+    let pathDirs = (env.environment["PATH"] ?? "").split(separator: ":").map(String.init).filter { !$0.isEmpty }
+    for dir in pathDirs {
+        raw.append((dir as NSString).appendingPathComponent("grok"))
+    }
+    var seen = Set<String>()
+    var found: [String] = []
+    for candidate in raw {
+        guard seen.insert(candidate).inserted else { continue }
+        if env.isExecutable(candidate) {
+            found.append(candidate)
+        }
+    }
+    return found
+}
+
+func isGrokBuildPath(_ candidate: String, home: String) -> Bool {
+    let resolvedCandidate = URL(fileURLWithPath: candidate).resolvingSymlinksInPath().path
+    let grokRoot = URL(fileURLWithPath: (home as NSString).appendingPathComponent(".grok"))
+        .resolvingSymlinksInPath().path
+    let prefix = grokRoot.hasSuffix("/") ? grokRoot : grokRoot + "/"
+    return resolvedCandidate.hasPrefix(prefix)
+}
+
+private func isGrokStatusJSON(_ data: Data) -> Bool {
+    guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return false }
+    return obj["status"] != nil
+}
+
 private func collectGrok(_ env: UsageEnv, state: inout UsageState) -> Provider? {
     let id = "grok"
     let label = "Grok"
-    guard let bin = findBinary("grok", env: env) else { return nil }
+    let otherCLINote = "다른 grok CLI 가 설치됨 — Grok Build 필요"
+    let candidates = findGrokCandidates(env: env)
+    guard !candidates.isEmpty else { return nil }
+
+    let hasGrokBuild = candidates.contains { isGrokBuildPath($0, home: env.home) }
     let authPath = (env.home as NSString).appendingPathComponent(".grok/auth.json")
-    guard FileManager.default.fileExists(atPath: authPath) else { return nil }
+    guard FileManager.default.fileExists(atPath: authPath) else {
+        if hasGrokBuild { return nil }
+        return Provider(
+            provider: id, label: label, available: true,
+            session: nil, weekly: nil, tokens: nil,
+            note: otherCLINote
+        )
+    }
 
     if !env.realHome {
         return Provider(
@@ -683,10 +731,27 @@ private func collectGrok(_ env: UsageEnv, state: inout UsageState) -> Provider? 
     if let next = state.nextAt[id], env.now < next {
         return fallbackProvider(id: id, label: label, now: env.now, state: state)
     }
-    let output = withTempCwd { cwd in
-        env.run([bin, "usage", "--json"], cwd, cliEnvironment(for: "grok", env: env), 10)
+
+    let childEnv = cliEnvironment(for: "grok", env: env)
+    var matchedOutput: Data?
+    for bin in candidates {
+        let output = withTempCwd { cwd in
+            env.run([bin, "usage", "--json"], cwd, childEnv, 10)
+        }
+        if let output, isGrokStatusJSON(output) {
+            matchedOutput = output
+            break
+        }
     }
-    guard let output, let parsed = parseGrokUsageOutput(output) else {
+
+    guard let matchedOutput else {
+        return recordFailure(
+            id: id, label: label,
+            note: hasGrokBuild ? "grok 한도 조회 실패" : otherCLINote,
+            backoff: 240, now: env.now, state: &state
+        )
+    }
+    guard let parsed = parseGrokUsageOutput(matchedOutput) else {
         return recordFailure(
             id: id, label: label,
             note: "grok 한도 조회 실패",
