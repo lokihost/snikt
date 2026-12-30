@@ -3966,7 +3966,7 @@ func runProcess(_ argv: [String], cwd: URL? = nil, environment: [String: String]
 
     if done.wait(timeout: .now() + timeout) == .timedOut {
         process.terminate()
-        if done.wait(timeout: .now() + 1) == .timedOut { kill(process.processIdentifier, SIGKILL) }
+        if done.wait(timeout: .now() + 1) == .timedOut { kill(-process.processIdentifier, SIGKILL) }
         throw Failure("명령이 \(Int(timeout))초 안에 끝나지 않았습니다.")
     }
     try output.seek(toOffset: 0)

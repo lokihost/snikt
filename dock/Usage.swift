@@ -254,6 +254,7 @@ struct UsageState: Sendable {
     struct CachedToken: Sendable, Equatable {
         var token: String
         var expiresAtMs: Double?
+        var mdat: String? = nil
     }
     var nextAt: [String: Date] = [:]
     var rateLimited: Set<String> = []
@@ -261,9 +262,11 @@ struct UsageState: Sendable {
     var notes: [String: String] = [:]
     var keychainBlocked = false
     var claudeKeychainToken: CachedToken?
+    var claudeExpiredKeychainMdat: String?
 
     mutating func prepareManualRefresh() {
         keychainBlocked = false
+        claudeExpiredKeychainMdat = nil
         nextAt = nextAt.filter { rateLimited.contains($0.key) }
     }
 }
@@ -472,6 +475,17 @@ private func parseClaudeCredJSON(_ data: Data) -> ClaudeOAuthCred? {
     return ClaudeOAuthCred(token: token, expiresAtMs: expires)
 }
 
+private func parseKeychainMdat(_ data: Data) -> String? {
+    let text = String(decoding: data, as: UTF8.self)
+    for rawLine in text.split(whereSeparator: \.isNewline) {
+        let line = rawLine.trimmingCharacters(in: .whitespaces)
+        if line.hasPrefix("\"mdat\"<timedate>=") {
+            return line
+        }
+    }
+    return nil
+}
+
 private func collectClaude(_ env: UsageEnv, state: inout UsageState) -> Provider? {
     let id = "claude"
     let label = "Claude"
@@ -487,11 +501,16 @@ private func collectClaude(_ env: UsageEnv, state: inout UsageState) -> Provider
         return c
     }()
 
-    var hasKeychainItem = false
+    var currentMdat: String?
     if liveFileCred == nil {
-        hasKeychainItem = env.keychain(["find-generic-password", "-s", "Claude Code-credentials"])?.status == 0
-        if !hasKeychainItem {
-            state.claudeKeychainToken = nil
+        let lookup = env.keychain(["find-generic-password", "-s", "Claude Code-credentials"])
+        if let lookup, lookup.status == 0 {
+            currentMdat = parseKeychainMdat(lookup.output)
+        } else {
+            if lookup?.status == 44 {
+                state.claudeKeychainToken = nil
+                state.claudeExpiredKeychainMdat = nil
+            }
             if fileCred != nil {
                 // 파일에 만료된 토큰만 있고 키체인 항목은 없음
                 if let next = state.nextAt[id], env.now < next {
@@ -507,55 +526,94 @@ private func collectClaude(_ env: UsageEnv, state: inout UsageState) -> Provider
         }
     }
 
+    if let expiredMdat = state.claudeExpiredKeychainMdat,
+       let currentMdat, expiredMdat != currentMdat {
+        state.claudeExpiredKeychainMdat = nil
+        if !state.rateLimited.contains(id) {
+            state.nextAt.removeValue(forKey: id)
+        }
+    }
+
     if let next = state.nextAt[id], env.now < next {
         return fallbackProvider(id: id, label: label, now: env.now, state: state)
     }
 
-    let token: String
-    if let liveFileCred {
-        token = liveFileCred.token
-    } else if let cached = state.claudeKeychainToken,
-              cached.expiresAtMs.map({ $0 > nowMs }) ?? true {
-        token = cached.token
-    } else {
-        state.claudeKeychainToken = nil
+    func readKeychainToken(state: inout UsageState) -> (token: String?, failure: Provider?) {
         if state.keychainBlocked {
             state.notes[id] = "키체인 접근이 허용되지 않았습니다 — 오른쪽 클릭 ‘사용량 지금 갱신’ 으로 다시 시도"
-            return fallbackProvider(id: id, label: label, now: env.now, state: state)
+            return (nil, fallbackProvider(id: id, label: label, now: env.now, state: state))
         }
         guard let secret = env.keychain(["find-generic-password", "-s", "Claude Code-credentials", "-w"]),
               secret.status == 0 else {
             state.keychainBlocked = true
-            return recordFailure(
+            return (nil, recordFailure(
                 id: id, label: label,
                 note: "키체인 접근이 허용되지 않았습니다 — 오른쪽 클릭 ‘사용량 지금 갱신’ 으로 다시 시도",
                 backoff: nil, now: env.now, state: &state
-            )
+            ))
         }
         let trimmedData = Data(String(decoding: secret.output, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines).utf8)
         guard let cred = parseClaudeCredJSON(trimmedData) else {
-            return recordFailure(id: id, label: label, note: "응답 형식이 바뀌었습니다", backoff: 240, now: env.now, state: &state)
+            return (nil, recordFailure(id: id, label: label, note: "응답 형식이 바뀌었습니다", backoff: 240, now: env.now, state: &state))
         }
         if let exp = cred.expiresAtMs, exp <= nowMs {
-            return recordFailure(
+            state.claudeExpiredKeychainMdat = currentMdat
+            return (nil, recordFailure(
                 id: id, label: label,
                 note: "로그인 토큰 만료 — Claude Code 를 한 번 실행하면 갱신됩니다",
-                backoff: 240, now: env.now, state: &state
-            )
+                backoff: currentMdat != nil ? 240 : 1800, now: env.now, state: &state
+            ))
         }
-        state.claudeKeychainToken = UsageState.CachedToken(token: cred.token, expiresAtMs: cred.expiresAtMs)
-        token = cred.token
+        state.claudeExpiredKeychainMdat = nil
+        state.claudeKeychainToken = UsageState.CachedToken(
+            token: cred.token, expiresAtMs: cred.expiresAtMs, mdat: currentMdat
+        )
+        return (cred.token, nil)
+    }
+
+    var usedCachedKeychainToken = false
+    let token: String
+    if let liveFileCred {
+        token = liveFileCred.token
+    } else if let cached = state.claudeKeychainToken,
+              cached.expiresAtMs.map({ $0 > nowMs }) ?? true,
+              cached.mdat == currentMdat {
+        token = cached.token
+        usedCachedKeychainToken = true
+    } else {
+        state.claudeKeychainToken = nil
+        if let expiredMdat = state.claudeExpiredKeychainMdat,
+           let currentMdat, expiredMdat == currentMdat {
+            state.notes[id] = "로그인 토큰 만료 — Claude Code 를 한 번 실행하면 갱신됩니다"
+            return fallbackProvider(id: id, label: label, now: env.now, state: state)
+        }
+        state.claudeExpiredKeychainMdat = nil
+        let read = readKeychainToken(state: &state)
+        guard let freshToken = read.token else { return read.failure }
+        token = freshToken
     }
 
     guard let url = URL(string: "https://api.anthropic.com/api/oauth/usage") else { return nil }
-    var request = URLRequest(url: url)
-    request.httpMethod = "GET"
-    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-    request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+    func sendRequest(token: String) -> (status: Int, data: Data, retryAfter: String?)? {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+        return env.http(request)
+    }
 
-    guard let response = env.http(request) else {
+    guard var response = sendRequest(token: token) else {
         return recordFailure(id: id, label: label, note: "사용량 API 연결 실패", backoff: 240, now: env.now, state: &state)
+    }
+    if (response.status == 401 || response.status == 403) && usedCachedKeychainToken {
+        state.claudeKeychainToken = nil
+        let read = readKeychainToken(state: &state)
+        guard let freshToken = read.token else { return read.failure }
+        guard let retryResponse = sendRequest(token: freshToken) else {
+            return recordFailure(id: id, label: label, note: "사용량 API 연결 실패", backoff: 240, now: env.now, state: &state)
+        }
+        response = retryResponse
     }
     if response.status == 200 {
         guard let parsed = parseClaudeUsageResponse(response.data) else {

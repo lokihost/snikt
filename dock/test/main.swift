@@ -833,7 +833,7 @@ do {
               && res.providers[0].note == nil)
     }
 
-    // 17) S1: 키체인 토큰 메모리 캐시(2회차 -w 미호출, 401 무효화 및 만료 후 -w 재호출)
+    // 17) S1+R1(성공): 키체인 토큰 메모리 캐시(2회차 -w 미호출, 캐시 401 시 같은 회차 -w 1회 재조회 → 200 무백오프, 만료 시 -w 재호출)
     withFakeHome { home in
         let exp1 = Int64((t0.timeIntervalSince1970 + 1000) * 1000)
         let exp2 = Int64((t0.timeIntervalSince1970 + 5000) * 1000)
@@ -865,21 +865,20 @@ do {
         let r2 = collectBuiltinUsage(env, state: r1.state)
         let wAfter2 = rec.keychainCalls.filter { $0.contains("-w") }.count
         env.now = t0.addingTimeInterval(600)
-        let r3 = collectBuiltinUsage(env, state: r2.state)  // 401 → 캐시 무효화
-        var stAfter401 = r3.state
-        stAfter401.prepareManualRefresh()
-        let r4 = collectBuiltinUsage(env, state: stAfter401)  // -w 재호출 → tok-2
-        let wAfter4 = rec.keychainCalls.filter { $0.contains("-w") }.count
+        let r3 = collectBuiltinUsage(env, state: r2.state)  // 캐시 401 → 같은 회차 -w 재조회 → tok-2 로 200
+        let wAfter3 = rec.keychainCalls.filter { $0.contains("-w") }.count
         env.now = t0.addingTimeInterval(5100)  // exp2 만료 → -w 재호출
-        let _ = collectBuiltinUsage(env, state: r4.state)
+        let _ = collectBuiltinUsage(env, state: r3.state)
         let wAfterExp = rec.keychainCalls.filter { $0.contains("-w") }.count
-        check("S1 키체인 토큰 메모리 캐시: 2회차 -w 미호출·401 무효화·만료 시 -w 재호출",
+        check("S1+R1 키체인 캐시: 2회차 -w 미호출·캐시 401 시 같은 회차 -w 재조회→200 무백오프·만료 시 재호출",
               r1.providers.first?.session?.leftPct == 80
               && r2.providers.first?.session?.leftPct == 80
               && wAfter2 == 1
-              && r3.state.claudeKeychainToken == nil
-              && wAfter4 == 2
-              && rec.httpCalls.last?.value(forHTTPHeaderField: "Authorization") == "Bearer fake-kc-tok-2"
+              && r3.providers.first?.session?.leftPct == 80
+              && r3.state.nextAt["claude"] == nil
+              && r3.state.claudeKeychainToken?.token == "fake-kc-tok-2"
+              && wAfter3 == 2
+              && rec.httpCalls[3].value(forHTTPHeaderField: "Authorization") == "Bearer fake-kc-tok-2"
               && wAfterExp == 3)
     }
 
@@ -914,6 +913,132 @@ do {
               && rec.runCalls.count == 2
               && rec.httpCalls.count == 1
               && r2.providers.first(where: { $0.provider == "claude" })?.note == "사용량 API 호출 제한(429)")
+    }
+
+    // 19) R1(재시도도 401): 캐시 토큰 401 → 같은 회차 -w 재조회 → 새 토큰도 401 이면 1800초 백오프
+    withFakeHome { home in
+        let exp = Int64((t0.timeIntervalSince1970 + 7200) * 1000)
+        let kcJSON1 = Data(#"{"claudeAiOauth":{"accessToken":"fake-r1-old","expiresAt":\#(exp)}}"#.utf8)
+        let kcJSON2 = Data(#"{"claudeAiOauth":{"accessToken":"fake-r1-new","expiresAt":\#(exp)}}"#.utf8)
+        let okBody = Data(#"{"five_hour":{"utilization":10,"resets_at":"2026-12-30T09:00:00Z"}}"#.utf8)
+        let rec = UsageRecorder()
+        var env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { _, _, _, _ in nil },
+            keychain: { args in
+                rec.keychainCalls.append(args)
+                guard args.contains("-w") else { return (0, Data()) }
+                let wCount = rec.keychainCalls.filter { $0.contains("-w") }.count
+                return (0, wCount == 1 ? kcJSON1 : kcJSON2)
+            },
+            http: { req in
+                rec.httpCalls.append(req)
+                if rec.httpCalls.count == 1 { return (200, okBody, nil) }
+                return (401, Data(), nil)
+            },
+            isExecutable: { _ in false },
+            realHome: true
+        )
+        let r1 = collectBuiltinUsage(env, state: UsageState())
+        env.now = t0.addingTimeInterval(300)
+        let r2 = collectBuiltinUsage(env, state: r1.state)  // 캐시 401 → -w 재조회 → 새 토큰도 401 → 1800초 백오프
+        let wAfter2 = rec.keychainCalls.filter { $0.contains("-w") }.count
+        check("R1 캐시 토큰 401 후 재조회한 새 토큰도 401 이면 1800초 백오프·캐시 비움",
+              wAfter2 == 2
+              && rec.httpCalls.count == 3
+              && r2.state.claudeKeychainToken == nil
+              && r2.state.nextAt["claude"] == t0.addingTimeInterval(300 + 1800)
+              && r2.providers.first?.note == "사용량 API 응답 401")
+    }
+
+    // 20) R2: 만료 토큰 + mdat 불변 시 여러 회 갱신해도 -w 미재호출, mdat 변경 또는 수동 갱신 뒤 재조회
+    withFakeHome { home in
+        let pastMs = Int64((t0.timeIntervalSince1970 - 60) * 1000)
+        let futureMs = Int64((t0.timeIntervalSince1970 + 7200) * 1000)
+        let expiredJSON = Data(#"{"claudeAiOauth":{"accessToken":"fake-exp-r2","expiresAt":\#(pastMs)}}"#.utf8)
+        let freshJSON = Data(#"{"claudeAiOauth":{"accessToken":"fake-fresh-r2","expiresAt":\#(futureMs)}}"#.utf8)
+        let okBody = Data(#"{"five_hour":{"utilization":25,"resets_at":"2026-12-30T09:00:00Z"}}"#.utf8)
+        let mdat1 = Data("    \"mdat\"<timedate>=0x01 \"20261230070000Z\\000\"\n".utf8)
+        let mdat2 = Data("    \"mdat\"<timedate>=0x02 \"20261230073000Z\\000\"\n".utf8)
+        final class Box: @unchecked Sendable {
+            var mdat: Data
+            var secret: Data
+            init(mdat: Data, secret: Data) { self.mdat = mdat; self.secret = secret }
+        }
+        let kc = Box(mdat: mdat1, secret: expiredJSON)
+        let rec = UsageRecorder()
+        var env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { _, _, _, _ in nil },
+            keychain: { args in
+                rec.keychainCalls.append(args)
+                return args.contains("-w") ? (0, kc.secret) : (0, kc.mdat)
+            },
+            http: { req in rec.httpCalls.append(req); return (200, okBody, nil) },
+            isExecutable: { _ in false },
+            realHome: true
+        )
+        let r1 = collectBuiltinUsage(env, state: UsageState())  // -w #1 (만료)
+        env.now = t0.addingTimeInterval(300)
+        let r2 = collectBuiltinUsage(env, state: r1.state)      // mdat 동일 → -w 미호출
+        env.now = t0.addingTimeInterval(600)
+        let r3 = collectBuiltinUsage(env, state: r2.state)      // mdat 동일 → -w 미호출
+        let wBeforeChange = rec.keychainCalls.filter { $0.contains("-w") }.count
+        // 수동 갱신 시 mdat 동일해도 -w 재조회
+        var manual = r3.state
+        manual.prepareManualRefresh()
+        env.now = t0.addingTimeInterval(610)
+        let r4 = collectBuiltinUsage(env, state: manual)        // -w #2 (여전히 만료)
+        let wAfterManual = rec.keychainCalls.filter { $0.contains("-w") }.count
+        // mdat 변경 + 새 토큰 → 즉시 -w 재조회 후 200
+        kc.mdat = mdat2
+        kc.secret = freshJSON
+        env.now = t0.addingTimeInterval(620)
+        let r5 = collectBuiltinUsage(env, state: r4.state)      // -w #3 → 200
+        let wAfterMdat = rec.keychainCalls.filter { $0.contains("-w") }.count
+        check("R2 만료 토큰 mdat 불변 시 -w 재호출 차단, 수동 갱신·mdat 변경 시 재조회",
+              wBeforeChange == 1
+              && wAfterManual == 2
+              && wAfterMdat == 3
+              && r3.providers.first?.note == "로그인 토큰 만료 — Claude Code 를 한 번 실행하면 갱신됩니다"
+              && r5.providers.first?.session?.leftPct == 75
+              && r5.state.claudeExpiredKeychainMdat == nil)
+    }
+
+    // 21) R3: 키체인 항목 조회가 시간초과(nil)면 캐시 유지, status 44(항목 없음)일 때만 캐시 제거
+    withFakeHome { home in
+        let exp = Int64((t0.timeIntervalSince1970 + 7200) * 1000)
+        var initial = UsageState()
+        initial.claudeKeychainToken = UsageState.CachedToken(token: "fake-keep-tok", expiresAtMs: Double(exp))
+        let envTimeout = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { _, _, _, _ in nil },
+            keychain: { _ in nil },
+            http: { _ in nil },
+            isExecutable: { _ in false },
+            realHome: true
+        )
+        let rTimeout = collectBuiltinUsage(envTimeout, state: initial)
+        let envNotFound = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { _, _, _, _ in nil },
+            keychain: { _ in (44, Data()) },
+            http: { _ in nil },
+            isExecutable: { _ in false },
+            realHome: true
+        )
+        let rNotFound = collectBuiltinUsage(envNotFound, state: rTimeout.state)
+        check("R3 키체인 조회 시간초과(nil)는 캐시 유지, status 44 일 때만 캐시 제거",
+              rTimeout.state.claudeKeychainToken?.token == "fake-keep-tok"
+              && rNotFound.state.claudeKeychainToken == nil)
     }
 }
 
