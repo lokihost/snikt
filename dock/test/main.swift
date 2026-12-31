@@ -3393,7 +3393,6 @@ do {
           && snapNormal.widgets.map(\.type) == [.clock, .battery, .music, .calendar]
           && snapNormal.widgets.map(\.enabled) == [true, false, false, false]
           && snapNormal.stacks == sampleCfg.stacks
-          && snapNormal.claudeDirectUsageEnabled
           && snapNormal.providerRows == [
               SettingsProviderRow(id: "claude", label: "Claude (비공식)", isVisible: true),
               SettingsProviderRow(id: "codex", label: "Codex", isVisible: false),
@@ -4336,6 +4335,8 @@ do {
           && pCheckBody.contains("delegate?.setClaudeDirectUsage(")
           && confirmSheetBody.contains("alert.beginSheetModal(for: window)")
           && confirmSheetBody.contains("ClaudeDirectUsageUI.warningMessage")
+          && confirmSheetBody.contains("applyClaudeDirectUsageConfirmation(confirmed: response == .alertFirstButtonReturn)")
+          && confirmSheetBody.contains("setClaudeDirectUsage(true)")
           && ClaudeDirectUsageUI.confirmButtonTitle == "켜기"
           && ClaudeDirectUsageUI.cancelButtonTitle == "취소")
 } catch {

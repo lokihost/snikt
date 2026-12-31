@@ -5114,6 +5114,10 @@ enum SettingsProviderToggleAction: Equatable, Sendable {
     case setClaudeDirectUsage(Bool)
 }
 
+private func hasClaudeFromUsageCommand(usageCommand: [String], discovered: [Provider]) -> Bool {
+    !usageCommand.isEmpty && discovered.contains { $0.provider == ClaudeDirectUsageUI.providerID }
+}
+
 /// 발견된 공급자와 hiddenProviders 에만 적힌 공급자를 합치고 Claude 행을 항상 포함해 설정 창의 공급자 토글 행을 만든다.
 func settingsProviderRows(
     discovered: [Provider],
@@ -5123,7 +5127,7 @@ func settingsProviderRows(
 ) -> [SettingsProviderRow] {
     let hiddenSet = Set(hidden)
     let hasClaudeInDiscovered = discovered.contains { $0.provider == ClaudeDirectUsageUI.providerID }
-    let claudeFromUsageCommand = !usageCommand.isEmpty && hasClaudeInDiscovered
+    let claudeFromUsageCommand = hasClaudeFromUsageCommand(usageCommand: usageCommand, discovered: discovered)
     var seen: Set<String> = []
     var rows: [SettingsProviderRow] = []
     if !hasClaudeInDiscovered {
@@ -5158,9 +5162,8 @@ func resolveSettingsProviderToggle(
     usageCommand: [String],
     discoveredProviders: [Provider]
 ) -> SettingsProviderToggleAction {
-    let claudeFromUsageCommand = !usageCommand.isEmpty
-        && discoveredProviders.contains { $0.provider == ClaudeDirectUsageUI.providerID }
-    if id == ClaudeDirectUsageUI.providerID && !claudeFromUsageCommand {
+    if id == ClaudeDirectUsageUI.providerID
+        && !hasClaudeFromUsageCommand(usageCommand: usageCommand, discovered: discoveredProviders) {
         return isChecked ? .confirmEnableClaudeDirectUsage : .setClaudeDirectUsage(false)
     }
     return .setProviderHidden(id: id, shouldHide: !isChecked)
@@ -5199,7 +5202,6 @@ struct SettingsWindowSnapshot: Equatable, Sendable {
     let widgetsPerSet: WidgetsPerSet
     let stacks: [FolderStack]
     let providerRows: [SettingsProviderRow]
-    let claudeDirectUsageEnabled: Bool
 }
 
 func buildSettingsWindowSnapshot(
@@ -5250,7 +5252,6 @@ func buildSettingsWindowSnapshot(
             hidden: config.hiddenProviders,
             usageCommand: config.usageCommand,
             claudeDirectUsageEnabled: config.claudeDirectUsageEnabled
-        ),
-        claudeDirectUsageEnabled: config.claudeDirectUsageEnabled
+        )
     )
 }

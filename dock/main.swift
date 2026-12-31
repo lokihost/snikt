@@ -7375,13 +7375,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             providersRowsStack.removeArrangedSubview($0)
             $0.removeFromSuperview()
         }
-        if snap.providerRows.isEmpty {
-            let hint = NSTextField(labelWithString: "사용량 데이터를 받은 뒤 에이전트 목록이 나타납니다.")
-            hint.font = .systemFont(ofSize: 12)
-            hint.textColor = .secondaryLabelColor
-            providersRowsStack.addArrangedSubview(hint)
-            return
-        }
         for rowInfo in snap.providerRows {
             let check = NSButton(checkboxWithTitle: rowInfo.label, target: self, action: #selector(providerCheckToggled(_:)))
             check.identifier = NSUserInterfaceItemIdentifier(rowInfo.id)
