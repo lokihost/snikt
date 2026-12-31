@@ -6913,7 +6913,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let stacksRowsStack = stack([], .vertical, spacing: 8, align: .leading)
     private let addStackButton: NSButton
     private let providersRowsStack = stack([], .vertical, spacing: 6, align: .leading)
-    private let claudeDirectUsageCheck: NSButton
     private let refreshUsageButton: NSButton
 
     private let accessibilityStatusLabel = NSTextField(labelWithString: "")
@@ -6945,7 +6944,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.resourceStyleSegment = NSSegmentedControl(labels: ResourceStyle.allCases.map(\.label), trackingMode: .selectOne, target: nil, action: nil)
         self.widgetsPerSetSegment = NSSegmentedControl(labels: WidgetsPerSet.allCases.map(\.label), trackingMode: .selectOne, target: nil, action: nil)
         self.addStackButton = NSButton(title: "폴더 스택 추가…", target: nil, action: nil)
-        self.claudeDirectUsageCheck = NSButton(checkboxWithTitle: "Claude 사용량 직접 조회(비공식)", target: nil, action: nil)
         self.refreshUsageButton = NSButton(title: "사용량 지금 갱신", target: nil, action: nil)
         self.accessibilityAllowButton = NSButton(title: AccessibilityPermissionUI.allowButtonTitle, target: nil, action: nil)
         self.startAtLoginCheck = NSButton(checkboxWithTitle: "로그인 시 자동 시작", target: nil, action: nil)
@@ -7115,8 +7113,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
         addStackButton.target = self
         addStackButton.action = #selector(addStackClicked)
-        claudeDirectUsageCheck.target = self
-        claudeDirectUsageCheck.action = #selector(claudeDirectUsageClicked)
         refreshUsageButton.target = self
         refreshUsageButton.action = #selector(refreshUsageClicked)
         accessibilityAllowButton.target = self
@@ -7173,13 +7169,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             addStackButton,
         ])
 
-        let claudeDirectHint = NSTextField(wrappingLabelWithString: "Anthropic 문서에 없는 주소에 이 Mac 의 Claude 로그인 토큰으로 요청합니다. 언제든 막히거나 바뀔 수 있습니다.")
-        claudeDirectHint.font = .systemFont(ofSize: 11)
-        claudeDirectHint.textColor = .secondaryLabelColor
-        claudeDirectHint.preferredMaxLayoutWidth = 430
         let providersSection = makeSectionCard(title: "AI 사용량 에이전트 표시", rows: [
             providersRowsStack,
-            stack([claudeDirectUsageCheck, claudeDirectHint], .vertical, spacing: 4, align: .leading),
             refreshUsageButton,
         ])
 
@@ -7300,8 +7291,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         rebuildStacksRows(snap: snap)
         rebuildProvidersRows(snap: snap)
         addStackButton.isEnabled = snap.isConfigEditable
-        claudeDirectUsageCheck.state = snap.claudeDirectUsageEnabled ? .on : .off
-        claudeDirectUsageCheck.isEnabled = snap.isConfigEditable
     }
 
     private func rebuildWidgetsRows(snap: SettingsWindowSnapshot) {
@@ -7502,12 +7491,43 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     @objc private func providerCheckToggled(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue else { return }
-        let shouldHide = (sender.state != .on)
-        delegate?.setProviderHidden(id: id, shouldHide: shouldHide)
+        let isChecked = (sender.state == .on)
+        let action = resolveSettingsProviderToggle(
+            id: id,
+            isChecked: isChecked,
+            usageCommand: delegate?.config.usageCommand ?? [],
+            discoveredProviders: delegate?.providers ?? []
+        )
+        switch action {
+        case .setProviderHidden(let targetID, let shouldHide):
+            delegate?.setProviderHidden(id: targetID, shouldHide: shouldHide)
+        case .confirmEnableClaudeDirectUsage:
+            sender.state = .off
+            presentClaudeDirectUsageConfirmation()
+        case .setClaudeDirectUsage(let enabled):
+            delegate?.setClaudeDirectUsage(enabled)
+        }
     }
 
-    @objc private func claudeDirectUsageClicked() {
-        delegate?.setClaudeDirectUsage(claudeDirectUsageCheck.state == .on)
+    private func presentClaudeDirectUsageConfirmation() {
+        guard window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = ClaudeDirectUsageUI.alertTitle
+        alert.informativeText = ClaudeDirectUsageUI.warningMessage
+        alert.addButton(withTitle: ClaudeDirectUsageUI.confirmButtonTitle)
+        alert.addButton(withTitle: ClaudeDirectUsageUI.cancelButtonTitle)
+        alert.beginSheetModal(for: window) { [weak self] response in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let enabled = applyClaudeDirectUsageConfirmation(confirmed: response == .alertFirstButtonReturn) {
+                    self.delegate?.setClaudeDirectUsage(true)
+                }
+                if !enabled {
+                    self.refreshControls()
+                }
+            }
+        }
     }
 
     @objc private func refreshUsageClicked() {

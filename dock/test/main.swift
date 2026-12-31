@@ -3395,7 +3395,7 @@ do {
           && snapNormal.stacks == sampleCfg.stacks
           && snapNormal.claudeDirectUsageEnabled
           && snapNormal.providerRows == [
-              SettingsProviderRow(id: "claude", label: "Claude", isVisible: true),
+              SettingsProviderRow(id: "claude", label: "Claude (비공식)", isVisible: true),
               SettingsProviderRow(id: "codex", label: "Codex", isVisible: false),
               SettingsProviderRow(id: "cursor", label: "Grok", isVisible: true),
               SettingsProviderRow(id: "legacy-hidden", label: "legacy-hidden", isVisible: false),
@@ -4226,6 +4226,118 @@ do {
     let drawn = [drawnFillLuminance(.aqua), drawnFillLuminance(.darkAqua), drawnFillLuminance(.aqua)]
     check("0.10.2 외형 전환: 같은 게이지 뷰가 라이트에서 짙게·다크에서 밝게·다시 짙게 그려짐",
           drawn.allSatisfy { $0 != nil } && drawn[0]! < 0.1 && drawn[1]! > 0.7 && drawn[2]! < 0.1)
+
+    // 25. Claude 에이전트 목록 선택지 상시 표시 및 선택 시 경고 확인 시트 회귀 시험
+    let claudeOptDir = FileManager.default.temporaryDirectory.appending(path: "snikt-claude-opt-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: claudeOptDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: claudeOptDir) }
+    let claudeOptURL = claudeOptDir.appending(path: "config.json")
+
+    let freshCfg = try Config.load(from: claudeOptURL)
+    check("Claude 선택지 (라): 새 설정의 claudeDirectUsageEnabled 기본값은 false",
+          !Config().claudeDirectUsageEnabled && !freshCfg.claudeDirectUsageEnabled)
+
+    let otherDiscovered = [
+        Provider(provider: "codex", label: "Codex", available: true, session: nil, weekly: nil, tokens: nil),
+        Provider(provider: "gemini", label: "Gemini", available: true, session: nil, weekly: nil, tokens: nil),
+    ]
+    let freshSnapEmpty = buildSettingsWindowSnapshot(
+        config: freshCfg, configError: nil, resourceStyle: .number, resourceStyleOverriddenByEnv: false,
+        canManageStartAtLogin: false, startAtLoginStatus: .notRegistered, startAtLoginLastError: nil,
+        discoveredProviders: []
+    )
+    let freshSnapWithOthers = buildSettingsWindowSnapshot(
+        config: freshCfg, configError: nil, resourceStyle: .number, resourceStyleOverriddenByEnv: false,
+        canManageStartAtLogin: false, startAtLoginStatus: .notRegistered, startAtLoginLastError: nil,
+        discoveredProviders: otherDiscovered
+    )
+    check("Claude 선택지 (가): 새 설정에서 에이전트 목록에 Claude (비공식) 행이 항상 있고 체크 해제 상태",
+          freshSnapEmpty.providerRows == [
+              SettingsProviderRow(id: "claude", label: "Claude (비공식)", isVisible: false),
+          ]
+          && freshSnapWithOthers.providerRows == [
+              SettingsProviderRow(id: "claude", label: "Claude (비공식)", isVisible: false),
+              SettingsProviderRow(id: "codex", label: "Codex", isVisible: true),
+              SettingsProviderRow(id: "gemini", label: "Gemini", isVisible: true),
+          ])
+
+    let checkOnAction = resolveSettingsProviderToggle(
+        id: "claude", isChecked: true, usageCommand: freshCfg.usageCommand, discoveredProviders: otherDiscovered
+    )
+    var currentClaudeCfg = freshCfg
+    let cancelledDidEnable = try applyClaudeDirectUsageConfirmation(confirmed: false) {
+        currentClaudeCfg = try Config.update(at: claudeOptURL, fallback: currentClaudeCfg, .claudeDirectUsageEnabled(true))
+    }
+    let afterCancelDisk = try Config.load(from: claudeOptURL)
+    let snapAfterCancel = buildSettingsWindowSnapshot(
+        config: afterCancelDisk, configError: nil, resourceStyle: .number, resourceStyleOverriddenByEnv: false,
+        canManageStartAtLogin: false, startAtLoginStatus: .notRegistered, startAtLoginLastError: nil,
+        discoveredProviders: otherDiscovered
+    )
+    check("Claude 선택지 (나): 꺼진 Claude 체크 시 확인 창을 거치며 취소하면 claudeDirectUsageEnabled 가 false·체크 해제로 유지",
+          checkOnAction == .confirmEnableClaudeDirectUsage
+          && !cancelledDidEnable
+          && !currentClaudeCfg.claudeDirectUsageEnabled
+          && !afterCancelDisk.claudeDirectUsageEnabled
+          && snapAfterCancel.providerRows.first == SettingsProviderRow(id: "claude", label: "Claude (비공식)", isVisible: false))
+
+    let confirmedDidEnable = try applyClaudeDirectUsageConfirmation(confirmed: true) {
+        currentClaudeCfg = try Config.update(at: claudeOptURL, fallback: currentClaudeCfg, .claudeDirectUsageEnabled(true))
+    }
+    let afterConfirmDisk = try Config.load(from: claudeOptURL)
+    let snapAfterConfirm = buildSettingsWindowSnapshot(
+        config: afterConfirmDisk, configError: nil, resourceStyle: .number, resourceStyleOverriddenByEnv: false,
+        canManageStartAtLogin: false, startAtLoginStatus: .notRegistered, startAtLoginLastError: nil,
+        discoveredProviders: otherDiscovered
+    )
+    let checkOffAction = resolveSettingsProviderToggle(
+        id: "claude", isChecked: false, usageCommand: afterConfirmDisk.usageCommand, discoveredProviders: discovered
+    )
+    check("Claude 선택지 (다): 확인 시 claudeDirectUsageEnabled 가 true 로 저장되어 체크되고, 끌 때는 경고 없이 비활성 경로로 연결",
+          confirmedDidEnable
+          && currentClaudeCfg.claudeDirectUsageEnabled
+          && afterConfirmDisk.claudeDirectUsageEnabled
+          && snapAfterConfirm.providerRows.first == SettingsProviderRow(id: "claude", label: "Claude (비공식)", isVisible: true)
+          && checkOffAction == .setClaudeDirectUsage(false))
+
+    var cmdCfg = Config()
+    cmdCfg.usageCommand = ["/usr/local/bin/custom-usage"]
+    cmdCfg.hiddenProviders = ["claude"]
+    let snapCmdHidden = buildSettingsWindowSnapshot(
+        config: cmdCfg, configError: nil, resourceStyle: .number, resourceStyleOverriddenByEnv: false,
+        canManageStartAtLogin: false, startAtLoginStatus: .notRegistered, startAtLoginLastError: nil,
+        discoveredProviders: discovered
+    )
+    cmdCfg.hiddenProviders = []
+    let snapCmdVisible = buildSettingsWindowSnapshot(
+        config: cmdCfg, configError: nil, resourceStyle: .number, resourceStyleOverriddenByEnv: false,
+        canManageStartAtLogin: false, startAtLoginStatus: .notRegistered, startAtLoginLastError: nil,
+        discoveredProviders: discovered
+    )
+    let cmdToggleOn = resolveSettingsProviderToggle(
+        id: "claude", isChecked: true, usageCommand: cmdCfg.usageCommand, discoveredProviders: discovered
+    )
+    let brokenFreshSnap = buildSettingsWindowSnapshot(
+        config: Config(), configError: "깨진 JSON", resourceStyle: .number, resourceStyleOverriddenByEnv: false,
+        canManageStartAtLogin: false, startAtLoginStatus: .notRegistered, startAtLoginLastError: nil,
+        discoveredProviders: []
+    )
+    let confirmSheetBody = extractBody09("private func presentClaudeDirectUsageConfirmation()")
+    check("Claude 선택지: usageCommand 공급 시 일반 숨김 토글·편집 잠금 시 행 유지/비활성·별도 하단 체크박스 제거 및 시트 연결",
+          snapCmdHidden.providerRows.first == SettingsProviderRow(id: "claude", label: "Claude (비공식)", isVisible: false)
+          && snapCmdVisible.providerRows.first == SettingsProviderRow(id: "claude", label: "Claude (비공식)", isVisible: true)
+          && cmdToggleOn == .setProviderHidden(id: "claude", shouldHide: false)
+          && !brokenFreshSnap.isConfigEditable
+          && brokenFreshSnap.providerRows == [SettingsProviderRow(id: "claude", label: "Claude (비공식)", isVisible: false)]
+          && !mainSrc.contains("claudeDirectUsageCheck")
+          && !mainSrc.contains("Claude 사용량 직접 조회(비공식)")
+          && pCheckBody.contains("resolveSettingsProviderToggle(")
+          && pCheckBody.contains("presentClaudeDirectUsageConfirmation()")
+          && pCheckBody.contains("delegate?.setClaudeDirectUsage(")
+          && confirmSheetBody.contains("alert.beginSheetModal(for: window)")
+          && confirmSheetBody.contains("ClaudeDirectUsageUI.warningMessage")
+          && ClaudeDirectUsageUI.confirmButtonTitle == "켜기"
+          && ClaudeDirectUsageUI.cancelButtonTitle == "취소")
 } catch {
     check("0.9 위젯 검사 블록", false)
 }

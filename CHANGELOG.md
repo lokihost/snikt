@@ -4,7 +4,7 @@ Versions follow `dock/VERSION`. Dates are the commit dates; no versions have bee
 
 ## Unreleased
 
-- The direct Claude usage lookup is now **off by default**. Turn it on in the settings window or with `claudeDirectUsageEnabled`.
+- The direct Claude usage lookup is now **off by default**. Select **Claude (비공식)** in the settings window's agent list and confirm the warning to turn it on, or set `claudeDirectUsageEnabled`.
 - The bundle ID changed from `lab.docklab` to `io.github.lokihost.snikt`, and the executable from `DockLab` to `Snikt`. macOS treats this as a new app, so permissions such as Accessibility must be granted again and start at login may need to be turned on again.
 - On first launch, settings are copied from the old `lab.docklab` defaults domain and `~/Library/Application Support/DockLab` to the new locations. The old ones are left in place.
 - Environment variables were renamed from `DOCKLAB_*` to `SNIKT_*`.

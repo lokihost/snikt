@@ -205,7 +205,7 @@ When `usageCommand` is empty (the default), Snikt checks the remaining quota of 
 | Grok (`grok`) | On | Whether `~/.grok/auth.json` exists (contents are not read) | `grok usage --json` | None (`grok` makes its own requests) |
 
 > [!WARNING]
-> **The direct Claude lookup is unofficial.** It sends this Mac's Claude sign-in token to an address that Anthropic does not document, and it may be blocked or change at any time. Turn it on with **Claude 사용량 직접 조회(비공식)** in the settings window or with `claudeDirectUsageEnabled`. While it is off, Snikt does not read the credentials file or the keychain item and sends no request; Claude appears only if your `usageCommand` reports it.
+> **The direct Claude lookup is unofficial.** It sends this Mac's Claude sign-in token to an address that Anthropic does not document, and it may be blocked or change at any time. Select **Claude (비공식)** in the settings window's agent list and confirm the warning to turn it on, or set `claudeDirectUsageEnabled`. While it is off, Snikt does not read the credentials file or the keychain item and sends no request; Claude appears on the bar only if your `usageCommand` reports it.
 >
 > When it is on, the token is sent only to the address above, and neither the token nor the response body is written to files, logs or the screen. macOS may ask once for keychain access. If you deny it, Snikt does not ask again until you choose **사용량 지금 갱신** (Refresh usage now).
 

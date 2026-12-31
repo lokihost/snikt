@@ -207,7 +207,7 @@ dock/restore-dock.sh
 | Grok (`grok`) | 켜짐 | `~/.grok/auth.json` 이 있는지(내용은 읽지 않음) | `grok usage --json` | 없음(`grok` 이 직접 통신) |
 
 > [!WARNING]
-> **Claude 직접 조회는 비공식입니다.** Anthropic 문서에 없는 주소에 이 Mac 의 Claude 로그인 토큰으로 요청하며, 언제든 막히거나 바뀔 수 있습니다. 설정 창의 **Claude 사용량 직접 조회(비공식)** 또는 `claudeDirectUsageEnabled` 로 켭니다. 꺼져 있으면 자격 증명 파일과 키체인을 읽지 않고 요청도 보내지 않으며, Claude 는 `usageCommand` 결과에 있을 때만 나옵니다.
+> **Claude 직접 조회는 비공식입니다.** Anthropic 문서에 없는 주소에 이 Mac 의 Claude 로그인 토큰으로 요청하며, 언제든 막히거나 바뀔 수 있습니다. 설정 창 에이전트 목록에서 **Claude (비공식)** 을 고르고 경고를 확인한 뒤 켜거나 `claudeDirectUsageEnabled` 로 켭니다. 꺼져 있으면 자격 증명 파일과 키체인을 읽지 않고 요청도 보내지 않으며, Claude 는 `usageCommand` 결과에 있을 때만 막대에 나옵니다.
 >
 > 켜면 토큰은 위 주소로만 보내고, 토큰과 응답 본문을 파일·로그·화면에 남기지 않습니다. 처음 한 번 키체인 접근 허용 창이 뜰 수 있습니다. 거부하면 **사용량 지금 갱신**을 누르기 전까지 다시 묻지 않습니다.
 

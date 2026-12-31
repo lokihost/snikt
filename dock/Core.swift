@@ -5088,24 +5088,89 @@ func formatClockWidget(
 
 // MARK: 설정 창 상태 스냅샷 (우클릭 메뉴와 표시·안전 조건 일치)
 
+enum ClaudeDirectUsageUI {
+    static let providerID = "claude"
+    static let unofficialSuffix = "(비공식)"
+    static let defaultRowLabel = "Claude (비공식)"
+    static let alertTitle = "Claude 사용량 직접 조회(비공식)를 켜시겠습니까?"
+    static let warningMessage = "Anthropic 문서에 없는 주소에 이 Mac 의 Claude 로그인 토큰으로 요청합니다. 언제든 막히거나 바뀔 수 있습니다."
+    static let confirmButtonTitle = "켜기"
+    static let cancelButtonTitle = "취소"
+
+    static func rowLabel(base: String = "Claude") -> String {
+        base.hasSuffix(unofficialSuffix) ? base : "\(base) \(unofficialSuffix)"
+    }
+}
+
 struct SettingsProviderRow: Equatable, Sendable {
     let id: String
     let label: String
     let isVisible: Bool
 }
 
-/// 발견된 공급자와 hiddenProviders 에만 적힌 공급자를 합쳐 설정 창의 공급자 토글 행을 만든다.
-func settingsProviderRows(discovered: [Provider], hidden: [String]) -> [SettingsProviderRow] {
+enum SettingsProviderToggleAction: Equatable, Sendable {
+    case setProviderHidden(id: String, shouldHide: Bool)
+    case confirmEnableClaudeDirectUsage
+    case setClaudeDirectUsage(Bool)
+}
+
+/// 발견된 공급자와 hiddenProviders 에만 적힌 공급자를 합치고 Claude 행을 항상 포함해 설정 창의 공급자 토글 행을 만든다.
+func settingsProviderRows(
+    discovered: [Provider],
+    hidden: [String],
+    usageCommand: [String] = [],
+    claudeDirectUsageEnabled: Bool = false
+) -> [SettingsProviderRow] {
     let hiddenSet = Set(hidden)
+    let hasClaudeInDiscovered = discovered.contains { $0.provider == ClaudeDirectUsageUI.providerID }
+    let claudeFromUsageCommand = !usageCommand.isEmpty && hasClaudeInDiscovered
     var seen: Set<String> = []
     var rows: [SettingsProviderRow] = []
+    if !hasClaudeInDiscovered {
+        seen.insert(ClaudeDirectUsageUI.providerID)
+        rows.append(SettingsProviderRow(
+            id: ClaudeDirectUsageUI.providerID,
+            label: ClaudeDirectUsageUI.defaultRowLabel,
+            isVisible: claudeDirectUsageEnabled
+        ))
+    }
     for p in discovered where seen.insert(p.provider).inserted {
-        rows.append(SettingsProviderRow(id: p.provider, label: p.label, isVisible: !hiddenSet.contains(p.provider)))
+        if p.provider == ClaudeDirectUsageUI.providerID {
+            let visible = claudeFromUsageCommand ? !hiddenSet.contains(p.provider) : claudeDirectUsageEnabled
+            rows.append(SettingsProviderRow(
+                id: p.provider,
+                label: ClaudeDirectUsageUI.rowLabel(base: p.label),
+                isVisible: visible
+            ))
+        } else {
+            rows.append(SettingsProviderRow(id: p.provider, label: p.label, isVisible: !hiddenSet.contains(p.provider)))
+        }
     }
     for rawID in hidden where seen.insert(rawID).inserted {
         rows.append(SettingsProviderRow(id: rawID, label: rawID, isVisible: false))
     }
     return rows
+}
+
+func resolveSettingsProviderToggle(
+    id: String,
+    isChecked: Bool,
+    usageCommand: [String],
+    discoveredProviders: [Provider]
+) -> SettingsProviderToggleAction {
+    let claudeFromUsageCommand = !usageCommand.isEmpty
+        && discoveredProviders.contains { $0.provider == ClaudeDirectUsageUI.providerID }
+    if id == ClaudeDirectUsageUI.providerID && !claudeFromUsageCommand {
+        return isChecked ? .confirmEnableClaudeDirectUsage : .setClaudeDirectUsage(false)
+    }
+    return .setProviderHidden(id: id, shouldHide: !isChecked)
+}
+
+@discardableResult
+func applyClaudeDirectUsageConfirmation(confirmed: Bool, onConfirm: () throws -> Void) rethrows -> Bool {
+    guard confirmed else { return false }
+    try onConfirm()
+    return true
 }
 
 struct SettingsWindowSnapshot: Equatable, Sendable {
@@ -5180,7 +5245,12 @@ func buildSettingsWindowSnapshot(
         widgets: normalizeWidgetItems(config.widgets),
         widgetsPerSet: config.widgetsPerSet,
         stacks: config.stacks,
-        providerRows: settingsProviderRows(discovered: discoveredProviders, hidden: config.hiddenProviders),
+        providerRows: settingsProviderRows(
+            discovered: discoveredProviders,
+            hidden: config.hiddenProviders,
+            usageCommand: config.usageCommand,
+            claudeDirectUsageEnabled: config.claudeDirectUsageEnabled
+        ),
         claudeDirectUsageEnabled: config.claudeDirectUsageEnabled
     )
 }
