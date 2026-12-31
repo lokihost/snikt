@@ -16,8 +16,15 @@ Snikt 의 막대는 사이를 띄운 Liquid Glass(`NSGlassEffectContainerView` �
 
 기본값에서는 원래 Dock 을 건드리지 않습니다. 원하면 [대체 모드](#원래-dock-대체와-복구)를 켜서 원래 Dock 자리에 놓을 수 있습니다.
 
-<!-- 스크린샷 자리: assets/screenshots/bar.png, assets/screenshots/settings.png -->
-> _스크린샷 준비 중_
+<div align="center">
+
+<img src="assets/screenshots/bar.png" width="100%" alt="고정 앱·AI 사용량·배터리·시계 위젯이 있는 Snikt 막대">
+
+<img src="assets/screenshots/settings.png" width="520" alt="Snikt 설정 창">
+
+<sub>시연 구성이며 사용량 값은 예시입니다.</sub>
+
+</div>
 
 > [!IMPORTANT]
 > 원래 Dock 을 숨긴 뒤 되돌리고 싶으면 리포 루트에서 `dock/restore-dock.sh` 를 실행하세요. 자세한 내용은 [원래 Dock 대체와 복구](#원래-dock-대체와-복구)에 있습니다.

@@ -16,8 +16,15 @@ Snikt draws a bar made of several separate Liquid Glass blocks (`NSGlassEffectCo
 
 By default Snikt leaves the system Dock alone. Turn on [replacement mode](#replacing-and-restoring-the-system-dock) if you want it to take the Dock's place.
 
-<!-- Screenshots go here: assets/screenshots/bar.png, assets/screenshots/settings.png -->
-> _Screenshots coming soon._
+<div align="center">
+
+<img src="assets/screenshots/bar.png" width="100%" alt="Snikt bar with pinned apps, AI usage, battery and clock widgets">
+
+<img src="assets/screenshots/settings.png" width="520" alt="Snikt settings window">
+
+<sub>Demo setup with sample usage values.</sub>
+
+</div>
 
 > [!IMPORTANT]
 > If you hid the system Dock and want it back, run `dock/restore-dock.sh` from the repository root. See [Replacing and restoring the system Dock](#replacing-and-restoring-the-system-dock).
