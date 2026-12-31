@@ -1,179 +1,218 @@
+**English** | [한국어](README.ko.md)
+
 <div align="center">
 
-<img src="assets/icons/snikt.png" width="128" height="128" alt="Snikt 앱 아이콘">
+<img src="assets/icons/snikt.png" width="128" height="128" alt="Snikt app icon">
 
 # Snikt
 
-**화면 가장자리에 뜨는 Liquid Glass 앱 막대 — macOS Dock 대체 앱**
+**A Liquid Glass app bar for the edge of your screen — a macOS Dock replacement**
 
-macOS 26 이상 · Apple 실리콘 · 버전 0.11.1
+macOS 26 or later · Apple silicon · version 0.11.1
 
 </div>
 
-Snikt 의 막대는 사이를 띄운 Liquid Glass(`NSGlassEffectContainerView` · `NSGlassEffectView`) 블록 여러 개로 나뉩니다. 앱 블록 옆에 AI 서비스의 남은 사용량과 위젯을 둘 수 있습니다. 막대는 시스템의 라이트·다크 설정과 상관없이 어두운 유리와 밝은 글자로 그립니다.
+Snikt draws a bar made of several separate Liquid Glass blocks (`NSGlassEffectContainerView` · `NSGlassEffectView`). Next to your apps you can show the remaining quota of your AI tools and a few widgets. The bar always uses dark glass with light text, whatever the system appearance is.
 
-기본값에서는 원래 Dock 을 건드리지 않습니다. 원하면 [대체 모드](#원래-dock-대체와-복구)를 켜서 원래 Dock 자리에 놓을 수 있습니다.
+By default Snikt leaves the system Dock alone. Turn on [replacement mode](#replacing-and-restoring-the-system-dock) if you want it to take the Dock's place.
+
+<!-- Screenshots go here: assets/screenshots/bar.png, assets/screenshots/settings.png -->
+> _Screenshots coming soon._
 
 > [!IMPORTANT]
-> 원래 Dock 을 숨긴 뒤 되돌리고 싶으면 리포 루트에서 `dock/restore-dock.sh` 를 실행하세요. 자세한 내용은 [원래 Dock 대체와 복구](#원래-dock-대체와-복구)에 있습니다.
+> If you hid the system Dock and want it back, run `dock/restore-dock.sh` from the repository root. See [Replacing and restoring the system Dock](#replacing-and-restoring-the-system-dock).
 
-## 목차
+## Contents
 
-- [설치와 실행](#설치와-실행)
-- [원래 Dock 대체와 복구](#원래-dock-대체와-복구)
-- [기능](#기능)
-  - [막대와 배치](#막대와-배치)
-  - [앱 실행과 편집](#앱-실행과-편집)
-  - [앱 서랍](#앱-서랍)
-  - [폴더 스택](#폴더-스택)
-  - [위젯](#위젯)
-  - [AI 사용량](#ai-사용량)
-  - [자동 가리기](#자동-가리기)
-  - [설정 창과 메뉴](#설정-창과-메뉴)
-- [필요 권한](#필요-권한)
-- [설정 키](#설정-키)
-- [알려진 한계](#알려진-한계)
-- [빌드와 시험](#빌드와-시험)
+- [Requirements](#requirements)
+- [Build](#build)
+- [Install](#install)
+- [Replacing and restoring the system Dock](#replacing-and-restoring-the-system-dock)
+- [Features](#features)
+- [AI usage lookups](#ai-usage-lookups)
+- [Permissions](#permissions)
+- [Settings](#settings)
+- [Known limitations](#known-limitations)
+- [Uninstall](#uninstall)
+- [Contributing, security, changelog](#contributing-security-changelog)
+- [License](#license)
 
-## 설치와 실행
+## Requirements
 
-macOS 26 이상 · Apple 실리콘이 필요합니다. Xcode 없이 명령줄 도구(`swiftc`)만 있으면 빌드할 수 있습니다.
+- macOS 26 or later on Apple silicon
+- Xcode 26 or later, or the matching command line tools with the macOS 26 SDK (`xcode-select --install`). The build only needs `swiftc`, not the Xcode app.
+- The app's interface is in Korean only. This README gives the Korean label next to each menu item you need.
 
-빌드해서 바로 써 보려면 리포 루트에서 실행합니다.
+## Build
+
+Run from the repository root.
 
 ```sh
-dock/build.sh            # dock/Snikt.app 을 만든다
+dock/build.sh            # creates dock/Snikt.app
 open -g dock/Snikt.app
 ```
 
-`/Applications/Snikt.app` 으로 설치하거나 교체하려면 리포 루트에서 실행합니다.
+- The app is signed ad hoc by default. To sign with a certificate, set `SNIKT_SIGN_ID` to its name. List your certificates with `security find-identity -v -p codesigning`.
+- macOS may treat every ad-hoc build as a different app, so permissions such as Accessibility can be lost after a rebuild. Signing with the same certificate each time keeps them.
+
+## Install
+
+With a code signing certificate (a self-signed one made with Keychain Access's Certificate Assistant is fine), run from the repository root:
 
 ```sh
-./install.sh
-open -g /Applications/Snikt.app    # 처음 설치했을 때
+SNIKT_SIGN_ID="Certificate Name" ./install.sh
+open -g /Applications/Snikt.app    # first install only
 ```
 
-- **서명 인증서가 필요합니다.** `build.sh` 는 기본으로 `Baton Local Signing` 이라는 이름의 코드 서명 인증서를 찾고, 없으면 ad-hoc 으로 서명합니다. `install.sh` 는 ad-hoc 서명 앱의 설치를 거절합니다. 다른 인증서를 쓰려면 `SIGN_ID="인증서 이름" ./install.sh` 처럼 지정하세요.
-- 기존 `/Applications/Snikt.app` 이나 옛 이름의 `/Applications/DockLab.app` 이 있으면 `~/.baton/backup/apps`(`BACKUP_DIR` 로 변경 가능)에 zip 으로 백업한 뒤 교체합니다. 실행 중이었다면 끄고 새 앱을 다시 켭니다.
-- Dock 이나 메뉴 막대에는 Snikt 아이콘이 없습니다. 설정과 종료는 막대를 **오른쪽 클릭**해서 합니다.
-- `/Applications` 설치본은 기본적으로 로그인할 때 자동 시작하도록 등록합니다(`startAtLogin`).
+Without a certificate, copy the built app yourself. If you already have Snikt installed, quit it and delete the old app first.
 
-## 원래 Dock 대체와 복구
+```sh
+dock/build.sh
+ditto dock/Snikt.app /Applications/Snikt.app
+open -g /Applications/Snikt.app
+```
 
-### 복구 방법
+- `install.sh` refuses to install an ad-hoc signed app, because that would drop permissions you already granted.
+- `install.sh` saves the existing `/Applications/Snikt.app` as a zip in `~/Library/Application Support/Snikt/backup/apps` (change it with `BACKUP_DIR`) before replacing it. If Snikt was running, it is quit and the new version is started.
+- Snikt has no icon in the Dock or the menu bar. **Right-click the bar** for settings and to quit.
+- A copy in `/Applications` registers itself to start at login by default (`startAtLogin`).
 
-가장 쉬운 방법은 막대를 오른쪽 클릭해 **원래 Dock 숨기기**를 끄는 것입니다. 앱을 쓸 수 없는 상태라면 리포 루트에서 복구 스크립트를 실행합니다.
+## Replacing and restoring the system Dock
+
+### Restoring
+
+The easiest way is to right-click the bar and turn off **원래 Dock 숨기기** (Hide the system Dock). If you cannot use the app, run the restore script from the repository root:
 
 ```sh
 dock/restore-dock.sh
 ```
 
-스크립트는 저장해 둔 원래 값으로 되돌리고 `killall Dock` 으로 적용한 뒤 복구 파일을 지웁니다. 복구 파일이 없으면 아무것도 바꾸지 않고 알려 줍니다. `replaceSystemDock` 이 `true` 인 채로 Snikt 를 다시 켜면 원래 Dock 은 다시 숨겨집니다.
+The script puts back the saved original values, applies them with `killall Dock`, and deletes the restore file. If there is no restore file it changes nothing and says so. If you start Snikt again while `replaceSystemDock` is `true`, the system Dock is hidden again.
 
-### 대체 모드가 하는 일
+### What replacement mode does
 
-막대를 오른쪽 클릭해 **원래 Dock 숨기기**를 켜거나, `config.json` 에 `"replaceSystemDock": true` 를 넣고 **설정 다시 읽기**를 고르면 켜집니다.
+Turn it on by right-clicking the bar and choosing **원래 Dock 숨기기**, or by adding `"replaceSystemDock": true` to `config.json` and choosing **설정 다시 읽기** (Reload settings).
 
-1. 현재 `com.apple.dock` 의 `autohide`, `autohide-delay` 값(없던 키는 `null`)을 `~/Library/Application Support/DockLab/dock-restore.json` 에 먼저 저장합니다. 저장 파일이 이미 있으면 덮어쓰지 않습니다.
-2. `autohide=true`, `autohide-delay=1000` 으로 쓰고 `killall Dock` 으로 적용합니다.
-3. Snikt 막대가 화면 가장자리 끝까지 사용해 배치됩니다.
+1. Snikt saves the current `autohide` and `autohide-delay` values of `com.apple.dock` (`null` for missing keys) to `~/Library/Application Support/Snikt/dock-restore.json`. An existing file is not overwritten.
+2. It writes `autohide=true` and `autohide-delay=1000`, then applies them with `killall Dock`.
+3. The bar is placed right up to the edge of the screen.
 
-원래 Dock 은 아래 경우에 자동으로 복구됩니다(원래 없던 키는 삭제).
+The system Dock is restored automatically (keys that did not exist are deleted) when:
 
-- **원래 Dock 숨기기**를 끌 때
-- Snikt 를 정상 종료하거나 `SIGTERM`·`SIGINT` 로 종료할 때
-- 비정상 종료 뒤 `replaceSystemDock` 이 꺼져 있거나 설정 파일이 깨진 상태로 Snikt 를 다시 켤 때
+- you turn off **원래 Dock 숨기기**
+- Snikt quits normally or receives `SIGTERM` or `SIGINT`
+- Snikt starts after a crash with `replaceSystemDock` off or with a broken settings file
 
-앱이 떠 있는 동안 **설정 다시 읽기**에서 설정 파일 오류가 나면 직전의 올바른 설정과 대체 상태를 그대로 유지하고 오류만 알립니다.
+If reloading finds an error in the settings file while the app is running, Snikt keeps the last valid settings and Dock state and only reports the error.
 
-## 기능
+## Features
 
-### 막대와 배치
+### Bar and layout
 
-- 위치는 **아래쪽·위쪽·왼쪽·오른쪽** 중에서 고릅니다.
-- 아이콘 크기(32~96), 유리 판 투명도(0~80%), 마우스를 올릴 때 확대를 조절합니다. 앱이 많아 막대가 넘치면 아이콘을 24pt 까지 줄입니다.
-- 블록 종류는 고정 앱(`apps`), 고정하지 않은 실행 중 앱(`running`), AI 사용량(`usage`)입니다.
-- 종료한 비고정 최근 앱(최대 3개), 최소화한 창(손쉬운 사용 권한 필요), 폴더 스택은 별도 유리 판으로 구분합니다.
-- 아이콘에 마우스를 올리면 막대 안쪽 방향으로 유리 이름 풍선이 뜹니다.
-- 실행 중 앱 아이콘 아래에는 **CPU·메모리 사용률**을 표시합니다. CPU 는 기기 전체 코어 대비 %, 메모리는 물리 메모리 대비 실제 사용량(`phys_footprint`) %입니다. 50% 이상은 주황, 80% 이상은 빨강입니다.
-  - 표시 모양은 한 줄 숫자(`number`, 기본) · 미니 게이지(`gauge`, 정확한 %는 이름 풍선) · 게이지 + 호버 숫자(`hybrid`) 중에서 고릅니다.
-  - 합산에는 번들 내 도우미, WebKit·열기/저장 창·훑어보기 같은 시스템 도우미, 그 앱이 띄운 프로세스(터미널에서 실행한 명령 포함)도 들어갑니다.
+- Place the bar at the **bottom, top, left or right**.
+- Adjust icon size (32–96), glass transparency (0–80%) and magnification on hover. If the bar runs out of room, icons shrink down to 24 pt.
+- Block types are pinned apps (`apps`), running apps that are not pinned (`running`) and AI usage (`usage`).
+- Recently quit unpinned apps (up to 3), minimized windows (needs Accessibility) and folder stacks each get their own glass plate.
+- Hovering over an icon shows its name in a glass balloon.
+- Running apps show their **CPU and memory use** under the icon. CPU is a percentage of all cores; memory is actual use (`phys_footprint`) as a percentage of physical memory. Values turn orange at 50% and red at 80%.
+  - Choose between one line of numbers (`number`, default), a mini gauge (`gauge`, exact values in the name balloon) and a gauge with numbers on hover (`hybrid`).
+  - Totals include helpers inside the app bundle, system helpers such as WebKit, open/save panels and Quick Look, and processes the app started, including commands run in a terminal.
 
-### 앱 실행과 편집
+### Launching and arranging apps
 
-기본 Dock 처럼 막대에서 바로 고정 앱을 편집합니다. 변경은 `config.json` 에 즉시 저장되고 다른 설정 키는 유지됩니다. 설정 파일이 깨져 있으면 덮어쓰지 않습니다.
+You edit pinned apps directly on the bar, as in the system Dock. Changes are saved to `config.json` at once and other keys are kept. A broken settings file is never overwritten.
 
-| 하고 싶은 일 | 방법 |
+| To do this | Do this |
 |---|---|
-| 순서 바꾸기 | 고정 앱 아이콘을 끌어 옮깁니다. 앱 서랍은 맨 앞, 휴지통은 맨 끝에 고정됩니다. |
-| 고정 추가 | `running` 블록의 아이콘이나 Finder 의 `.app` 을 앱 블록으로 끌어다 놓습니다. |
-| 고정 해제 | 아이콘을 막대 반대쪽으로 60pt 이상 끌어내 놓습니다("삭제" 표시). 막대 근처에서 놓으면 취소됩니다. |
-| 폴더 만들기 | 아이콘을 다른 아이콘의 **가운데 50%** 위에 놓거나 **옵션 ▸ 새 폴더에 넣기**를 고릅니다. |
-| 폴더에서 빼기 | 펼친 판 밖으로 끌어내거나 **옵션 ▸ 폴더에서 빼기**를 고릅니다. |
-| 앱으로 파일 열기 | 파일·폴더를 앱 아이콘에 끌어다 놓습니다. |
-| 휴지통 | 끌어다 놓으면 휴지통으로 옮깁니다. 오른쪽 클릭하면 **열기**와 확인 창이 붙은 **휴지통 비우기…**가 나옵니다. |
+| Reorder | Drag a pinned icon. The app drawer stays first and the Trash stays last. |
+| Pin an app | Drag an icon from the `running` block, or an `.app` from Finder, onto the app block. |
+| Unpin an app | Drag the icon at least 60 pt away from the bar and drop it. Dropping it near the bar cancels. |
+| Make a folder | Drop an icon on the **middle 50%** of another icon, or choose **옵션 ▸ 새 폴더에 넣기** (Options ▸ Put in new folder). |
+| Take an app out of a folder | Drag it out of the open folder, or choose **옵션 ▸ 폴더에서 빼기** (Options ▸ Remove from folder). |
+| Open a file with an app | Drop files or folders on the app's icon. |
+| Trash | Drop items on it to move them to the Trash. Right-click to open it or to empty it (asks first). |
 
-- **폴더**: 타일은 설치된 앱 4개를 2×2 로 보여 주고, 누르면 5열 유리 판이 펼쳐집니다(화면 높이의 60%를 넘으면 스크롤). 펼친 판의 이름을 눌러 바꿀 수 있습니다. 앱이 1개 남으면 폴더가 풀리고 0개면 사라집니다. Finder 는 폴더에 넣거나 고정 해제할 수 없습니다.
-- **실행 튐**: 꺼져 있던 앱을 실행하면 실행이 끝날 때까지(최소 1회, 최대 8초) 아이콘이 튑니다. "동작 줄이기" 설정 시에는 생략합니다.
-- **오른쪽 클릭 메뉴**: 실행 중인 앱은 열린 창 목록(손쉬운 사용 권한 필요), **모든 윈도우 보기**, **가리기/보기**(`⌥` 기타 가리기), **종료**(`⌥` 강제 종료, Finder 제외)가 나오고, 꺼진 앱은 **열기**가 나옵니다. **옵션**에는 **Dock 에 유지**, **로그인 시 열기**, **Finder 에서 보기**, 폴더 항목이 있습니다.
-- **보조키 클릭**: `⌘` 클릭은 Finder 에서 보기, `⌥` 클릭은 활성 앱 가리기(다른 앱이면 전환 후 이전 앱 가리기), `⌥⌘` 클릭은 전환 후 기타 앱 가리기입니다.
+- **Folders**: the tile shows four installed apps in a 2×2 grid. Click it to open a five-column glass panel, which scrolls once it is taller than 60% of the screen. Click the name in the panel to rename the folder. A folder with one app left is dissolved, and an empty one disappears. Finder cannot be unpinned or put in a folder.
+- **Launch bounce**: an icon bounces until its app has started (at least once, at most 8 seconds). It does not bounce when Reduce Motion is on.
+- **Right-click menu**: running apps offer their window list (needs Accessibility), show all windows, hide/show (`⌥` hides others) and quit (`⌥` force quits, except Finder). Apps that are not running offer open. The **옵션** (Options) submenu has keep in Dock, open at login, show in Finder and the folder commands.
+- **Modifier clicks**: `⌘`-click shows the app in Finder. `⌥`-click hides the active app, or switches to another app and hides the previous one. `⌥⌘`-click switches and hides all other apps.
 
-앱의 번들 ID 는 `mdls -name kMDItemCFBundleIdentifier /Applications/앱이름.app` 으로 볼 수 있습니다.
+To find an app's bundle ID, run `mdls -name kMDItemCFBundleIdentifier /Applications/AppName.app`.
 
-### 앱 서랍
+### App drawer
 
-고정 앱 판의 첫 칸에 있는 **앱 서랍** 버튼을 누르면 전체 화면 격자가 열립니다.
+The first slot of the pinned apps opens a full-screen grid of your apps.
 
-- **수집 대상**: `/Applications`, `/System/Applications`, `~/Applications` 와 그 바로 아래 하위 폴더의 `.app`. 같은 번들 ID 는 한 번만 표시합니다.
-- **화면**: 유리 흐림 배경 위에 기본 7열 × 5행(작은 화면에서는 자동 축소)과 쪽 점이 나타납니다.
-- **검색**: 열자마자 이름 일부를 입력하면 됩니다. `Return` 은 첫 결과를 실행합니다.
-- **쪽 넘기기**: 두 손가락 스크롤, 마우스 휠, 빈 곳 끌기, 좌우 화살표 키, 쪽 점 클릭.
-- **닫기**: `Esc`, 빈 곳 클릭, 앱 실행, **앱 서랍** 버튼 다시 누르기.
-- **정리**: 아이콘을 끌어 순서를 바꾸거나(화면 좌우 끝에 대면 쪽 이동) 다른 아이콘 위에 놓아 폴더를 만듭니다. 오른쪽 클릭 **Dock 에 추가**로 막대에 고정합니다. 앱 파일은 삭제하지 않습니다.
-- **저장**: 배치는 `~/Library/Application Support/DockLab/drawer.json` 에 따로 저장합니다. 새로 설치한 앱은 끝에 붙고, 깨진 파일은 덮어쓰지 않습니다.
+- **Sources**: `.app` files in `/Applications`, `/System/Applications`, `~/Applications` and their direct subfolders. Each bundle ID appears once.
+- **Layout**: 7 columns × 5 rows over blurred glass (fewer on small screens), with page dots.
+- **Search**: start typing part of a name. `Return` opens the first result.
+- **Change page**: two-finger scroll, mouse wheel, dragging an empty area, the left and right arrow keys, or the page dots.
+- **Close**: `Esc`, click an empty area, open an app, or click the drawer button again.
+- **Organize**: drag icons to reorder them (hold one at the left or right edge to change page) or drop one on another to make a folder. Right-click and choose **Dock 에 추가** (Add to Dock) to pin an app. App files are never deleted.
+- **Storage**: the layout is saved separately in `~/Library/Application Support/Snikt/drawer.json`. Newly installed apps are added at the end, and a broken file is not overwritten.
 
-### 폴더 스택
+### Folder stacks
 
-막대 빈 곳을 오른쪽 클릭해 **폴더 스택 추가 (다운로드 등)…**를 고르거나 설정 창에서 추가합니다.
+Right-click an empty part of the bar and choose **폴더 스택 추가 (다운로드 등)…** (Add folder stack), or add one in the settings window.
 
-- 정렬 기준(이름·수정일·추가일·종류)과 보기 방식(격자·목록)을 고를 수 있습니다. 펼친 창에는 최대 40개가 나옵니다.
-- `~/Downloads` 스택은 다운로드 중에 가는 진행 막대를 보여 주고, 완료되면 아이콘이 한 번 튑니다("동작 줄이기" 시 생략). 읽기 권한이 없으면 조용히 끕니다.
+- Sort by name, date modified, date added or kind, and view as a grid or a list. An open stack shows up to 40 items.
+- A `~/Downloads` stack shows a thin progress bar while something is downloading and bounces once when it finishes (not with Reduce Motion). If Snikt cannot read the folder, this is silently turned off.
 
-### 위젯
+### Widgets
 
-음악 · 배터리 · 다음 일정 · 시계 4종을 막대 옆 별도 유리 판에 둘 수 있습니다. 처음에는 모두 꺼져 있습니다.
+Four widgets can sit on their own glass plate next to the bar. All are off at first.
 
-| 위젯 | 내용 |
+| Widget | Shows |
 |---|---|
-| 음악 | 실행 중인 Music·Spotify 의 재생 정보와 재생 제어. 꺼진 앱은 자동 실행하지 않습니다. |
-| 배터리 | 내장 배터리와 연결 기기의 잔량 |
-| 다음 일정 | 캘린더의 다음 일정. 누르면 캘린더 앱을 엽니다. |
-| 시계 | 시각과 날짜 |
+| Music (`music`) | Playback info and controls for Music or Spotify when it is running. Snikt never launches them. |
+| Battery (`battery`) | Charge of the built-in battery and connected devices |
+| Next event (`calendar`) | Your next calendar event. Click to open Calendar. |
+| Clock (`clock`) | Time and date |
 
-남은 자리에 맞춰 작은 크기와 넓은 크기를 자동으로 고릅니다. 켜진 위젯이 `widgetsPerSet` 을 넘거나 자리가 모자라면 세트로 나누고, 끝의 점을 누르거나 스크롤해 넘깁니다. 꺼진 위젯은 타이머·감시·알림 구독을 돌리지 않습니다.
+Widgets switch between small and wide sizes to fit the space. If more are on than `widgetsPerSet` allows, or space runs out, they are split into sets; click the dots at the end or scroll to change sets. Widgets that are off run no timers, watchers or notification subscriptions.
 
-### AI 사용량
+### Auto-hide
 
-`usageCommand` 가 비어 있으면(기본값) Snikt 가 5분마다 로그인된 AI 도구의 남은 사용량을 직접 조회합니다. 설치되지 않았거나 로그인 표시가 없는 공급자는 자동으로 숨깁니다(단, `agy` 는 설치돼 있으나 로그인 표시가 없으면 로그인 안내가, Grok Build 가 아닌 다른 `grok` CLI 만 설치된 경우에는 `다른 grok CLI 가 설치됨 — Grok Build 필요` 안내가 표시됩니다).
-
-| 공급자 | 출처 |
+| Mode | Behavior |
 |---|---|
-| Claude (`claude`) | `$CLAUDE_CONFIG_DIR/.credentials.json` 또는 키체인의 OAuth 토큰으로 `api.anthropic.com` 한도 조회 |
-| Codex (`codex`) | `$CODEX_HOME/sessions/**/*.jsonl` 최근 세션의 한도(`token_count`) 기록 읽기 |
-| Gemini (`gemini`) | `agy -p /usage` 실행 |
-| Grok (`grok`) | `grok usage --json` 실행 |
+| Always visible (`never`, default) | The bar is never hidden. |
+| Smart (`smart`) | Hides only when a normal app window on the current space of the main display overlaps the bar. |
+| Always hide (`always`) | Hides when the pointer leaves and appears when it touches the screen edge. |
 
-`usageCommand` 를 설정하면 내장 조회를 끄고 해당 명령의 출력으로 덮어씁니다. 명령은 셸 없이 5분마다 실행하며 30초 안에 종료 코드 0 으로 끝나야 합니다.
+While hidden, touching the outer 2 pt of the screen edge slides the bar in over 0.25 seconds. It slides out over 0.3 seconds, 0.4 seconds after the pointer leaves. It does not hide while a menu or popover is open or during a drag.
 
-- 블록을 클릭하면 초기화 시각, 공급자별 상태 안내, 마지막 갱신 시각이 나옵니다(오늘·30일 토큰 열은 값이 있을 때만 표시합니다).
-- 블록이나 팝오버를 오른쪽 클릭하면 공급자별로 표시를 켜고 끌 수 있습니다(`hiddenProviders`). 전부 꺼도 "표시할 에이전트 없음" 안내가 남습니다.
-- 공급자 아이콘은 `icons` 에 적은 파일, 설치된 앱 아이콘(`claude`, `codex`, `gemini`), 앱에 포함된 로고(`claude`·`codex`·`gemini`·`cursor`·`grok`), 첫 글자 배지 순으로 고릅니다.
-- 값이 없으면 `—` 로 표시합니다. 갱신에 실패하면 최근 값(내장 조회는 15분 이내)을 유지하고 팝오버에 이유를 적습니다.
+### Settings window and menu
+
+- **설정…** (Settings) window: appearance and layout (size, transparency, position, auto-hide, CPU and memory display, magnification), widgets (on/off, order, number per set), folder stacks, AI usage, Accessibility, start at login, hiding the system Dock, and the settings file.
+- **Right-click menu**: size, transparency, position, auto-hide, magnification, widgets, add folder stack, start at login, hide the system Dock, settings, refresh usage now, open the settings file, reload settings, quit.
+
+## AI usage lookups
+
+When `usageCommand` is empty (the default), Snikt checks the remaining quota of the AI tools you are signed in to every 5 minutes. Providers that are not installed or have no sign-in are hidden. There are two exceptions: if `agy` is installed without a sign-in you see a sign-in hint, and if the only `grok` CLI found is not Grok Build you see a note saying Grok Build is needed.
+
+| Provider | Default | Files and keychain items read | Commands run | Addresses Snikt contacts itself |
+|---|---|---|---|---|
+| Claude (`claude`) | **Off** | OAuth token in `$CLAUDE_CONFIG_DIR/.credentials.json` (default `~/.claude`). If missing or expired, the keychain item `Claude Code-credentials` | `/usr/bin/security` (keychain) | `https://api.anthropic.com/api/oauth/usage` |
+| Codex (`codex`) | On | In `$CODEX_HOME` (default `~/.codex`): whether `auth.json` exists, and the quota (`token_count`) lines at the end of recent `sessions/**/*.jsonl` files | None | None |
+| Gemini (`gemini`) | On | Whether `~/.gemini/antigravity-cli/antigravity-oauth-token` or a keychain item named `gemini` exists (the secret is not read) | `/usr/bin/security`, `agy -p /usage` | None (`agy` makes its own requests) |
+| Grok (`grok`) | On | Whether `~/.grok/auth.json` exists (contents are not read) | `grok usage --json` | None (`grok` makes its own requests) |
+
+> [!WARNING]
+> **The direct Claude lookup is unofficial.** It sends this Mac's Claude sign-in token to an address that Anthropic does not document, and it may be blocked or change at any time. Turn it on with **Claude 사용량 직접 조회(비공식)** in the settings window or with `claudeDirectUsageEnabled`. While it is off, Snikt does not read the credentials file or the keychain item and sends no request; Claude appears only if your `usageCommand` reports it.
+>
+> When it is on, the token is sent only to the address above, and neither the token nor the response body is written to files, logs or the screen. macOS may ask once for keychain access. If you deny it, Snikt does not ask again until you choose **사용량 지금 갱신** (Refresh usage now).
+
+If you set `usageCommand`, the built-in lookups are turned off and the command's output is used instead. It runs without a shell every 5 minutes and must exit with code 0 within 30 seconds.
+
+- Click the block to see reset times, a status note per provider and the time of the last update. Token columns for today and the last 30 days appear only when there are values.
+- Right-click the block or its popover to show or hide providers (`hiddenProviders`).
+- Provider icons are chosen in this order: the file in `icons`, the icon of the installed app (`claude`, `codex`, `gemini`), the bundled logo (`claude`, `codex`, `gemini`, `cursor`, `grok`), then a letter badge.
+- Missing values are shown as `—`. If an update fails, the last values are kept (for built-in lookups, up to 15 minutes) and the popover shows the reason.
 
 <details>
-<summary><b>usageCommand 가 출력해야 하는 JSON 형식</b></summary>
+<summary><b>JSON format expected from usageCommand</b></summary>
 
-표준 출력은 아래 형식의 JSON 배열입니다.
+Standard output must be a JSON array like this:
 
 ```json
 [
@@ -197,103 +236,82 @@ dock/restore-dock.sh
 ]
 ```
 
-- `provider`, `label`, `available` 은 필수입니다. 나머지는 없거나 `null` 이어도 됩니다.
-- `leftPct` 는 남은 비율(0~100), `resetsAt` 은 초기화 시각(epoch 밀리초)입니다.
-- `session` 과 `weekly` 가 둘 다 없을 때 `billing.totalPercentUsed` 가 있으면 `100 − totalPercentUsed`(0~100 으로 자름)를 **한도**로 표시하고, 팝오버의 한도 초기화 시각은 `billing.cycleEnd`(epoch 밀리초)로 채웁니다.
-- `available` 이 `false` 인 공급자는 숨깁니다. 모르는 필드는 무시합니다.
-- 형식이 틀린 항목은 빼고 팝오버에 "읽지 못한 항목 N개"로 알립니다. 쓸 항목이 하나도 없으면 갱신 실패입니다.
+- `provider`, `label` and `available` are required. Everything else may be missing or `null`.
+- `leftPct` is the percentage left (0–100) and `resetsAt` is the reset time in epoch milliseconds.
+- If both `session` and `weekly` are missing and `billing.totalPercentUsed` is present, the quota shown is `100 − totalPercentUsed`, clamped to 0–100, and its reset time is `billing.cycleEnd` (epoch milliseconds).
+- Providers with `available` set to `false` are hidden. Unknown fields are ignored.
+- Malformed items are skipped and counted in the popover. If no item is usable, the update counts as failed.
 
 </details>
 
-### 자동 가리기
+## Permissions
 
-**막대 자동 숨김**은 세 가지 방식 중에서 고릅니다.
+Launching, quitting and pinning apps, folder stacks and the app drawer need no extra permission. What the AI usage lookups read is listed under [AI usage lookups](#ai-usage-lookups).
 
-| 방식 | 동작 |
+| Permission | Why it is needed |
 |---|---|
-| 항상 보임 (`never`, 기본) | 막대를 숨기지 않습니다. |
-| 스마트 (`smart`) | 주 화면 현재 공간의 일반 앱 창이 막대 자리와 겹칠 때만 숨깁니다. |
-| 항상 가림 (`always`) | 마우스가 벗어나면 숨기고, 화면 끝에 대면 나타납니다. |
+| Accessibility (optional) | Window lists, showing and restoring minimized windows, notification badges from the system Dock |
+| Automation: `System Events` (optional) | The open at login option for an app |
+| Automation: `Finder` (optional) | Emptying the Trash when `~/.Trash` cannot be read directly. Full Disk Access is not required. |
+| Automation: `Music`, `Spotify` (optional) | The music widget |
+| Calendars (optional) | The next event widget |
 
-숨은 상태에서 화면 가장자리 2pt 에 마우스를 대면 0.25초 동안 미끄러져 나타나고, 벗어나면 0.4초 뒤 0.3초 동안 들어갑니다. 메뉴나 팝업이 열려 있거나 끌기 중에는 숨기지 않습니다.
-
-### 설정 창과 메뉴
-
-- **설정…** 창: 모양·배치(크기, 투명도, 위치, 자동 숨김, CPU·메모리 표시, 확대), 위젯(켜기/끄기·순서·세트당 수), 폴더 스택, AI 사용량 에이전트 표시, 손쉬운 사용·로그인 시 자동 시작·원래 Dock 숨기기·설정 파일.
-- **오른쪽 클릭 메뉴**: 크기, 투명도, 위치, 막대 자동 숨김, 확대, 위젯, 폴더 스택 추가, 로그인 시 자동 시작, 원래 Dock 숨기기, 설정…, 사용량 지금 갱신, 설정 파일 열기, 설정 다시 읽기, Snikt 종료.
-
-## 필요 권한
-
-앱 실행·종료·고정 편집·폴더 스택·앱 서랍에는 추가 권한이 필요하지 않습니다.
-
-내장 AI 사용량 조회(`usageCommand` 미설정 시)는 로그인 표시가 있는 공급자에 한해 아래만 읽거나 실행합니다.
-
-- **Claude**: `~/.claude/.credentials.json` 또는 macOS 키체인(`/usr/bin/security`)에서 OAuth 토큰을 읽어 `https://api.anthropic.com/api/oauth/usage` 로만 보냅니다. 토큰과 응답 본문은 파일·로그·화면에 남기지 않습니다. 키체인을 읽을 때 처음 한 번 macOS 접근 허용 팝업이 뜰 수 있으며, 거부되면 오른쪽 클릭 **사용량 지금 갱신**을 누르기 전까지 다시 묻지 않습니다.
-- **Codex**: `~/.codex/sessions/**/*.jsonl` 최근 세션 파일 끝부분의 한도(`token_count`) 줄만 읽습니다.
-- **Gemini (agy) · Grok (Grok Build)**: 로그인 표시가 있을 때만 로컬 `agy`·`grok` CLI 를 실행합니다.
-
-| 권한 | 언제 필요한가 |
-|---|---|
-| 손쉬운 사용 (선택) | 열린 창 목록, 최소화 창 표시·복귀, 원래 Dock 의 알림 배지 |
-| 자동화 `System Events` (선택) | **옵션 ▸ 로그인 시 열기** |
-| 자동화 `Finder` (선택) | `~/.Trash` 를 직접 읽을 수 없는 환경에서 **휴지통 비우기…**. 전체 디스크 접근 권한은 요구하지 않습니다. |
-| 자동화 `Music`·`Spotify` (선택) | 음악 위젯을 켰을 때 |
-| 캘린더 (선택) | 다음 일정 위젯을 켰을 때 |
-
-- **손쉬운 사용**: 권한이 없으면 첫 실행 때 한 번만 시스템 요청 창을 띄우고, `defaults` 의 `lab.docklab` 도메인 `accessibilityPrompted` 에 기록해 되묻지 않습니다. 이후에는 설정 창의 **손쉬운 사용** 줄에 있는 **권한 허용…** 단추나 앱 아이콘 오른쪽 클릭 메뉴의 **열린 창 목록 (손쉬운 사용 권한 필요)**에서 시스템 설정을 열 수 있습니다. 권한이 없어도 나머지 기능은 동작합니다.
-- **캘린더**: 거부하면 안내만 표시합니다. ad-hoc 서명 빌드는 다시 설치할 때마다 권한이 풀릴 수 있습니다.
-- **배터리·시계 위젯**은 추가 권한이 필요하지 않습니다.
-- **원래 Dock**: 기본 모드에서는 원래 Dock 의 위치·크기·자동 숨김 값을 읽기만 합니다.
+- **Accessibility**: Snikt asks once, on first launch, and records that in `accessibilityPrompted` in the `io.github.lokihost.snikt` defaults domain. Later you can open System Settings with **권한 허용…** (Allow) on the **손쉬운 사용** (Accessibility) row of the settings window. Everything else works without it.
+- **Calendars**: if you deny access, the widget only shows a note. Ad-hoc signed builds may lose the permission each time you reinstall.
+- The **battery and clock widgets** need no extra permission.
+- **System Dock**: outside replacement mode, Snikt only reads the Dock's position, size and auto-hide values.
 
 > [!WARNING]
-> `usageCommand` 에 적은 명령은 사용자 권한으로 그대로 실행됩니다. 믿을 수 있는 명령만 적으세요.
+> The command in `usageCommand` runs with your user account's permissions. Only use commands you trust.
 
-## 설정 키
+## Settings
 
-설정 파일은 `~/Library/Application Support/DockLab/config.json` 입니다. 없으면 첫 실행 때 기본값으로 만듭니다. 파일을 직접 고친 뒤에는 **설정 다시 읽기**를 고르세요. 파일이 깨져 있으면 덮어쓰지 않고 설정 편집을 잠급니다.
+Settings are stored in `~/Library/Application Support/Snikt/config.json`, which is created with default values on first launch. After editing it by hand, choose **설정 다시 읽기** (Reload settings). If the file is broken, Snikt does not overwrite it and locks editing.
 
-| 키 | 기본값 | 뜻 |
+| Key | Default | Meaning |
 |---|---|---|
-| `blocks` | `apps`(Finder·Safari·시스템 설정), `running`, `usage` | 순서대로 놓을 블록(가로는 왼쪽→오른쪽, 세로는 위→아래) |
-| `usageCommand` | `[]` | 비어 있으면 내장 조회를 사용합니다. 설정하면 내장 조회 대신 이 명령의 JSON 출력을 사용합니다(첫 값은 절대경로, 나머지는 인자) |
-| `icons` | `{}` | 공급자(`provider` 값)별 아이콘 파일 |
-| `replaceSystemDock` | `false` | 원래 Dock 을 숨기고 그 자리를 사용 |
-| `startAtLogin` | `true` | 로그인할 때 자동 시작. `/Applications` 설치본에서만 적용하며, 시스템 설정에서 끈 항목은 다시 켜지 않습니다. |
-| `hiddenProviders` | `[]` | 사용량에서 숨길 공급자 목록 |
-| `appearance` | 아래 표 | 막대 모양과 동작 |
-| `stacks` | `[]` | 폴더 스택 목록: `path`, `sortBy`(`name`·`dateModified`·`dateAdded`·`kind`), `viewMode`(`grid`·`list`) |
-| `widgets` | 4종 모두 꺼짐 | 위젯(`music`·`battery`·`calendar`·`clock`)의 켜짐 여부와 순서 |
-| `widgetsPerSet` | `"2"` | 한 세트의 최대 위젯 수: `"auto"`(자리가 모자랄 때만 분할)·`"1"`·`"2"`·`"3"` |
+| `blocks` | `apps` (Finder, Safari, System Settings), `running`, `usage` | Blocks in order, left to right or top to bottom |
+| `usageCommand` | `[]` | Empty: use the built-in lookups. Otherwise use this command's JSON output. The first value is an absolute path and the rest are arguments. |
+| `claudeDirectUsageEnabled` | `false` | Look up Claude usage directly at an unofficial address. See [AI usage lookups](#ai-usage-lookups). |
+| `icons` | `{}` | Icon file for each provider (the `provider` value) |
+| `replaceSystemDock` | `false` | Hide the system Dock and use its place |
+| `startAtLogin` | `true` | Start at login. Applies only to a copy in `/Applications`, and never turns an item back on that you turned off in System Settings. |
+| `hiddenProviders` | `[]` | Providers to hide |
+| `appearance` | see below | Look and behavior of the bar |
+| `stacks` | `[]` | Folder stacks: `path`, `sortBy` (`name`, `dateModified`, `dateAdded`, `kind`), `viewMode` (`grid`, `list`) |
+| `widgets` | all four off | Which widgets (`music`, `battery`, `calendar`, `clock`) are on, and their order |
+| `widgetsPerSet` | `"2"` | Most widgets in one set: `"auto"` (split only when space runs out), `"1"`, `"2"` or `"3"` |
 
-`appearance` 안의 키:
+Keys in `appearance`:
 
-| 키 | 기본값 | 뜻 |
+| Key | Default | Meaning |
 |---|---|---|
-| `iconSize` | `44` | 32~96 |
-| `opacity` | `1.0` | 유리 판 불투명도 0.2~1.0. 메뉴의 "투명도" 0~80%에 해당하며 아이콘·글자는 항상 불투명합니다. |
-| `position` | `"bottom"` | `bottom`·`top`·`left`·`right`. 다른 값은 오류입니다. |
-| `hideMode` | `"never"` | `never`·`smart`·`always`. 없으면 옛 `autoHide` 값(`true`=`always`)을 따릅니다. |
-| `magnification` | `false` | 마우스를 올릴 때 확대 |
+| `iconSize` | `44` | 32–96 |
+| `opacity` | `1.0` | Glass opacity from 0.2 to 1.0, matching 0–80% transparency in the menu. Icons and text are always opaque. |
+| `position` | `"bottom"` | `bottom`, `top`, `left` or `right`. Anything else is an error. |
+| `hideMode` | `"never"` | `never`, `smart` or `always`. If missing, the older `autoHide` value is used (`true` means `always`). |
+| `magnification` | `false` | Magnify icons on hover |
 
-범위를 벗어난 숫자는 가까운 끝값으로 맞춥니다.
+Numbers out of range are set to the nearest limit.
 
-CPU·메모리 표시 방식은 설정 파일이 아니라 `defaults` 에 저장합니다. 설정 창에서 바꾸거나, 아래 명령 뒤 **설정 다시 읽기**를 고릅니다.
+The CPU and memory display style is stored in `defaults`, not in the settings file. Change it in the settings window, or run this and choose **설정 다시 읽기**:
 
 ```sh
-defaults write lab.docklab resourceStyle number   # number | gauge | hybrid
+defaults write io.github.lokihost.snikt resourceStyle number   # number | gauge | hybrid
 ```
 
 <details>
-<summary><b>config.json 예시</b></summary>
+<summary><b>Example config.json</b></summary>
 
 ```json
 {
   "blocks": [
-    {"type": "apps", "apps": ["com.apple.finder", "com.apple.Safari", "com.apple.Terminal", {"folder": "도구", "apps": ["com.apple.dt.Xcode", "com.apple.ActivityMonitor"]}]},
+    {"type": "apps", "apps": ["com.apple.finder", "com.apple.Safari", "com.apple.Terminal", {"folder": "Tools", "apps": ["com.apple.dt.Xcode", "com.apple.ActivityMonitor"]}]},
     {"type": "running"},
     {"type": "usage"}
   ],
   "usageCommand": ["/usr/local/bin/my-usage", "--json"],
+  "claudeDirectUsageEnabled": false,
   "icons": {"cursor": "~/Pictures/my-icon.png"},
   "replaceSystemDock": false,
   "startAtLogin": true,
@@ -310,56 +328,60 @@ defaults write lab.docklab resourceStyle number   # number | gauge | hybrid
 }
 ```
 
-`usageCommand` 의 경로는 예시입니다. 직접 만든 명령의 절대경로를 적으세요.
+The path in `usageCommand` is only an example. Use the absolute path of your own command.
 
 </details>
 
 <details>
-<summary><b>blocks 작성 규칙</b></summary>
+<summary><b>Rules for blocks</b></summary>
 
-- `apps`: 고정 앱과 앱 폴더를 담는 판 하나입니다. 번들 ID 문자열과 `{"folder": "이름", "apps": ["번들ID", ...]}` 객체를 섞어 적습니다. 이름표가 필요하면 `title` 을 적습니다. 폴더 안 폴더는 허용하지 않습니다. 설치되지 않은 앱은 건너뜁니다.
-- `running`: `apps` 블록(폴더 포함)에 없는 실행 중 앱. 하나만 그립니다.
-- `usage`: AI 사용량. 하나만 그립니다.
-- `apps` 블록이 둘 이상이거나 옛 `{"type": "trash"}` 블록이 있으면, 원본을 `~/.baton/backup/` 에 백업한 뒤 첫 `apps` 블록 하나로 합칩니다.
+- `apps`: one plate of pinned apps and app folders. Mix bundle ID strings and `{"folder": "Name", "apps": ["bundle.id", ...]}` objects. Add `title` for a label. Folders cannot be nested. Apps that are not installed are skipped.
+- `running`: running apps that are not in the `apps` block or its folders. Drawn once.
+- `usage`: AI usage. Drawn once.
+- If there are several `apps` blocks or an old `{"type": "trash"}` block, Snikt backs up the original to `~/Library/Application Support/Snikt/backup/` and merges them into the first `apps` block.
 
 </details>
 
-## 알려진 한계
+## Known limitations
 
-- 대체 모드를 켜도 창 영역을 예약하지 못하므로, 최대화하거나 가장자리까지 내려온 창은 막대 밑으로 들어갑니다.
-- 주 화면에만 뜹니다.
-- 앱이 아주 많으면 아이콘이 24pt 까지 줄고, 그래도 넘치면 양끝이 잘립니다.
-- 다른 앱의 주의 요청(`requestUserAttention`)은 공개 macOS API 가 없어 감지하지 않습니다.
-- 알림 배지·열린 창 목록·최소화 창 복귀는 손쉬운 사용 권한이 있어야 합니다. 없으면 조용히 생략합니다.
-- 시스템 도우미·WebKit 의 CPU·메모리 합산에는 macOS 비공개 함수(`responsibility_get_pid_responsible_for_pid`)를 런타임에 조회해 씁니다. 함수가 없으면 일부 도우미 몫이 빠질 수 있습니다.
-- 사용량·위젯 블록은 마우스로 끌어 옮길 수 없습니다. 위젯 순서는 오른쪽 클릭 메뉴나 설정 창에서 바꿉니다.
-- 창이 모두 최소화된 앱을 누르면 다시 열기 이벤트를 보냅니다. 앱이 이 이벤트에서 창을 복원하지 않으면 macOS 기본 동작을 따릅니다.
-- 내장 AI 사용량 조회는 남은 한도와 초기화 시각만 표시하며, 오늘·30일 토큰 수와 비용은 표시하지 않습니다.
-- 내장 조회에서 `agy -p /usage` 는 실행할 때 사용자의 agy MCP 서버를 함께 띄울 수 있습니다(5분 주기).
-- 내장 조회의 Codex 한도는 로컬 세션 파일에서 읽으므로 마지막으로 Codex 를 사용한 시점의 값입니다.
-- `SIGKILL`(`kill -9`)이나 전원 차단으로 끝나면 Dock 복구가 실행되지 않습니다. [복구 방법](#복구-방법)을 참고하세요.
+- Replacement mode cannot reserve screen space, so maximized windows and windows that reach the edge go under the bar.
+- The bar appears on the main display only.
+- With very many apps, icons shrink to 24 pt; if they still do not fit, both ends are cut off.
+- Attention requests from other apps (`requestUserAttention`) are not detected, because macOS has no public API for them.
+- Notification badges, window lists and restoring minimized windows need Accessibility. Without it they are silently left out.
+- To add up CPU and memory of system helpers and WebKit, Snikt looks up a private macOS function (`responsibility_get_pid_responsible_for_pid`) at run time. If it is missing, some helpers may not be counted.
+- The usage and widget blocks cannot be dragged. Change widget order in the right-click menu or the settings window.
+- Clicking an app whose windows are all minimized sends it a reopen event. If the app does not restore its windows, the macOS default applies.
+- The built-in lookups show only remaining quota and reset times, not token counts or costs.
+- `agy -p /usage` may also start your agy MCP servers, every 5 minutes.
+- The Codex quota is read from local session files, so it is as of the last time you used Codex.
+- `SIGKILL` (`kill -9`) or a power loss skips restoring the Dock. See [Restoring](#restoring).
 
-## 빌드와 시험
+## Uninstall
 
-리포 루트에서 실행합니다.
+1. Right-click the bar, turn off **원래 Dock 숨기기** (Hide the system Dock) and **로그인 시 자동 시작** (Start at login), then choose **Snikt 종료** (Quit).
+2. Delete the app.
 
-```sh
-dock/build.sh       # dock/Snikt.app 을 만든다 (arm64, macOS 26 대상)
-dock/test.sh        # 화면과 무관한 로직 검사
-./test-install.sh   # 설치 스크립트 검사 (가짜 앱 사용, /Applications 는 건드리지 않음)
-```
+   ```sh
+   rm -r /Applications/Snikt.app
+   ```
 
-| 파일 | 내용 |
-|---|---|
-| `dock/Core.swift` | 화면과 무관한 로직(설정, 배치, 끌기 판정, Dock 복구 등) |
-| `dock/Usage.swift` | 내장 AI 사용량 파서·수집기·상태 |
-| `dock/main.swift` | 막대·메뉴·설정 창·앱 서랍·위젯 화면 |
-| `dock/test/main.swift` | 로직 검사 |
-| `dock/restore-dock.sh` | 원래 Dock 복구 스크립트 |
-| `dock/VERSION` | 버전 |
-| `install.sh` | 빌드 후 `/Applications` 에 설치·교체 |
-| `assets/icons/` | 앱 아이콘, 번들 로고, icns 생성 스크립트 |
+3. To delete your settings, layout and backups as well, run this. It cannot be undone.
 
-## 라이선스
+   ```sh
+   rm -r ~/Library/Application\ Support/Snikt
+   defaults delete io.github.lokihost.snikt
+   tccutil reset All io.github.lokihost.snikt    # resets permissions granted to the app
+   ```
 
-[MIT](LICENSE)
+If the system Dock is still hidden, run the [restore script](#restoring) before deleting your settings.
+
+## Contributing, security, changelog
+
+- Building, testing and proposing changes: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Reporting a vulnerability: [SECURITY.md](SECURITY.md)
+- Release history: [CHANGELOG.md](CHANGELOG.md)
+
+## License
+
+[MIT](LICENSE). Sources and licenses of the third-party logos in the app are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
