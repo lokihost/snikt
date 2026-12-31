@@ -4,7 +4,7 @@ Versions follow `dock/VERSION`. Dates are the commit dates; no versions have bee
 
 ## Unreleased
 
-- When `usageCommand` omits a provider, marks it `available: false` or returns it without quota values, Snikt keeps that provider's last quota value for up to 15 minutes and shows any `note` reason in the usage popover.
+- When `usageCommand` omits a provider, marks it `available: false` or returns it without quota values, Snikt keeps that provider's last quota value for up to 15 minutes; for providers returned without quota values, any `note` reason is shown in the usage popover.
 - The direct Claude usage lookup is now **off by default**. Select **Claude (비공식)** in the settings window's agent list and confirm the warning to turn it on, or set `claudeDirectUsageEnabled`.
 - The bundle ID changed from `lab.docklab` to `io.github.lokihost.snikt`, and the executable from `DockLab` to `Snikt`. macOS treats this as a new app, so permissions such as Accessibility must be granted again and start at login may need to be turned on again.
 - On first launch, settings are copied from the old `lab.docklab` defaults domain and `~/Library/Application Support/DockLab` to the new locations. The old ones are left in place.

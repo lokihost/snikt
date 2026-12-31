@@ -273,7 +273,6 @@ struct UsageState: Equatable, Sendable {
 
     mutating func dropProvider(_ id: String) {
         good.removeValue(forKey: id)
-        notes.removeValue(forKey: id)
     }
 }
 

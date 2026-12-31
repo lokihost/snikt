@@ -1202,12 +1202,13 @@ do {
         reenabledState.prepareManualRefresh()
         let rOn = collectBuiltinUsage(env, state: reenabledState, claudeDirect: true)
         let additionalCalls = rec.httpCalls.count - callsAfter429
-        check("429(Retry-After 3600) 후 Claude 직접 조회 끔 → 켬 → 조회 시 http 추가 호출 0회",
+        check("429(Retry-After 3600) 후 Claude 직접 조회 끔 → 켬 → 조회 시 http 추가 호출 0회 및 429 note 유지",
               callsAfter429 == 1
               && additionalCalls == 0
               && rOff.providers.isEmpty
               && rOn.state.nextAt["claude"] == t0.addingTimeInterval(3600)
-              && rOn.state.rateLimited.contains("claude"))
+              && rOn.state.rateLimited.contains("claude")
+              && rOn.providers.first(where: { $0.provider == "claude" })?.note == "사용량 API 호출 제한(429)")
     }
 
     // 19) R1(재시도도 401): 캐시 토큰 401 → 같은 회차 -w 재조회 → 새 토큰도 401 이면 1800초 백오프
