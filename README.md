@@ -246,7 +246,8 @@ Standard output must be a JSON array like this:
 - `provider`, `label` and `available` are required. Everything else may be missing or `null`.
 - `leftPct` is the percentage left (0–100) and `resetsAt` is the reset time in epoch milliseconds.
 - If both `session` and `weekly` are missing and `billing.totalPercentUsed` is present, the quota shown is `100 − totalPercentUsed`, clamped to 0–100, and its reset time is `billing.cycleEnd` (epoch milliseconds).
-- Providers with `available` set to `false` are hidden. Unknown fields are ignored.
+- `note` (optional string) is shown in the popover as the reason when a provider has no quota values.
+- Providers with `available` set to `false` are hidden unless they had a quota value within the last 15 minutes; a provider that is omitted or returned without quota values likewise keeps its last quota value for up to 15 minutes. Unknown fields are ignored.
 - Malformed items are skipped and counted in the popover. If no item is usable, the update counts as failed.
 
 </details>

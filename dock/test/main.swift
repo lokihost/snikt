@@ -394,7 +394,29 @@ do {
           && rUnavailable.providers.map(\.provider) == ["claude", "grok"]
           && rUnavailable.providers[1].meters.first?.leftPct == 75)
 
-    // (다) 정상 → 명령 실패(종료 코드·시간 초과·디코드 실패) = 유지
+    // (회복) 유지 중 → 정상 복귀 시 새 값으로 바뀌고 note 가 사라짐
+    let recoveredGrokJSON = #"""
+    [
+      {"provider":"claude","label":"Claude","available":true,"session":{"leftPct":80,"resetsAt":\#(futureMs)},"weekly":{"leftPct":70,"resetsAt":\#(futureMs)}},
+      {"provider":"grok","label":"Grok","available":true,"session":null,"weekly":null,"tokens":null,"billing":{"totalPercentUsed":40,"cycleEnd":\#(futureMs)},"note":"정상 복귀 메모"}
+    ]
+    """#
+    let rRecovered = applyUsageCommandResult(
+        parsedResult(recoveredGrokJSON),
+        previous: r2.providers,
+        previousBroken: r2.broken,
+        previousUpdatedAt: r2.updatedAt,
+        now: t0.addingTimeInterval(600),
+        state: r2.state
+    )
+    check("usageCommand 유지 중 정상 복귀: 새 한도 값으로 갱신되고 note 가 사라짐",
+          rRecovered.providers.count == 2
+          && rRecovered.providers[1].meters.first?.leftPct == 60
+          && rRecovered.providers[1].billing?.totalPercentUsed == 40
+          && rRecovered.providers[1].note == nil
+          && rRecovered.state.notes["grok"] == nil)
+
+    // (다) 정상 → 명령 실패 = 이전 목록 그대로(15분이 지나도 유지)
     let rCmdFail = applyUsageCommandResult(
         .failure(Failure("명령이 실패했습니다(코드 1).")),
         previous: r1.providers,
@@ -411,14 +433,23 @@ do {
         now: t0.addingTimeInterval(300),
         state: r1.state
     )
-    check("usageCommand (다) 정상 → 명령·디코드 실패: 15분 이내 직전 정상값 유지",
-          rCmdFail.providers.map(\.provider) == ["claude", "grok"]
-          && rCmdFail.providers[0].weekly?.leftPct == 70
-          && rCmdFail.providers[1].meters.first?.leftPct == 75
+    let rCmdFailAfter15m = applyUsageCommandResult(
+        .failure(Failure("명령이 30초 안에 끝나지 않았습니다.")),
+        previous: rCmdFail.providers,
+        previousBroken: rCmdFail.broken,
+        previousUpdatedAt: rCmdFail.updatedAt,
+        now: t0.addingTimeInterval(15 * 60 + 60),
+        state: rCmdFail.state
+    )
+    check("usageCommand (다) 정상 → 명령 실패: 이전 목록 그대로 유지(15분 경과 후에도 유지)",
+          rCmdFail.providers == r1.providers
           && rCmdFail.updatedAt == t0
           && rCmdFail.error?.contains("코드 1") == true
-          && rDecodeFail.providers.map(\.provider) == ["claude", "grok"]
-          && rDecodeFail.error != nil)
+          && rDecodeFail.providers == r1.providers
+          && rDecodeFail.error != nil
+          && rCmdFailAfter15m.providers == r1.providers
+          && rCmdFailAfter15m.updatedAt == t0
+          && rCmdFailAfter15m.error != nil)
 
     // (라) 15분 지남(공급자별 마지막 정상 조회 시각 기준) = 새 결과 그대로
     // grok 마지막 정상 조회는 t0, claude 마지막 정상 조회는 r2(t0 + 300초)
@@ -434,18 +465,10 @@ do {
         now: t0.addingTimeInterval(15 * 60 + 1),
         state: r2.state
     )
-    let rExpiredGrokOnlyCmdFail = applyUsageCommandResult(
-        .failure(Failure("명령이 30초 안에 끝나지 않았습니다.")),
+    let rExpiredUnavailable = applyUsageCommandResult(
+        parsedResult(unavailableJSON),
         previous: r2.providers,
-        previousUpdatedAt: r2.updatedAt,
         now: t0.addingTimeInterval(15 * 60 + 1),
-        state: r2.state
-    )
-    let rExpiredAllCmdFail = applyUsageCommandResult(
-        .failure(Failure("명령이 30초 안에 끝나지 않았습니다.")),
-        previous: r2.providers,
-        previousUpdatedAt: r2.updatedAt,
-        now: t0.addingTimeInterval(300 + 15 * 60 + 1),
         state: r2.state
     )
     check("usageCommand (라) 공급자별 마지막 정상 조회부터 15분 초과 시 새(빈) 결과 그대로 반영",
@@ -453,24 +476,28 @@ do {
           && rExpiredEmpty.providers[1].meters.isEmpty
           && rExpiredEmpty.providers[1].note == "연결됨 · 한도 조회 실패"
           && rExpiredMissing.providers.map(\.provider) == ["claude"]
-          && rExpiredGrokOnlyCmdFail.providers.map(\.provider) == ["claude"]
-          && rExpiredAllCmdFail.providers.isEmpty
-          && rExpiredAllCmdFail.error != nil)
+          && rExpiredUnavailable.providers.map(\.provider) == ["claude"])
 
-    // (마) 직전 정상값 없음 = 지금 동작 그대로
-    let neverGoodJSON = #"""
-    [{"provider":"codex","label":"Codex","available":true,"session":null,"weekly":null,"tokens":{"today":0,"last30d":0},"note":"최근 기록 없음"}]
+    // (마) 직전 정상값 없음 = 지금 동작 그대로 (명령 실패 시에도 토큰·note 행 그대로 유지)
+    let mixedNeverGoodJSON = #"""
+    [
+      {"provider":"claude","label":"Claude","available":true,"session":{"leftPct":80,"resetsAt":\#(futureMs)},"weekly":{"leftPct":70,"resetsAt":\#(futureMs)}},
+      {"provider":"codex","label":"Codex","available":true,"session":null,"weekly":null,"tokens":{"today":2500,"last30d":90000},"note":"최근 기록 없음"}
+    ]
     """#
-    let rNever1 = applyUsageCommandResult(parsedResult(neverGoodJSON), previous: [], now: t0, state: UsageState())
-    let rNeverMissing = applyUsageCommandResult(parsedResult("[]"), previous: rNever1.providers, now: t0.addingTimeInterval(60), state: rNever1.state)
-    let rNeverCmdFail = applyUsageCommandResult(.failure(Failure("실패")), previous: rNever1.providers, now: t0.addingTimeInterval(60), state: rNever1.state)
-    check("usageCommand (마) 직전 정상값 없던 공급자는 유지하지 않고 기존 동작 그대로",
-          rNever1.providers.count == 1
-          && rNever1.providers[0].meters.isEmpty
-          && rNever1.providers[0].tokens?.today == 0
-          && rNever1.providers[0].note == "최근 기록 없음"
-          && rNeverMissing.providers.isEmpty
-          && rNeverCmdFail.providers.isEmpty)
+    let rNever1 = applyUsageCommandResult(parsedResult(mixedNeverGoodJSON), previous: [], now: t0, state: UsageState())
+    let rNeverMissing = applyUsageCommandResult(parsedResult(omittedJSON), previous: rNever1.providers, now: t0.addingTimeInterval(60), state: rNever1.state)
+    let rNeverCmdFail = applyUsageCommandResult(.failure(Failure("실패")), previous: rNever1.providers, previousUpdatedAt: rNever1.updatedAt, now: t0.addingTimeInterval(60), state: rNever1.state)
+    check("usageCommand (마) 직전 정상값 없던 공급자: 빠지면 숨기고 명령 실패 시에는 tokens·note 가 그대로 남음",
+          rNever1.providers.map(\.provider) == ["claude", "codex"]
+          && rNever1.providers[1].meters.isEmpty
+          && rNever1.providers[1].tokens?.today == 2500
+          && rNever1.providers[1].tokens?.last30d == 90000
+          && rNever1.providers[1].note == "최근 기록 없음"
+          && rNeverMissing.providers.map(\.provider) == ["claude"]
+          && rNeverCmdFail.providers == rNever1.providers
+          && rNeverCmdFail.providers[1].tokens?.today == 2500
+          && rNeverCmdFail.providers[1].note == "최근 기록 없음")
 
     // (바) 숨김(hiddenProviders)·Claude 직접 조회 끄기 = 유지 안 함
     let rHiddenMissing = applyUsageCommandResult(
@@ -492,6 +519,13 @@ do {
         previous: rHiddenEmpty.providers,
         hidden: [],
         now: t0.addingTimeInterval(120),
+        state: rHiddenEmpty.state
+    )
+    let rHiddenCmdFail = applyUsageCommandResult(
+        .failure(Failure("실패")),
+        previous: rHiddenEmpty.providers,
+        hidden: ["grok"],
+        now: t0.addingTimeInterval(90),
         state: rHiddenEmpty.state
     )
     let claudeGoodProvider = Provider(
@@ -528,6 +562,9 @@ do {
           && rHiddenEmpty.providers.first(where: { $0.provider == "grok" })?.meters.isEmpty == true
           && visibleProviders(rHiddenEmpty.providers, hidden: ["grok"]).map(\.provider) == ["claude"]
           && rUnhiddenAfterDrop.providers.first(where: { $0.provider == "grok" })?.meters.isEmpty == true
+          && rHiddenCmdFail.providers.map(\.provider) == ["claude", "grok"]
+          && rHiddenCmdFail.providers.first(where: { $0.provider == "grok" })?.meters.isEmpty == true
+          && rHiddenCmdFail.state.good["grok"] == nil
           && toggledOff.providers.isEmpty
           && toggledOff.state.good["claude"] == nil
           && !builtinAfterDisable.providers.contains(where: { $0.provider == "claude" })
@@ -1132,6 +1169,45 @@ do {
               && rec.runCalls.count == 2
               && rec.httpCalls.count == 1
               && r2.providers.first(where: { $0.provider == "claude" })?.note == "사용량 API 호출 제한(429)")
+    }
+
+    // 18-b) 429(Retry-After 3600) → Claude 직접 조회 끔 → 켬 → 조회 시 http 호출 0회
+    try withFakeHome { home in
+        let futureMs = (t0.timeIntervalSince1970 + 7200) * 1000
+        try writeText(home, ".claude/.credentials.json",
+                      #"{"claudeAiOauth":{"accessToken":"fake-429-toggle-tok","expiresAt":\#(Int64(futureMs))}}"#)
+        let rec = UsageRecorder()
+        var env = UsageEnv(
+            home: home.path,
+            environment: [:],
+            now: t0,
+            run: { _, _, _, _ in nil },
+            keychain: { _ in (44, Data()) },
+            http: { req in rec.httpCalls.append(req); return (429, Data(), "3600") },
+            isExecutable: { _ in false },
+            realHome: true
+        )
+        let r1 = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
+        let callsAfter429 = rec.httpCalls.count
+        env.now = t0.addingTimeInterval(10)
+        let toggledOff = applyClaudeDirectUsageToggle(
+            enabled: false,
+            usageCommand: [],
+            providers: r1.providers,
+            state: r1.state
+        )
+        let rOff = collectBuiltinUsage(env, state: toggledOff.state, claudeDirect: false)
+        env.now = t0.addingTimeInterval(20)
+        var reenabledState = rOff.state
+        reenabledState.prepareManualRefresh()
+        let rOn = collectBuiltinUsage(env, state: reenabledState, claudeDirect: true)
+        let additionalCalls = rec.httpCalls.count - callsAfter429
+        check("429(Retry-After 3600) 후 Claude 직접 조회 끔 → 켬 → 조회 시 http 추가 호출 0회",
+              callsAfter429 == 1
+              && additionalCalls == 0
+              && rOff.providers.isEmpty
+              && rOn.state.nextAt["claude"] == t0.addingTimeInterval(3600)
+              && rOn.state.rateLimited.contains("claude"))
     }
 
     // 19) R1(재시도도 401): 캐시 토큰 401 → 같은 회차 -w 재조회 → 새 토큰도 401 이면 1800초 백오프

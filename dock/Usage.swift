@@ -274,8 +274,6 @@ struct UsageState: Equatable, Sendable {
     mutating func dropProvider(_ id: String) {
         good.removeValue(forKey: id)
         notes.removeValue(forKey: id)
-        nextAt.removeValue(forKey: id)
-        rateLimited.remove(id)
     }
 }
 
@@ -400,11 +398,6 @@ private func withTempCwd<T>(_ body: (URL) -> T) -> T {
 
 private let goodCacheMaxAge: TimeInterval = 15 * 60
 
-private func hasActiveGoodCache(id: String, now: Date, state: UsageState) -> Bool {
-    guard let good = state.good[id] else { return false }
-    return now.timeIntervalSince(good.at) <= goodCacheMaxAge
-}
-
 func fallbackProvider(id: String, label: String, tokens: Provider.Tokens? = nil, now: Date, state: UsageState) -> Provider {
     let note = state.notes[id]
     if let good = state.good[id], now.timeIntervalSince(good.at) <= goodCacheMaxAge {
@@ -474,16 +467,11 @@ func applyUsageCommandResult(
                 } else {
                     nextState.notes.removeValue(forKey: p.provider)
                 }
-                if hasActiveGoodCache(id: p.provider, now: now, state: nextState) {
-                    let restored = fallbackProvider(id: p.provider, label: p.label, tokens: p.tokens, now: now, state: nextState)
-                    merged.append(!restored.meters.isEmpty ? restored : p)
-                } else {
-                    merged.append(p)
-                }
+                let restored = fallbackProvider(id: p.provider, label: p.label, tokens: p.tokens, now: now, state: nextState)
+                merged.append(restored.meters.isEmpty ? p : restored)
             }
         }
         for (idx, old) in previous.enumerated() where !presentIDs.contains(old.provider) && !hiddenSet.contains(old.provider) {
-            guard hasActiveGoodCache(id: old.provider, now: now, state: nextState) else { continue }
             nextState.notes.removeValue(forKey: old.provider)
             let restored = fallbackProvider(id: old.provider, label: old.label, tokens: old.tokens, now: now, state: nextState)
             guard !restored.meters.isEmpty else { continue }
@@ -499,15 +487,6 @@ func applyUsageCommandResult(
             }()
             merged.insert(restored, at: insertIndex)
         }
-        for id in nextState.good.keys.sorted() where !presentIDs.contains(id) && !hiddenSet.contains(id) {
-            guard let good = nextState.good[id], now.timeIntervalSince(good.at) <= goodCacheMaxAge else { continue }
-            nextState.notes.removeValue(forKey: id)
-            let restored = fallbackProvider(id: id, label: good.provider.label, tokens: good.provider.tokens, now: now, state: nextState)
-            if !restored.meters.isEmpty {
-                presentIDs.insert(id)
-                merged.append(restored)
-            }
-        }
         return UsageCommandOutcome(
             providers: merged,
             broken: usage.broken,
@@ -517,26 +496,9 @@ func applyUsageCommandResult(
         )
 
     case .failure(let error):
-        nextState.notes.removeAll()
-        var retained: [Provider] = []
-        var seen: Set<String> = []
-        for old in previous where !hiddenSet.contains(old.provider) && seen.insert(old.provider).inserted {
-            guard hasActiveGoodCache(id: old.provider, now: now, state: nextState) else { continue }
-            let restored = fallbackProvider(id: old.provider, label: old.label, tokens: old.tokens, now: now, state: nextState)
-            if !restored.meters.isEmpty {
-                retained.append(restored)
-            }
-        }
-        for id in nextState.good.keys.sorted() where !hiddenSet.contains(id) && seen.insert(id).inserted {
-            guard let good = nextState.good[id], now.timeIntervalSince(good.at) <= goodCacheMaxAge else { continue }
-            let restored = fallbackProvider(id: id, label: good.provider.label, tokens: good.provider.tokens, now: now, state: nextState)
-            if !restored.meters.isEmpty {
-                retained.append(restored)
-            }
-        }
         return UsageCommandOutcome(
-            providers: retained,
-            broken: retained.isEmpty ? 0 : previousBroken,
+            providers: previous,
+            broken: previousBroken,
             updatedAt: previousUpdatedAt,
             error: error.localizedDescription,
             state: nextState

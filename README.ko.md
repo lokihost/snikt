@@ -248,7 +248,8 @@ dock/restore-dock.sh
 - `provider`, `label`, `available` 은 필수입니다. 나머지는 없거나 `null` 이어도 됩니다.
 - `leftPct` 는 남은 비율(0~100), `resetsAt` 은 초기화 시각(epoch 밀리초)입니다.
 - `session` 과 `weekly` 가 둘 다 없을 때 `billing.totalPercentUsed` 가 있으면 `100 − totalPercentUsed`(0~100 으로 자름)를 **한도**로 표시하고, 팝오버의 한도 초기화 시각은 `billing.cycleEnd`(epoch 밀리초)로 채웁니다.
-- `available` 이 `false` 인 공급자는 숨깁니다. 모르는 필드는 무시합니다.
+- `note`(선택, 문자열)는 공급자에 한도 값이 없을 때 팝오버에 이유로 표시합니다.
+- `available` 이 `false` 인 공급자는 직전 정상값이 있으면 최대 15분 동안 그 값을 보이고 없으면 숨기며, 한도 값 없이 오거나 빠진 공급자도 직전 정상값을 최대 15분 동안 유지합니다. 모르는 필드는 무시합니다.
 - 형식이 틀린 항목은 빼고 팝오버에 "읽지 못한 항목 N개"로 알립니다. 쓸 항목이 하나도 없으면 갱신 실패입니다.
 
 </details>
