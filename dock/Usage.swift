@@ -210,6 +210,7 @@ struct UsageEnv: Sendable {
     var http: @Sendable (URLRequest) -> (status: Int, data: Data, retryAfter: String?)?
     var isExecutable: @Sendable (String) -> Bool
     var realHome: Bool
+    var readFile: @Sendable (String) -> Data? = { try? Data(contentsOf: URL(fileURLWithPath: $0)) }
 
     static func live() -> UsageEnv {
         let env = ProcessInfo.processInfo.environment
@@ -494,7 +495,7 @@ private func collectClaude(_ env: UsageEnv, state: inout UsageState) -> Provider
         ?? (env.home as NSString).appendingPathComponent(".claude")
     let credPath = (configDir as NSString).appendingPathComponent(".credentials.json")
 
-    let fileCred = (try? Data(contentsOf: URL(fileURLWithPath: credPath))).flatMap(parseClaudeCredJSON)
+    let fileCred = env.readFile(credPath).flatMap(parseClaudeCredJSON)
     let liveFileCred: ClaudeOAuthCred? = {
         guard let c = fileCred else { return nil }
         if let exp = c.expiresAtMs, exp <= nowMs { return nil }
@@ -854,10 +855,15 @@ private func collectGrok(_ env: UsageEnv, state: inout UsageState) -> Provider? 
     return recordSuccess(provider, now: env.now, state: &state)
 }
 
-func collectBuiltinUsage(_ env: UsageEnv, state: UsageState) -> (providers: [Provider], state: UsageState) {
+/// claudeDirect(설정 `claudeDirectUsageEnabled`)가 false 면 Claude 자격 증명을 읽지도, 요청을 보내지도 않는다.
+func collectBuiltinUsage(_ env: UsageEnv, state: UsageState, claudeDirect: Bool) -> (providers: [Provider], state: UsageState) {
     var next = state
     var providers: [Provider] = []
-    if let claude = collectClaude(env, state: &next) { providers.append(claude) }
+    if claudeDirect {
+        if let claude = collectClaude(env, state: &next) { providers.append(claude) }
+    } else {
+        next.claudeKeychainToken = nil  // 끈 뒤에는 토큰을 메모리에도 남기지 않는다
+    }
     if let codex = collectCodex(env) { providers.append(codex) }
     if let gemini = collectGemini(env, state: &next) { providers.append(gemini) }
     if let grok = collectGrok(env, state: &next) { providers.append(grok) }

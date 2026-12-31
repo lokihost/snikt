@@ -416,7 +416,7 @@ do {
             isExecutable: { $0 == agyBin || $0 == grokBin },
             realHome: true
         )
-        let res = collectBuiltinUsage(env, state: UsageState())
+        let res = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         check("로그인 표시 없으면 agy 는 로그인 안내 note 만 표시(미실행)·나머지 공급자 없음·http 미호출",
               res.providers.map(\.provider) == ["gemini"]
               && res.providers[0].session == nil
@@ -444,7 +444,7 @@ do {
             isExecutable: { _ in false },
             realHome: true
         )
-        let res = collectBuiltinUsage(env, state: UsageState())
+        let res = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         check("Claude 파일 토큰이 있으면 keychain 미호출·정상 수집",
               res.providers.map(\.provider) == ["claude"]
               && res.providers[0].session?.leftPct == 80
@@ -470,9 +470,9 @@ do {
             isExecutable: { _ in false },
             realHome: true
         )
-        let r1 = collectBuiltinUsage(env, state: UsageState())
+        let r1 = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         let wCalls1 = rec.keychainCalls.filter { $0.contains("-w") }.count
-        let r2 = collectBuiltinUsage(env, state: r1.state)
+        let r2 = collectBuiltinUsage(env, state: r1.state, claudeDirect: true)
         let wCalls2 = rec.keychainCalls.filter { $0.contains("-w") }.count
         check("keychain -w 거절 시 keychainBlocked 설정·다음 자동 갱신에서 -w 미호출",
               r1.state.keychainBlocked
@@ -504,13 +504,13 @@ do {
             isExecutable: { _ in false },
             realHome: true
         )
-        let r1 = collectBuiltinUsage(env, state: UsageState())
+        let r1 = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         env.now = t0.addingTimeInterval(300) // +5분: 429 발생, Retry-After 420초(nextAt = +720초)
-        let r2 = collectBuiltinUsage(env, state: r1.state)
+        let r2 = collectBuiltinUsage(env, state: r1.state, claudeDirect: true)
         env.now = t0.addingTimeInterval(660) // +11분: Retry-After 전이라 http 미호출, 15분 이내지만 session reset(+10분)은 지남
-        let r3 = collectBuiltinUsage(env, state: r2.state)
+        let r3 = collectBuiltinUsage(env, state: r2.state, claudeDirect: true)
         env.now = t0.addingTimeInterval(1000) // +16.6분: nextAt(+720) 지났으므로 재시도(429), good 는 15분 초과로 폐기
-        let r4 = collectBuiltinUsage(env, state: r3.state)
+        let r4 = collectBuiltinUsage(env, state: r3.state, claudeDirect: true)
         check("429 백오프·Retry-After 준수·15분 이내 직전 값 유지·지난 reset 창만 nil·15분 초과 폐기",
               r2.providers.first?.session?.leftPct == 70
               && r2.providers.first?.weekly?.leftPct == 90
@@ -538,7 +538,7 @@ do {
             isExecutable: { _ in false },
             realHome: true
         )
-        let res = collectBuiltinUsage(env, state: UsageState())
+        let res = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         let noteText = res.providers.first?.note ?? ""
         check("401 실패 note 에 토큰·응답 본문이 섞이지 않음",
               noteText == "사용량 API 응답 401" && !noteText.contains(secretToken))
@@ -561,7 +561,7 @@ do {
             isExecutable: { $0 == agyBin || $0 == grokBin },
             realHome: false
         )
-        let res = collectBuiltinUsage(env, state: UsageState())
+        let res = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         check("realHome == false 면 agy·grok 미실행·격리 note 표시",
               res.providers.map(\.provider) == ["gemini", "grok"]
               && res.providers.allSatisfy { $0.note == "격리 HOME 이라 조회 안 함" }
@@ -596,7 +596,7 @@ do {
             isExecutable: { $0 == agyBin || $0 == grokBin },
             realHome: true
         )
-        let res = collectBuiltinUsage(env, state: UsageState())
+        let res = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         check("공급자 순서 claude·codex·gemini·grok 및 codex 기록 없음 안내",
               res.providers.map(\.provider) == ["claude", "codex", "gemini", "grok"]
               && res.providers.map(\.label) == ["Claude", "Codex", "Gemini", "Grok"]
@@ -629,7 +629,7 @@ do {
             isExecutable: { $0 == otherBin || $0 == buildBin },
             realHome: true
         )
-        let res = collectBuiltinUsage(env, state: UsageState())
+        let res = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         check("grok fixture ①: 첫 후보 실패(다른 CLI) 후 뒤 후보의 유효 JSON 사용",
               res.providers.map(\.provider) == ["grok"]
               && res.providers[0].weekly?.leftPct == 75.0
@@ -652,7 +652,7 @@ do {
             isExecutable: { $0 == otherBin },
             realHome: true
         )
-        let res = collectBuiltinUsage(env, state: UsageState())
+        let res = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         check("grok fixture ②: 다른 CLI 만 + auth.json 있음 → 다른 grok CLI 안내",
               res.providers.map(\.provider) == ["grok"]
               && res.providers[0].weekly == nil
@@ -674,7 +674,7 @@ do {
             isExecutable: { $0 == otherBin },
             realHome: true
         )
-        let res = collectBuiltinUsage(env, state: UsageState())
+        let res = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         check("grok fixture ③: 다른 CLI 만 + auth.json 없음 → run 미호출·다른 grok CLI 안내",
               res.providers.map(\.provider) == ["grok"]
               && res.providers[0].note == "다른 grok CLI 가 설치됨 — Grok Build 필요"
@@ -701,7 +701,7 @@ do {
             isExecutable: { $0 == localGrok.path },
             realHome: true
         )
-        let res = collectBuiltinUsage(env, state: UsageState())
+        let res = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         check("grok fixture ④: Grok Build 설치 경로(~/.grok/ 심링크 포함)만 + auth.json 없음 → 숨김",
               res.providers.isEmpty && rec.runCalls.isEmpty)
     }
@@ -720,7 +720,7 @@ do {
             isExecutable: { $0 == buildBin },
             realHome: true
         )
-        let res = collectBuiltinUsage(env, state: UsageState())
+        let res = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         check("grok fixture ⑤: Grok Build 경로 + auth.json 있음 + 실행 실패 → grok 한도 조회 실패",
               res.providers.map(\.provider) == ["grok"]
               && res.providers[0].note == "grok 한도 조회 실패")
@@ -741,11 +741,11 @@ do {
             isExecutable: { $0 == agyBin },
             realHome: true
         )
-        let r1 = collectBuiltinUsage(env, state: UsageState())
+        let r1 = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         env.now = t0.addingTimeInterval(1799)
-        let r2 = collectBuiltinUsage(env, state: r1.state)
+        let r2 = collectBuiltinUsage(env, state: r1.state, claudeDirect: true)
         env.now = t0.addingTimeInterval(1800)
-        let r3 = collectBuiltinUsage(env, state: r2.state)
+        let r3 = collectBuiltinUsage(env, state: r2.state, claudeDirect: true)
         check("agy 실패 시 1800초 백오프로 즉시 재호출 차단 후 만료 시 재시도",
               r1.providers.first?.note == "agy 한도 조회 실패 — 터미널에서 agy 로그인 상태를 확인하세요"
               && r1.state.nextAt["gemini"] == t0.addingTimeInterval(1800)
@@ -770,11 +770,11 @@ do {
             isExecutable: { _ in false },
             realHome: true
         )
-        let r1 = collectBuiltinUsage(env, state: UsageState())
+        let r1 = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         env.now = t0.addingTimeInterval(1799)
-        let r2 = collectBuiltinUsage(env, state: r1.state)
+        let r2 = collectBuiltinUsage(env, state: r1.state, claudeDirect: true)
         env.now = t0.addingTimeInterval(1800)
-        let r3 = collectBuiltinUsage(env, state: r2.state)
+        let r3 = collectBuiltinUsage(env, state: r2.state, claudeDirect: true)
         check("Claude 401 시 1800초 백오프로 즉시 재호출 차단 후 만료 시 재시도",
               r1.providers.first?.note == "사용량 API 응답 401"
               && r1.state.nextAt["claude"] == t0.addingTimeInterval(1800)
@@ -801,7 +801,7 @@ do {
             isExecutable: { _ in false },
             realHome: true
         )
-        let res = collectBuiltinUsage(env, state: UsageState())
+        let res = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         check("키체인 -w 만료 토큰 반환 시 만료 note·HTTP 미호출·캐시 미저장",
               res.providers.first?.note == "로그인 토큰 만료 — Claude Code 를 한 번 실행하면 갱신됩니다"
               && rec.httpCalls.isEmpty
@@ -829,7 +829,7 @@ do {
             isExecutable: { _ in false },
             realHome: true
         )
-        let res = collectBuiltinUsage(env, state: UsageState())
+        let res = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         check("Codex 세션 .jsonl tail 1MiB 파일 읽기로 session·weekly 창 채움",
               res.providers.map(\.provider) == ["codex"]
               && res.providers[0].session?.leftPct == 77.5
@@ -864,15 +864,15 @@ do {
             isExecutable: { _ in false },
             realHome: true
         )
-        let r1 = collectBuiltinUsage(env, state: UsageState())
+        let r1 = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         env.now = t0.addingTimeInterval(300)
-        let r2 = collectBuiltinUsage(env, state: r1.state)
+        let r2 = collectBuiltinUsage(env, state: r1.state, claudeDirect: true)
         let wAfter2 = rec.keychainCalls.filter { $0.contains("-w") }.count
         env.now = t0.addingTimeInterval(600)
-        let r3 = collectBuiltinUsage(env, state: r2.state)  // 캐시 401 → 같은 회차 -w 재조회 → tok-2 로 200
+        let r3 = collectBuiltinUsage(env, state: r2.state, claudeDirect: true)  // 캐시 401 → 같은 회차 -w 재조회 → tok-2 로 200
         let wAfter3 = rec.keychainCalls.filter { $0.contains("-w") }.count
         env.now = t0.addingTimeInterval(5100)  // exp2 만료 → -w 재호출
-        let _ = collectBuiltinUsage(env, state: r3.state)
+        let _ = collectBuiltinUsage(env, state: r3.state, claudeDirect: true)
         let wAfterExp = rec.keychainCalls.filter { $0.contains("-w") }.count
         check("S1+R1 키체인 캐시: 2회차 -w 미호출·캐시 401 시 같은 회차 -w 재조회→200 무백오프·만료 시 재호출",
               r1.providers.first?.session?.leftPct == 80
@@ -904,12 +904,12 @@ do {
             isExecutable: { $0 == agyBin },
             realHome: true
         )
-        let r1 = collectBuiltinUsage(env, state: UsageState())
+        let r1 = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         var manualState = r1.state
         manualState.keychainBlocked = true
         manualState.prepareManualRefresh()
         env.now = t0.addingTimeInterval(10)
-        let r2 = collectBuiltinUsage(env, state: manualState)
+        let r2 = collectBuiltinUsage(env, state: manualState, claudeDirect: true)
         check("S2 수동 갱신 시 keychainBlocked·비-429(agy) 백오프 해제, 429(claude) 백오프 유지",
               !manualState.keychainBlocked
               && manualState.nextAt["gemini"] == nil
@@ -945,9 +945,9 @@ do {
             isExecutable: { _ in false },
             realHome: true
         )
-        let r1 = collectBuiltinUsage(env, state: UsageState())
+        let r1 = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         env.now = t0.addingTimeInterval(300)
-        let r2 = collectBuiltinUsage(env, state: r1.state)  // 캐시 401 → -w 재조회 → 새 토큰도 401 → 1800초 백오프
+        let r2 = collectBuiltinUsage(env, state: r1.state, claudeDirect: true)  // 캐시 401 → -w 재조회 → 새 토큰도 401 → 1800초 백오프
         let wAfter2 = rec.keychainCalls.filter { $0.contains("-w") }.count
         check("R1 캐시 토큰 401 후 재조회한 새 토큰도 401 이면 1800초 백오프·캐시 비움",
               wAfter2 == 2
@@ -986,23 +986,23 @@ do {
             isExecutable: { _ in false },
             realHome: true
         )
-        let r1 = collectBuiltinUsage(env, state: UsageState())  // -w #1 (만료)
+        let r1 = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)  // -w #1 (만료)
         env.now = t0.addingTimeInterval(300)
-        let r2 = collectBuiltinUsage(env, state: r1.state)      // mdat 동일 → -w 미호출
+        let r2 = collectBuiltinUsage(env, state: r1.state, claudeDirect: true)      // mdat 동일 → -w 미호출
         env.now = t0.addingTimeInterval(600)
-        let r3 = collectBuiltinUsage(env, state: r2.state)      // mdat 동일 → -w 미호출
+        let r3 = collectBuiltinUsage(env, state: r2.state, claudeDirect: true)      // mdat 동일 → -w 미호출
         let wBeforeChange = rec.keychainCalls.filter { $0.contains("-w") }.count
         // 수동 갱신 시 mdat 동일해도 -w 재조회
         var manual = r3.state
         manual.prepareManualRefresh()
         env.now = t0.addingTimeInterval(610)
-        let r4 = collectBuiltinUsage(env, state: manual)        // -w #2 (여전히 만료)
+        let r4 = collectBuiltinUsage(env, state: manual, claudeDirect: true)        // -w #2 (여전히 만료)
         let wAfterManual = rec.keychainCalls.filter { $0.contains("-w") }.count
         // mdat 변경 + 새 토큰 → 즉시 -w 재조회 후 200
         kc.mdat = mdat2
         kc.secret = freshJSON
         env.now = t0.addingTimeInterval(620)
-        let r5 = collectBuiltinUsage(env, state: r4.state)      // -w #3 → 200
+        let r5 = collectBuiltinUsage(env, state: r4.state, claudeDirect: true)      // -w #3 → 200
         let wAfterMdat = rec.keychainCalls.filter { $0.contains("-w") }.count
         check("R2 만료 토큰 mdat 불변 시 -w 재호출 차단, 수동 갱신·mdat 변경 시 재조회",
               wBeforeChange == 1
@@ -1028,7 +1028,7 @@ do {
             isExecutable: { _ in false },
             realHome: true
         )
-        let rTimeout = collectBuiltinUsage(envTimeout, state: initial)
+        let rTimeout = collectBuiltinUsage(envTimeout, state: initial, claudeDirect: true)
         let envNotFound = UsageEnv(
             home: home.path,
             environment: [:],
@@ -1039,7 +1039,7 @@ do {
             isExecutable: { _ in false },
             realHome: true
         )
-        let rNotFound = collectBuiltinUsage(envNotFound, state: rTimeout.state)
+        let rNotFound = collectBuiltinUsage(envNotFound, state: rTimeout.state, claudeDirect: true)
         check("R3 키체인 조회 시간초과(nil)는 캐시 유지, status 44 일 때만 캐시 제거",
               rTimeout.state.claudeKeychainToken?.token == "fake-keep-tok"
               && rNotFound.state.claudeKeychainToken == nil)
@@ -1068,7 +1068,7 @@ do {
             isExecutable: { $0 == agyBin },
             realHome: true
         )
-        let res = collectBuiltinUsage(env, state: UsageState())
+        let res = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         let geminiCalls = rec.keychainCalls.filter { $0.contains("gemini") }
         check("G3(a) account=antigravity 만 있을 때 unified→antigravity 순 조회 후 agy 실행·값 채움",
               res.providers.map(\.provider) == ["gemini"]
@@ -1104,7 +1104,7 @@ do {
             isExecutable: { $0 == agyBin },
             realHome: true
         )
-        let res = collectBuiltinUsage(env, state: UsageState())
+        let res = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         let geminiCalls = rec.keychainCalls.filter { $0.contains("gemini") }
         check("G3(b) account=antigravity-unified 만 있을 때 두 번째 조회 없이 agy 실행·값 채움",
               res.providers.map(\.provider) == ["gemini"]
@@ -1131,9 +1131,64 @@ do {
             isExecutable: { _ in false },
             realHome: true
         )
-        let res = collectBuiltinUsage(env, state: UsageState())
+        let res = collectBuiltinUsage(env, state: UsageState(), claudeDirect: true)
         check("G3(d) agy 실행 파일이 없으면 Gemini 없음·run 미호출",
               res.providers.isEmpty && rec.runCalls.isEmpty)
+    }
+
+    // 25) claudeDirectUsageEnabled: 끄면 자격 증명 파일·키체인·요청 함수를 한 번도 안 부르고, 켜면 기존대로 조회
+    try withFakeHome { home in
+        let futureMs = Int64((t0.timeIntervalSince1970 + 3600) * 1000)
+        let credential = Data(#"{"claudeAiOauth":{"accessToken":"fake-toggle-token","expiresAt":\#(futureMs)}}"#.utf8)
+        final class Reads: @unchecked Sendable { var paths: [String] = [] }
+        for source in ["file", "keychain"] {
+            let rec = UsageRecorder()
+            let reads = Reads()
+            let env = UsageEnv(
+                home: home.path,
+                environment: [:],
+                now: t0,
+                run: { argv, _, _, _ in rec.runCalls.append(argv); return nil },
+                keychain: { args in rec.keychainCalls.append(args); return (0, args.contains("-w") ? credential : Data()) },
+                http: { req in
+                    rec.httpCalls.append(req)
+                    return (200, Data(#"{"five_hour":{"utilization":20},"seven_day":{"utilization":5}}"#.utf8), nil)
+                },
+                isExecutable: { _ in false },
+                realHome: true,
+                readFile: { path in reads.paths.append(path); return source == "file" ? credential : nil }
+            )
+            var initial = UsageState()
+            initial.claudeKeychainToken = UsageState.CachedToken(token: "old", expiresAtMs: nil)
+            let off = collectBuiltinUsage(env, state: initial, claudeDirect: false)
+            check("Claude 직접 조회 끔(\(source)): 파일 읽기·키체인·http 0회, Claude 숨김, 캐시 토큰 폐기",
+                  off.providers.isEmpty && off.state.claudeKeychainToken == nil
+                  && reads.paths.isEmpty && rec.keychainCalls.isEmpty && rec.httpCalls.isEmpty && rec.runCalls.isEmpty)
+            let on = collectBuiltinUsage(env, state: off.state, claudeDirect: true)
+            check("Claude 직접 조회 켬(\(source)): 기존대로 토큰을 읽어 조회",
+                  on.providers.map(\.provider) == ["claude"]
+                  && on.providers[0].session?.leftPct == 80 && on.providers[0].weekly?.leftPct == 95
+                  && reads.paths == [home.appendingPathComponent(".claude/.credentials.json").path]
+                  && rec.keychainCalls.count == (source == "file" ? 0 : 2)
+                  && rec.httpCalls.count == 1
+                  && rec.httpCalls[0].url?.absoluteString == "https://api.anthropic.com/api/oauth/usage"
+                  && rec.httpCalls[0].value(forHTTPHeaderField: "Authorization") == "Bearer fake-toggle-token")
+        }
+
+        let url = home.appendingPathComponent("config.json")
+        let created = try Config.load(from: url)
+        try Config.update(at: url, .claudeDirectUsageEnabled(true))
+        let enabled = try Config.load(from: url)
+        try Data(#"{"custom":1}"#.utf8).write(to: url)
+        let oldFile = try Config.load(from: url)
+        check("claudeDirectUsageEnabled: 새 설정·키 없는 옛 설정은 꺼짐, 토글하면 저장됨",
+              !created.claudeDirectUsageEnabled && enabled.claudeDirectUsageEnabled && !oldFile.claudeDirectUsageEnabled)
+        let mainSource = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appending(path: "main.swift"), encoding: .utf8)) ?? ""
+        check("앱의 내장 조회 호출은 모두 설정값을 넘김",
+              mainSource.components(separatedBy: "collectBuiltinUsage(").count - 1 == 2
+              && mainSource.components(separatedBy: "claudeDirect: claudeDirect)").count - 1 == 2
+              && mainSource.contains("let claudeDirect = config.claudeDirectUsageEnabled"))
     }
 }
 
@@ -3303,6 +3358,7 @@ do {
     sampleCfg.replaceSystemDock = true
     sampleCfg.hiddenProviders = ["codex", "legacy-hidden"]
     sampleCfg.stacks = [FolderStack(path: "~/Downloads", sortBy: .dateAdded, viewMode: .list)]
+    sampleCfg.claudeDirectUsageEnabled = true
     sampleCfg.widgets = [WidgetItem(type: .clock, enabled: true), WidgetItem(type: .battery, enabled: false)]
     let discovered = [
         Provider(provider: "claude", label: "Claude", available: true, session: nil, weekly: nil, tokens: nil),
@@ -3337,6 +3393,7 @@ do {
           && snapNormal.widgets.map(\.type) == [.clock, .battery, .music, .calendar]
           && snapNormal.widgets.map(\.enabled) == [true, false, false, false]
           && snapNormal.stacks == sampleCfg.stacks
+          && snapNormal.claudeDirectUsageEnabled
           && snapNormal.providerRows == [
               SettingsProviderRow(id: "claude", label: "Claude", isVisible: true),
               SettingsProviderRow(id: "codex", label: "Codex", isVisible: false),
@@ -3974,10 +4031,9 @@ do {
     let strippedCoreLines = stripComments09(coreSrc[...]).split(separator: "\n", omittingEmptySubsequences: false)
     let unexpectedMainDockLab = strippedMainLines.filter { line in
         line.contains("DockLab")
-            && !line.contains("appending(path: \"DockLab\")")
             && !line.contains("edgeSensorPanel.title = \"DockLabEdgeSensor\"")
     }
-    let unexpectedCoreDockLab = strippedCoreLines.filter { $0.contains("DockLab") }
+    let unexpectedCoreDockLab = strippedCoreLines.filter { $0.contains("DockLab") && !$0.contains("appending(path: \"DockLab\")") }
     check("0.10.1 Snikt 보이는 문구: 창·메뉴가 Snikt 이고 사용자 표시 문자열에 DockLab 이 남지 않음",
           mainSrc.contains("panel.title = \"Snikt\"")
           && mainSrc.contains("win.title = \"Snikt 설정\"")

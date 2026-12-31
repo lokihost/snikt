@@ -1092,9 +1092,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var signalSources: [DispatchSourceSignal] = []
 
     override init() {
-        let dir = ProcessInfo.processInfo.environment["DOCKLAB_SUPPORT_DIR"]
-            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
-            ?? URL.applicationSupportDirectory.appending(path: "DockLab")
+        let dir = appSupportDirectory()
         supportDir = dir
         configURL = dir.appending(path: "config.json")
         drawerURL = dir.appending(path: "drawer.json")
@@ -4777,13 +4775,18 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 usageManual = false
             }
             let stateSnapshot = initialState
+            let claudeDirect = config.claudeDirectUsageEnabled
             DispatchQueue.global(qos: .utility).async {
-                let collected = collectBuiltinUsage(.live(), state: stateSnapshot)
+                let collected = collectBuiltinUsage(.live(), state: stateSnapshot, claudeDirect: claudeDirect)
                 DispatchQueue.main.async {
                     self.usageRunning = false
                     guard command == self.config.usageCommand else { return }  // 그사이 명령이 바뀌었으면 버린다
-                    self.providers = collected.providers
                     self.usageState = collected.state
+                    guard claudeDirect == self.config.claudeDirectUsageEnabled else {  // 그사이 토글이 바뀌었으면 다시 조회
+                        self.refreshUsage()
+                        return
+                    }
+                    self.providers = collected.providers
                     self.usageBroken = 0
                     self.usageError = nil
                     self.updatedAt = Date()
@@ -5095,6 +5098,25 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         guard configError == nil, let id = sender.representedObject as? String else { return }
         let shouldHide = !config.hiddenProviders.contains(id)
         setProviderHidden(id: id, shouldHide: shouldHide)
+    }
+
+    func setClaudeDirectUsage(_ enabled: Bool) {
+        guard configError == nil else { return }
+        do {
+            let updated = try Config.update(at: configURL, fallback: config, .claudeDirectUsageEnabled(enabled))
+            config.claudeDirectUsageEnabled = updated.claudeDirectUsageEnabled
+            lastError = nil
+        } catch {
+            reportError("설정 저장 실패", error)
+            refreshSettingsWindowIfOpen()
+            return
+        }
+        if !enabled && config.usageCommand.isEmpty {
+            providers.removeAll { $0.provider == "claude" }
+            showUsage()
+        }
+        refreshSettingsWindowIfOpen()
+        refreshUsageNow()
     }
 
     func setProviderHidden(id: String, shouldHide: Bool) {
@@ -6891,6 +6913,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let stacksRowsStack = stack([], .vertical, spacing: 8, align: .leading)
     private let addStackButton: NSButton
     private let providersRowsStack = stack([], .vertical, spacing: 6, align: .leading)
+    private let claudeDirectUsageCheck: NSButton
     private let refreshUsageButton: NSButton
 
     private let accessibilityStatusLabel = NSTextField(labelWithString: "")
@@ -6922,6 +6945,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.resourceStyleSegment = NSSegmentedControl(labels: ResourceStyle.allCases.map(\.label), trackingMode: .selectOne, target: nil, action: nil)
         self.widgetsPerSetSegment = NSSegmentedControl(labels: WidgetsPerSet.allCases.map(\.label), trackingMode: .selectOne, target: nil, action: nil)
         self.addStackButton = NSButton(title: "폴더 스택 추가…", target: nil, action: nil)
+        self.claudeDirectUsageCheck = NSButton(checkboxWithTitle: "Claude 사용량 직접 조회(비공식)", target: nil, action: nil)
         self.refreshUsageButton = NSButton(title: "사용량 지금 갱신", target: nil, action: nil)
         self.accessibilityAllowButton = NSButton(title: AccessibilityPermissionUI.allowButtonTitle, target: nil, action: nil)
         self.startAtLoginCheck = NSButton(checkboxWithTitle: "로그인 시 자동 시작", target: nil, action: nil)
@@ -7091,6 +7115,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
         addStackButton.target = self
         addStackButton.action = #selector(addStackClicked)
+        claudeDirectUsageCheck.target = self
+        claudeDirectUsageCheck.action = #selector(claudeDirectUsageClicked)
         refreshUsageButton.target = self
         refreshUsageButton.action = #selector(refreshUsageClicked)
         accessibilityAllowButton.target = self
@@ -7147,8 +7173,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             addStackButton,
         ])
 
+        let claudeDirectHint = NSTextField(wrappingLabelWithString: "Anthropic 문서에 없는 주소에 이 Mac 의 Claude 로그인 토큰으로 요청합니다. 언제든 막히거나 바뀔 수 있습니다.")
+        claudeDirectHint.font = .systemFont(ofSize: 11)
+        claudeDirectHint.textColor = .secondaryLabelColor
+        claudeDirectHint.preferredMaxLayoutWidth = 430
         let providersSection = makeSectionCard(title: "AI 사용량 에이전트 표시", rows: [
             providersRowsStack,
+            stack([claudeDirectUsageCheck, claudeDirectHint], .vertical, spacing: 4, align: .leading),
             refreshUsageButton,
         ])
 
@@ -7269,6 +7300,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         rebuildStacksRows(snap: snap)
         rebuildProvidersRows(snap: snap)
         addStackButton.isEnabled = snap.isConfigEditable
+        claudeDirectUsageCheck.state = snap.claudeDirectUsageEnabled ? .on : .off
+        claudeDirectUsageCheck.isEnabled = snap.isConfigEditable
     }
 
     private func rebuildWidgetsRows(snap: SettingsWindowSnapshot) {
@@ -7471,6 +7504,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         guard let id = sender.identifier?.rawValue else { return }
         let shouldHide = (sender.state != .on)
         delegate?.setProviderHidden(id: id, shouldHide: shouldHide)
+    }
+
+    @objc private func claudeDirectUsageClicked() {
+        delegate?.setClaudeDirectUsage(claudeDirectUsageCheck.state == .on)
     }
 
     @objc private func refreshUsageClicked() {
@@ -8758,12 +8795,15 @@ final class DrawerSearchIconView: NSView {
 }
 
 if CommandLine.arguments.contains("--usage-dump") {
+    // 앱과 같은 설정을 읽기만 한다(파일이 없거나 깨졌으면 Claude 직접 조회는 꺼짐).
+    let claudeDirect = (try? Data(contentsOf: appSupportDirectory().appending(path: "config.json")))
+        .flatMap { try? JSONDecoder().decode(Config.self, from: $0) }?.claudeDirectUsageEnabled ?? false
     func formatWindow(_ w: Provider.Window?) -> String {
         let left = w?.leftPct.map { String($0) } ?? "-"
         let reset = w?.resetsAt.map { String(Int64($0)) } ?? "-"
         return "\(left)/\(reset)"
     }
-    let collected = collectBuiltinUsage(.live(), state: UsageState())
+    let collected = collectBuiltinUsage(.live(), state: UsageState(), claudeDirect: claudeDirect)
     for provider in collected.providers {
         let billing = provider.billing?.totalPercentUsed.map { String($0) } ?? "-"
         let note = provider.note ?? "-"

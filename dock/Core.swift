@@ -428,6 +428,12 @@ enum WidgetsPerSet: String, CaseIterable, Equatable, Hashable, Sendable, Codable
     }
 }
 
+/// 설정·서랍 배치·Dock 복구 파일을 두는 폴더. 시험은 환경 변수로 다른 폴더를 쓴다.
+func appSupportDirectory(env: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+    env["DOCKLAB_SUPPORT_DIR"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+        ?? URL.applicationSupportDirectory.appending(path: "DockLab")
+}
+
 struct Config: Codable, Equatable {
     var blocks = [
         Block(type: .apps, apps: ["com.apple.finder", "com.apple.Safari", "com.apple.systempreferences"]),
@@ -435,6 +441,7 @@ struct Config: Codable, Equatable {
         Block(type: .usage),
     ]
     var usageCommand: [String] = []
+    var claudeDirectUsageEnabled = false
     var icons: [String: String] = [:]  // provider → 아이콘 파일 경로
     var replaceSystemDock = false
     var startAtLogin = true
@@ -454,6 +461,7 @@ struct Config: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         blocks = try c.decodeIfPresent([Block].self, forKey: .blocks) ?? blocks
         usageCommand = try c.decodeIfPresent([String].self, forKey: .usageCommand) ?? usageCommand
+        claudeDirectUsageEnabled = try c.decodeIfPresent(Bool.self, forKey: .claudeDirectUsageEnabled) ?? claudeDirectUsageEnabled
         icons = try c.decodeIfPresent([String: String].self, forKey: .icons) ?? icons
         replaceSystemDock = try c.decodeIfPresent(Bool.self, forKey: .replaceSystemDock) ?? replaceSystemDock
         startAtLogin = try c.decodeIfPresent(Bool.self, forKey: .startAtLogin) ?? startAtLogin
@@ -471,6 +479,7 @@ struct Config: Codable, Equatable {
     enum Patch {
         case replaceSystemDock(Bool)
         case startAtLogin(Bool)
+        case claudeDirectUsageEnabled(Bool)
         case hiddenProviders(([String]) -> [String])
         case blocks(([Block]) -> [Block])
         case appearance((Appearance) -> Appearance)
@@ -635,6 +644,9 @@ struct Config: Codable, Equatable {
         case .startAtLogin(let value):
             disk.startAtLogin = value
             raw["startAtLogin"] = value
+        case .claudeDirectUsageEnabled(let value):
+            disk.claudeDirectUsageEnabled = value
+            raw["claudeDirectUsageEnabled"] = value
         case .hiddenProviders(let transform):
             let next = transform(disk.hiddenProviders)
             disk.hiddenProviders = next
@@ -5083,6 +5095,7 @@ struct SettingsWindowSnapshot: Equatable, Sendable {
     let widgetsPerSet: WidgetsPerSet
     let stacks: [FolderStack]
     let providerRows: [SettingsProviderRow]
+    let claudeDirectUsageEnabled: Bool
 }
 
 func buildSettingsWindowSnapshot(
@@ -5128,6 +5141,7 @@ func buildSettingsWindowSnapshot(
         widgets: normalizeWidgetItems(config.widgets),
         widgetsPerSet: config.widgetsPerSet,
         stacks: config.stacks,
-        providerRows: settingsProviderRows(discovered: discoveredProviders, hidden: config.hiddenProviders)
+        providerRows: settingsProviderRows(discovered: discoveredProviders, hidden: config.hiddenProviders),
+        claudeDirectUsageEnabled: config.claudeDirectUsageEnabled
     )
 }
