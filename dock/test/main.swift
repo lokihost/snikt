@@ -3435,8 +3435,9 @@ do {
         .deletingLastPathComponent()
         .deletingLastPathComponent()
     let versionText = (try? String(contentsOf: dockDirURL.appending(path: "VERSION"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
-    let readmeText = (try? String(contentsOf: dockDirURL.deletingLastPathComponent().appending(path: "README.md"), encoding: .utf8)) ?? ""
-    check("0.11.1 버전·문서: VERSION=0.11.1 및 README Snikt 이름·경로·막대 자동 숨김·손쉬운 사용 권한 안내 반영",
+    let readmeText = (try? String(contentsOf: dockDirURL.deletingLastPathComponent().appending(path: "README.ko.md"), encoding: .utf8)) ?? ""
+    let readmeEnText = (try? String(contentsOf: dockDirURL.deletingLastPathComponent().appending(path: "README.md"), encoding: .utf8)) ?? ""
+    check("0.11.1 버전·문서: VERSION=0.11.1 및 README.ko Snikt 이름·경로·막대 자동 숨김·손쉬운 사용 권한 안내 반영",
           versionText == "0.11.1"
           && readmeText.contains("# Snikt")
           && readmeText.contains("Snikt.app")
@@ -3450,6 +3451,19 @@ do {
           && readmeText.contains("\"widgets\"")
           && readmeText.contains("\"widgetsPerSet\"")
           && readmeText.contains("totalPercentUsed"))
+    check("0.11.1 문서: 영어 README 의 버전·언어 링크·자동 숨김·손쉬운 사용·설정 키 안내 반영",
+          readmeEnText.contains("version \(versionText ?? "없음")")
+          && readmeEnText.contains("(README.ko.md)")
+          && readmeText.contains("(README.md)")
+          && readmeEnText.contains("Snikt.app")
+          && readmeEnText.contains("### Auto-hide")
+          && readmeEnText.contains("**Accessibility**")
+          && readmeEnText.contains("설정…")
+          && readmeEnText.contains("권한 허용…")
+          && readmeEnText.contains("accessibilityPrompted")
+          && readmeEnText.contains("\"widgets\"")
+          && readmeEnText.contains("\"widgetsPerSet\"")
+          && readmeEnText.contains("totalPercentUsed"))
 
     // 15. 0.9.1 세트당 위젯 설정: 기본값 2 · 저장 시 모르는 키 보존 · 잘못된 값 거부
     let wpsDir = FileManager.default.temporaryDirectory.appending(path: "snikt-wps-\(UUID().uuidString)")
