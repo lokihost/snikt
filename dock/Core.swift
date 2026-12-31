@@ -3857,7 +3857,7 @@ struct Provider: Decodable, Equatable, Sendable {
         let last30d: Double?
     }
     enum CodingKeys: String, CodingKey {
-        case provider, label, available, session, weekly, tokens, billing
+        case provider, label, available, session, weekly, tokens, billing, note
     }
     let provider: String
     let label: String

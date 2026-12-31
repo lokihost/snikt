@@ -316,8 +316,223 @@ check("배열이 아니면 실패", message { _ = try parse("{}") } != nil && me
 check("읽지 못한 항목 수: 숨긴 공급자는 안 셈", try parseUsage(Data(#"[{"provider":"a","label":"A","available":true},{"label":"B"},3,{"provider":"d","label":"D","available":false}]"#.utf8)).broken == 2
     && parseUsage(Data("[]".utf8)).broken == 0)
 check("쓸 항목이 없으면 실패", message { _ = try parse("[1,2]") } != nil)
-check("외부 usageCommand JSON 의 note 필드는 무시",
-      try parse(#"[{"provider":"claude","label":"Claude","available":true,"note":"외부 메모"}]"#).first?.note == nil)
+check("usageCommand JSON 의 note 필드 디코드",
+      try parse(#"[{"provider":"grok","label":"Grok","available":true,"note":"연결됨 · 한도 조회 실패"}]"#).first?.note == "연결됨 · 한도 조회 실패"
+      && parse(#"[{"provider":"grok","label":"Grok","available":true}]"#).first?.note == nil)
+
+// usageCommand 반영: 직전 정상값 15분 유지·note 보존·숨김 및 Claude 직접 조회 끄기 제외
+do {
+    let t0 = Date(timeIntervalSince1970: 1_798_600_000)
+    let futureMs = Int64((t0.timeIntervalSince1970 + 86_400) * 1000)
+    func parsedResult(_ json: String) -> Result<(providers: [Provider], broken: Int), any Error> {
+        Result { try parseUsage(Data(json.utf8)) }
+    }
+
+    let okJSON = #"""
+    [
+      {"provider":"claude","label":"Claude","available":true,"session":{"leftPct":80,"resetsAt":\#(futureMs)},"weekly":{"leftPct":70,"resetsAt":\#(futureMs)},"tokens":{"today":1000,"last30d":50000},"note":"정상 상태 안내"},
+      {"provider":"grok","label":"Grok","available":true,"session":null,"weekly":null,"tokens":null,"billing":{"totalPercentUsed":25,"cycleEnd":\#(futureMs)}}
+    ]
+    """#
+    let r1 = applyUsageCommandResult(parsedResult(okJSON), previous: [], now: t0, state: UsageState())
+    check("usageCommand 정상 조회: 한도 값 저장 및 한도 있는 공급자의 note 는 비움",
+          r1.providers.map(\.provider) == ["claude", "grok"]
+          && r1.providers[0].note == nil
+          && r1.providers[1].meters.first?.name == "한도"
+          && r1.providers[1].meters.first?.leftPct == 75
+          && r1.error == nil
+          && r1.updatedAt == t0)
+
+    // (가) 정상 → 한도 값 없는 결과 = 직전 정상값 유지 + 이유(note) 보존
+    let emptyGrokJSON = #"""
+    [
+      {"provider":"claude","label":"Claude","available":true,"session":{"leftPct":80,"resetsAt":\#(futureMs)},"weekly":{"leftPct":70,"resetsAt":\#(futureMs)},"tokens":{"today":1200,"last30d":50200}},
+      {"provider":"grok","label":"Grok","available":true,"session":null,"weekly":null,"tokens":null,"billing":null,"note":"연결됨 · 한도 조회 실패"}
+    ]
+    """#
+    let r2 = applyUsageCommandResult(
+        parsedResult(emptyGrokJSON),
+        previous: r1.providers,
+        previousBroken: r1.broken,
+        previousUpdatedAt: r1.updatedAt,
+        now: t0.addingTimeInterval(300),
+        state: r1.state
+    )
+    check("usageCommand (가) 정상 → 한도 값 없는 결과: 15분 이내 직전 정상값 유지 및 실패 note 보존",
+          r2.providers.count == 2
+          && r2.providers[1].provider == "grok"
+          && r2.providers[1].meters.first?.leftPct == 75
+          && r2.providers[1].billing?.totalPercentUsed == 25
+          && r2.providers[1].note == "연결됨 · 한도 조회 실패"
+          && r2.error == nil)
+
+    // (나) 정상 → 공급자 빠짐·available=false = 유지
+    let omittedJSON = #"""
+    [{"provider":"claude","label":"Claude","available":true,"session":{"leftPct":80,"resetsAt":\#(futureMs)},"weekly":{"leftPct":70,"resetsAt":\#(futureMs)}}]
+    """#
+    let unavailableJSON = #"""
+    [
+      {"provider":"claude","label":"Claude","available":true,"session":{"leftPct":80,"resetsAt":\#(futureMs)},"weekly":{"leftPct":70,"resetsAt":\#(futureMs)}},
+      {"provider":"grok","label":"Grok","available":false,"session":null,"weekly":null,"billing":null}
+    ]
+    """#
+    let rOmitted = applyUsageCommandResult(
+        parsedResult(omittedJSON),
+        previous: r1.providers,
+        now: t0.addingTimeInterval(300),
+        state: r1.state
+    )
+    let rUnavailable = applyUsageCommandResult(
+        parsedResult(unavailableJSON),
+        previous: r1.providers,
+        now: t0.addingTimeInterval(300),
+        state: r1.state
+    )
+    check("usageCommand (나) 정상 → 공급자 빠짐·available=false: 15분 이내 직전 정상값 유지",
+          rOmitted.providers.map(\.provider) == ["claude", "grok"]
+          && rOmitted.providers[1].meters.first?.leftPct == 75
+          && rUnavailable.providers.map(\.provider) == ["claude", "grok"]
+          && rUnavailable.providers[1].meters.first?.leftPct == 75)
+
+    // (다) 정상 → 명령 실패(종료 코드·시간 초과·디코드 실패) = 유지
+    let rCmdFail = applyUsageCommandResult(
+        .failure(Failure("명령이 실패했습니다(코드 1).")),
+        previous: r1.providers,
+        previousBroken: r1.broken,
+        previousUpdatedAt: r1.updatedAt,
+        now: t0.addingTimeInterval(300),
+        state: r1.state
+    )
+    let rDecodeFail = applyUsageCommandResult(
+        parsedResult("not-json"),
+        previous: r1.providers,
+        previousBroken: r1.broken,
+        previousUpdatedAt: r1.updatedAt,
+        now: t0.addingTimeInterval(300),
+        state: r1.state
+    )
+    check("usageCommand (다) 정상 → 명령·디코드 실패: 15분 이내 직전 정상값 유지",
+          rCmdFail.providers.map(\.provider) == ["claude", "grok"]
+          && rCmdFail.providers[0].weekly?.leftPct == 70
+          && rCmdFail.providers[1].meters.first?.leftPct == 75
+          && rCmdFail.updatedAt == t0
+          && rCmdFail.error?.contains("코드 1") == true
+          && rDecodeFail.providers.map(\.provider) == ["claude", "grok"]
+          && rDecodeFail.error != nil)
+
+    // (라) 15분 지남(공급자별 마지막 정상 조회 시각 기준) = 새 결과 그대로
+    // grok 마지막 정상 조회는 t0, claude 마지막 정상 조회는 r2(t0 + 300초)
+    let rExpiredEmpty = applyUsageCommandResult(
+        parsedResult(emptyGrokJSON),
+        previous: r2.providers,
+        now: t0.addingTimeInterval(15 * 60 + 1),
+        state: r2.state
+    )
+    let rExpiredMissing = applyUsageCommandResult(
+        parsedResult(omittedJSON),
+        previous: r2.providers,
+        now: t0.addingTimeInterval(15 * 60 + 1),
+        state: r2.state
+    )
+    let rExpiredGrokOnlyCmdFail = applyUsageCommandResult(
+        .failure(Failure("명령이 30초 안에 끝나지 않았습니다.")),
+        previous: r2.providers,
+        previousUpdatedAt: r2.updatedAt,
+        now: t0.addingTimeInterval(15 * 60 + 1),
+        state: r2.state
+    )
+    let rExpiredAllCmdFail = applyUsageCommandResult(
+        .failure(Failure("명령이 30초 안에 끝나지 않았습니다.")),
+        previous: r2.providers,
+        previousUpdatedAt: r2.updatedAt,
+        now: t0.addingTimeInterval(300 + 15 * 60 + 1),
+        state: r2.state
+    )
+    check("usageCommand (라) 공급자별 마지막 정상 조회부터 15분 초과 시 새(빈) 결과 그대로 반영",
+          rExpiredEmpty.providers.count == 2
+          && rExpiredEmpty.providers[1].meters.isEmpty
+          && rExpiredEmpty.providers[1].note == "연결됨 · 한도 조회 실패"
+          && rExpiredMissing.providers.map(\.provider) == ["claude"]
+          && rExpiredGrokOnlyCmdFail.providers.map(\.provider) == ["claude"]
+          && rExpiredAllCmdFail.providers.isEmpty
+          && rExpiredAllCmdFail.error != nil)
+
+    // (마) 직전 정상값 없음 = 지금 동작 그대로
+    let neverGoodJSON = #"""
+    [{"provider":"codex","label":"Codex","available":true,"session":null,"weekly":null,"tokens":{"today":0,"last30d":0},"note":"최근 기록 없음"}]
+    """#
+    let rNever1 = applyUsageCommandResult(parsedResult(neverGoodJSON), previous: [], now: t0, state: UsageState())
+    let rNeverMissing = applyUsageCommandResult(parsedResult("[]"), previous: rNever1.providers, now: t0.addingTimeInterval(60), state: rNever1.state)
+    let rNeverCmdFail = applyUsageCommandResult(.failure(Failure("실패")), previous: rNever1.providers, now: t0.addingTimeInterval(60), state: rNever1.state)
+    check("usageCommand (마) 직전 정상값 없던 공급자는 유지하지 않고 기존 동작 그대로",
+          rNever1.providers.count == 1
+          && rNever1.providers[0].meters.isEmpty
+          && rNever1.providers[0].tokens?.today == 0
+          && rNever1.providers[0].note == "최근 기록 없음"
+          && rNeverMissing.providers.isEmpty
+          && rNeverCmdFail.providers.isEmpty)
+
+    // (바) 숨김(hiddenProviders)·Claude 직접 조회 끄기 = 유지 안 함
+    let rHiddenMissing = applyUsageCommandResult(
+        parsedResult(omittedJSON),
+        previous: r1.providers,
+        hidden: ["grok"],
+        now: t0.addingTimeInterval(60),
+        state: r1.state
+    )
+    let rHiddenEmpty = applyUsageCommandResult(
+        parsedResult(emptyGrokJSON),
+        previous: r1.providers,
+        hidden: ["grok"],
+        now: t0.addingTimeInterval(60),
+        state: r1.state
+    )
+    let rUnhiddenAfterDrop = applyUsageCommandResult(
+        parsedResult(emptyGrokJSON),
+        previous: rHiddenEmpty.providers,
+        hidden: [],
+        now: t0.addingTimeInterval(120),
+        state: rHiddenEmpty.state
+    )
+    let claudeGoodProvider = Provider(
+        provider: "claude", label: "Claude", available: true,
+        session: .init(leftPct: 80, resetsAt: Double(futureMs)),
+        weekly: .init(leftPct: 70, resetsAt: Double(futureMs)),
+        tokens: nil
+    )
+    var claudeBuiltinState = UsageState()
+    claudeBuiltinState.good["claude"] = .init(provider: claudeGoodProvider, at: t0)
+    let toggledOff = applyClaudeDirectUsageToggle(
+        enabled: false,
+        usageCommand: [],
+        providers: [claudeGoodProvider],
+        state: claudeBuiltinState
+    )
+    let builtinAfterDisable = collectBuiltinUsage(
+        UsageEnv(
+            home: "/nonexistent-snikt-test-home",
+            environment: [:],
+            now: t0.addingTimeInterval(60),
+            run: { _, _, _, _ in nil },
+            keychain: { _ in (44, Data()) },
+            http: { _ in nil },
+            isExecutable: { _ in false },
+            realHome: false
+        ),
+        state: claudeBuiltinState,
+        claudeDirect: false
+    )
+    check("usageCommand (바) hiddenProviders 숨김 및 setClaudeDirectUsage(false) 경로는 직전 정상값을 유지하지 않음",
+          rHiddenMissing.providers.map(\.provider) == ["claude"]
+          && rHiddenMissing.state.good["grok"] == nil
+          && rHiddenEmpty.providers.first(where: { $0.provider == "grok" })?.meters.isEmpty == true
+          && visibleProviders(rHiddenEmpty.providers, hidden: ["grok"]).map(\.provider) == ["claude"]
+          && rUnhiddenAfterDrop.providers.first(where: { $0.provider == "grok" })?.meters.isEmpty == true
+          && toggledOff.providers.isEmpty
+          && toggledOff.state.good["claude"] == nil
+          && !builtinAfterDisable.providers.contains(where: { $0.provider == "claude" })
+          && builtinAfterDisable.state.good["claude"] == nil)
+}
 
 // 내장 사용량 파서 4종
 do {

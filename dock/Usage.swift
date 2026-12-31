@@ -247,7 +247,7 @@ struct UsageEnv: Sendable {
     }
 }
 
-struct UsageState: Sendable {
+struct UsageState: Equatable, Sendable {
     struct Good: Sendable, Equatable {
         var provider: Provider
         var at: Date
@@ -269,6 +269,13 @@ struct UsageState: Sendable {
         keychainBlocked = false
         claudeExpiredKeychainMdat = nil
         nextAt = nextAt.filter { rateLimited.contains($0.key) }
+    }
+
+    mutating func dropProvider(_ id: String) {
+        good.removeValue(forKey: id)
+        notes.removeValue(forKey: id)
+        nextAt.removeValue(forKey: id)
+        rateLimited.remove(id)
     }
 }
 
@@ -393,7 +400,12 @@ private func withTempCwd<T>(_ body: (URL) -> T) -> T {
 
 private let goodCacheMaxAge: TimeInterval = 15 * 60
 
-private func fallbackProvider(id: String, label: String, now: Date, state: UsageState) -> Provider {
+private func hasActiveGoodCache(id: String, now: Date, state: UsageState) -> Bool {
+    guard let good = state.good[id] else { return false }
+    return now.timeIntervalSince(good.at) <= goodCacheMaxAge
+}
+
+func fallbackProvider(id: String, label: String, tokens: Provider.Tokens? = nil, now: Date, state: UsageState) -> Provider {
     let note = state.notes[id]
     if let good = state.good[id], now.timeIntervalSince(good.at) <= goodCacheMaxAge {
         let nowMs = now.timeIntervalSince1970 * 1000
@@ -404,17 +416,149 @@ private func fallbackProvider(id: String, label: String, now: Date, state: Usage
         }
         let billing: Provider.Billing? = {
             guard let b = good.provider.billing else { return nil }
-            if let end = b.cycleEnd, end <= nowMs { return nil }
+            if let end = b.cycleEnd, end > 0, end <= nowMs { return nil }
             return b
         }()
         return Provider(
             provider: id, label: label, available: true,
             session: liveWindow(good.provider.session),
             weekly: liveWindow(good.provider.weekly),
-            tokens: nil, billing: billing, note: note
+            tokens: tokens ?? good.provider.tokens, billing: billing, note: note
         )
     }
-    return Provider(provider: id, label: label, available: true, session: nil, weekly: nil, tokens: nil, billing: nil, note: note)
+    return Provider(provider: id, label: label, available: true, session: nil, weekly: nil, tokens: tokens, billing: nil, note: note)
+}
+
+struct UsageCommandOutcome: Equatable, Sendable {
+    var providers: [Provider]
+    var broken: Int
+    var updatedAt: Date?
+    var error: String?
+    var state: UsageState
+}
+
+func applyUsageCommandResult(
+    _ result: Result<(providers: [Provider], broken: Int), any Error>,
+    previous: [Provider],
+    previousBroken: Int = 0,
+    previousUpdatedAt: Date? = nil,
+    hidden: [String] = [],
+    now: Date,
+    state: UsageState
+) -> UsageCommandOutcome {
+    var nextState = state
+    let hiddenSet = Set(hidden)
+    for id in hiddenSet {
+        nextState.dropProvider(id)
+    }
+
+    switch result {
+    case .success(let usage):
+        var merged: [Provider] = []
+        var presentIDs: Set<String> = []
+        for p in usage.providers {
+            presentIDs.insert(p.provider)
+            if hiddenSet.contains(p.provider) {
+                var item = p
+                if !item.meters.isEmpty { item.note = nil }
+                merged.append(item)
+                continue
+            }
+            if !p.meters.isEmpty {
+                var clean = p
+                clean.note = nil
+                merged.append(recordSuccess(clean, now: now, state: &nextState))
+            } else {
+                if let text = p.note, !text.isEmpty {
+                    nextState.notes[p.provider] = text
+                } else {
+                    nextState.notes.removeValue(forKey: p.provider)
+                }
+                if hasActiveGoodCache(id: p.provider, now: now, state: nextState) {
+                    let restored = fallbackProvider(id: p.provider, label: p.label, tokens: p.tokens, now: now, state: nextState)
+                    merged.append(!restored.meters.isEmpty ? restored : p)
+                } else {
+                    merged.append(p)
+                }
+            }
+        }
+        for (idx, old) in previous.enumerated() where !presentIDs.contains(old.provider) && !hiddenSet.contains(old.provider) {
+            guard hasActiveGoodCache(id: old.provider, now: now, state: nextState) else { continue }
+            nextState.notes.removeValue(forKey: old.provider)
+            let restored = fallbackProvider(id: old.provider, label: old.label, tokens: old.tokens, now: now, state: nextState)
+            guard !restored.meters.isEmpty else { continue }
+            presentIDs.insert(old.provider)
+            let insertIndex: Int = {
+                for prevIdx in stride(from: idx - 1, through: 0, by: -1) {
+                    let predID = previous[prevIdx].provider
+                    if let found = merged.firstIndex(where: { $0.provider == predID }) {
+                        return found + 1
+                    }
+                }
+                return 0
+            }()
+            merged.insert(restored, at: insertIndex)
+        }
+        for id in nextState.good.keys.sorted() where !presentIDs.contains(id) && !hiddenSet.contains(id) {
+            guard let good = nextState.good[id], now.timeIntervalSince(good.at) <= goodCacheMaxAge else { continue }
+            nextState.notes.removeValue(forKey: id)
+            let restored = fallbackProvider(id: id, label: good.provider.label, tokens: good.provider.tokens, now: now, state: nextState)
+            if !restored.meters.isEmpty {
+                presentIDs.insert(id)
+                merged.append(restored)
+            }
+        }
+        return UsageCommandOutcome(
+            providers: merged,
+            broken: usage.broken,
+            updatedAt: now,
+            error: nil,
+            state: nextState
+        )
+
+    case .failure(let error):
+        nextState.notes.removeAll()
+        var retained: [Provider] = []
+        var seen: Set<String> = []
+        for old in previous where !hiddenSet.contains(old.provider) && seen.insert(old.provider).inserted {
+            guard hasActiveGoodCache(id: old.provider, now: now, state: nextState) else { continue }
+            let restored = fallbackProvider(id: old.provider, label: old.label, tokens: old.tokens, now: now, state: nextState)
+            if !restored.meters.isEmpty {
+                retained.append(restored)
+            }
+        }
+        for id in nextState.good.keys.sorted() where !hiddenSet.contains(id) && seen.insert(id).inserted {
+            guard let good = nextState.good[id], now.timeIntervalSince(good.at) <= goodCacheMaxAge else { continue }
+            let restored = fallbackProvider(id: id, label: good.provider.label, tokens: good.provider.tokens, now: now, state: nextState)
+            if !restored.meters.isEmpty {
+                retained.append(restored)
+            }
+        }
+        return UsageCommandOutcome(
+            providers: retained,
+            broken: retained.isEmpty ? 0 : previousBroken,
+            updatedAt: previousUpdatedAt,
+            error: error.localizedDescription,
+            state: nextState
+        )
+    }
+}
+
+func applyClaudeDirectUsageToggle(
+    enabled: Bool,
+    usageCommand: [String],
+    providers: [Provider],
+    state: UsageState
+) -> (providers: [Provider], state: UsageState) {
+    guard !enabled else { return (providers, state) }
+    var nextState = state
+    nextState.claudeKeychainToken = nil
+    var nextProviders = providers
+    if usageCommand.isEmpty {
+        nextState.dropProvider(ClaudeDirectUsageUI.providerID)
+        nextProviders.removeAll { $0.provider == ClaudeDirectUsageUI.providerID }
+    }
+    return (nextProviders, nextState)
 }
 
 private func recordFailure(id: String, label: String, note: String, backoff: TimeInterval?,
@@ -863,6 +1007,7 @@ func collectBuiltinUsage(_ env: UsageEnv, state: UsageState, claudeDirect: Bool)
         if let claude = collectClaude(env, state: &next) { providers.append(claude) }
     } else {
         next.claudeKeychainToken = nil  // 끈 뒤에는 토큰을 메모리에도 남기지 않는다
+        next.dropProvider(ClaudeDirectUsageUI.providerID)
     }
     if let codex = collectCodex(env) { providers.append(codex) }
     if let gemini = collectGemini(env, state: &next) { providers.append(gemini) }

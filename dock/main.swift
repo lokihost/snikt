@@ -4802,14 +4802,20 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             DispatchQueue.main.async {
                 self.usageRunning = false
                 guard command == self.config.usageCommand else { return }  // 그사이 명령이 바뀌었으면 버린다
-                switch result {
-                case .success(let usage):
-                    (self.providers, self.usageBroken) = usage
-                    self.updatedAt = Date()
-                    self.usageError = nil
-                case .failure(let error):
-                    self.usageError = error.localizedDescription
-                }
+                let outcome = applyUsageCommandResult(
+                    result,
+                    previous: self.providers,
+                    previousBroken: self.usageBroken,
+                    previousUpdatedAt: self.updatedAt,
+                    hidden: self.config.hiddenProviders,
+                    now: Date(),
+                    state: self.usageState
+                )
+                self.providers = outcome.providers
+                self.usageBroken = outcome.broken
+                self.updatedAt = outcome.updatedAt
+                self.usageError = outcome.error
+                self.usageState = outcome.state
                 self.showUsage()
                 self.refreshSettingsWindowIfOpen()
             }
@@ -5111,8 +5117,15 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             refreshSettingsWindowIfOpen()
             return
         }
+        let toggled = applyClaudeDirectUsageToggle(
+            enabled: enabled,
+            usageCommand: config.usageCommand,
+            providers: providers,
+            state: usageState
+        )
+        providers = toggled.providers
+        usageState = toggled.state
         if !enabled && config.usageCommand.isEmpty {
-            providers.removeAll { $0.provider == "claude" }
             showUsage()
         }
         refreshSettingsWindowIfOpen()
@@ -5131,6 +5144,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             reportError("설정 저장 실패", error)
             refreshSettingsWindowIfOpen()
             return
+        }
+        if shouldHide {
+            usageState.dropProvider(id)
         }
         showUsage()
         refreshSettingsWindowIfOpen()
