@@ -4049,13 +4049,22 @@ do {
           && oldNameLines.isEmpty)
 
     // 옛 설정 영역·폴더 이전 (임시 영역·임시 폴더만 사용)
-    let copied = legacyDefaultsToCopy(current: [:], legacy: ["docklab.startAtLoginAttempted": true, "resourceStyle": "gauge"])
+    let copied = legacyDefaultsToCopy(current: [:], legacy: ["docklab.sample": true, "resourceStyle": "gauge"])
     check("설정 이전 판단: 새 영역이 비었고 옛 값이 있을 때만, 옛 이름 키는 새 이름으로",
           copied?.count == 2
-          && copied?[startAtLoginAttemptedDefaultsKey] as? Bool == true
+          && copied?["snikt.sample"] as? Bool == true
           && copied?[resourceStyleDefaultsKey] as? String == "gauge"
           && legacyDefaultsToCopy(current: ["resourceStyle": "number"], legacy: ["resourceStyle": "gauge"]) == nil
           && legacyDefaultsToCopy(current: [:], legacy: [:]) == nil)
+    let onceOnly: [String: Any] = ["docklab.startAtLoginAttempted": true, "accessibilityPrompted": true]
+    let withoutOnce = legacyDefaultsToCopy(current: [:], legacy: onceOnly.merging(["docklab.sample": 7, "resourceStyle": "gauge"]) { $1 })
+    check("설정 이전 제외: 자동 시작 시도·손쉬운 사용 요청 기록은 빼고 나머지 키는 그대로 복사",
+          withoutOnce?.count == 2
+          && withoutOnce?[startAtLoginAttemptedDefaultsKey] == nil
+          && withoutOnce?[accessibilityPromptedDefaultsKey] == nil
+          && withoutOnce?["snikt.sample"] as? Int == 7
+          && withoutOnce?["resourceStyle"] as? String == "gauge"
+          && legacyDefaultsToCopy(current: [:], legacy: onceOnly) == nil)
 
     let migrateRoot = fm.temporaryDirectory.appending(path: "snikt-migrate-\(UUID().uuidString)")
     let oldDir = migrateRoot.appending(path: "old"), newDir = migrateRoot.appending(path: "new")

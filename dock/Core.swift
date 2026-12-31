@@ -2844,12 +2844,17 @@ let legacyDefaultsDomain = "lab.docklab"
 let legacyDefaultsKeyPrefix = "docklab."
 let legacySupportFolderName = "DockLab"
 
-/// 새 설정 영역이 비어 있고 옛 영역에 값이 있을 때만 새 영역에 쓸 값을 돌려준다. 옛 이름이 붙은 키는 새 이름으로 바꾼다.
+/// 새 앱에서 다시 해야 하는 일의 기록이라 옮기지 않는 키(새 이름 기준). 번들 ID 가 바뀌어 macOS 에는 새 앱이므로 로그인 자동 시작 등록과 손쉬운 사용 요청을 한 번 더 해야 한다.
+let legacyDefaultsKeysNotCopied: Set<String> = [startAtLoginAttemptedDefaultsKey, accessibilityPromptedDefaultsKey]
+
+/// 새 설정 영역이 비어 있고 옛 영역에 옮길 값이 있을 때만 새 영역에 쓸 값을 돌려준다. 옛 이름이 붙은 키는 새 이름으로 바꾼다.
 func legacyDefaultsToCopy(current: [String: Any], legacy: [String: Any]) -> [String: Any]? {
-    guard current.isEmpty, !legacy.isEmpty else { return nil }
-    return Dictionary(uniqueKeysWithValues: legacy.map { key, value in
+    guard current.isEmpty else { return nil }
+    let renamed = Dictionary(uniqueKeysWithValues: legacy.map { key, value in
         (key.hasPrefix(legacyDefaultsKeyPrefix) ? "snikt." + key.dropFirst(legacyDefaultsKeyPrefix.count) : key, value)
     })
+    let next = renamed.filter { !legacyDefaultsKeysNotCopied.contains($0.key) }
+    return next.isEmpty ? nil : next
 }
 
 /// 첫 실행(새 설정 영역이 비어 있음)에 옛 설정 영역과 설정 폴더의 파일을 새 자리로 복사한다. 옛 값·파일은 지우지 않고, 새 자리에 있는 것은 덮어쓰지 않는다.
