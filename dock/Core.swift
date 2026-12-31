@@ -430,8 +430,8 @@ enum WidgetsPerSet: String, CaseIterable, Equatable, Hashable, Sendable, Codable
 
 /// 설정·서랍 배치·Dock 복구 파일을 두는 폴더. 시험은 환경 변수로 다른 폴더를 쓴다.
 func appSupportDirectory(env: [String: String] = ProcessInfo.processInfo.environment) -> URL {
-    env["DOCKLAB_SUPPORT_DIR"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
-        ?? URL.applicationSupportDirectory.appending(path: "DockLab")
+    env["SNIKT_SUPPORT_DIR"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+        ?? URL.applicationSupportDirectory.appending(path: "Snikt")
 }
 
 struct Config: Codable, Equatable {
@@ -493,13 +493,13 @@ struct Config: Codable, Equatable {
         env: [String: String] = ProcessInfo.processInfo.environment
     ) -> URL {
         if let explicit { return explicit }
-        if let envDir = env["DOCKLAB_BACKUP_DIR"], !envDir.isEmpty {
+        if let envDir = env["SNIKT_BACKUP_DIR"], !envDir.isEmpty {
             return URL(fileURLWithPath: (envDir as NSString).expandingTildeInPath)
         }
-        if let supportDir = env["DOCKLAB_SUPPORT_DIR"], !supportDir.isEmpty {
+        if let supportDir = env["SNIKT_SUPPORT_DIR"], !supportDir.isEmpty {
             return URL(fileURLWithPath: (supportDir as NSString).expandingTildeInPath).appending(path: "backup")
         }
-        return FileManager.default.homeDirectoryForCurrentUser.appending(path: ".baton/backup")
+        return URL.applicationSupportDirectory.appending(path: "Snikt/backup")
     }
 
     static var defaultBackupDirectory: URL {
@@ -517,7 +517,7 @@ struct Config: Codable, Equatable {
         try FileManager.default.createDirectory(at: backupDir, withIntermediateDirectories: true)
         if let existing = try? FileManager.default.contentsOfDirectory(at: backupDir, includingPropertiesForKeys: nil) {
             if let match = existing.first(where: {
-                $0.lastPathComponent.hasPrefix("docklab-config-")
+                $0.lastPathComponent.hasPrefix("snikt-config-")
                     && $0.pathExtension == "json"
                     && (try? Data(contentsOf: $0)) == originalData
             }) {
@@ -528,10 +528,10 @@ struct Config: Codable, Equatable {
         fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "yyyy-MM-dd-HHmmss"
         let stamp = fmt.string(from: now)
-        var candidate = backupDir.appendingPathComponent("docklab-config-\(stamp).json")
+        var candidate = backupDir.appendingPathComponent("snikt-config-\(stamp).json")
         var suffix = 2
         while FileManager.default.fileExists(atPath: candidate.path) {
-            candidate = backupDir.appendingPathComponent("docklab-config-\(stamp)-\(suffix).json")
+            candidate = backupDir.appendingPathComponent("snikt-config-\(stamp)-\(suffix).json")
             suffix += 1
         }
         try originalData.write(to: candidate, options: .atomic)
@@ -2827,7 +2827,7 @@ func readPersistedResourceStyle(
     env: [String: String] = ProcessInfo.processInfo.environment
 ) -> ResourceStyle {
     resolveResourceStyle(
-        envValue: env["DOCKLAB_RESOURCE_STYLE"],
+        envValue: env["SNIKT_RESOURCE_STYLE"],
         defaultsValue: defaults.string(forKey: resourceStyleDefaultsKey)
     )
 }
@@ -2836,7 +2836,41 @@ func savePersistedResourceStyle(_ style: ResourceStyle, defaults: UserDefaults) 
     defaults.set(style.rawValue, forKey: resourceStyleDefaultsKey)
 }
 
-let dockLabDefaultsDomain = "lab.docklab"
+let sniktDefaultsDomain = "io.github.lokihost.snikt"
+
+// MARK: 옛 이름(0.11 이하)의 설정 이전
+
+let legacyDefaultsDomain = "lab.docklab"
+let legacyDefaultsKeyPrefix = "docklab."
+let legacySupportFolderName = "DockLab"
+
+/// 새 설정 영역이 비어 있고 옛 영역에 값이 있을 때만 새 영역에 쓸 값을 돌려준다. 옛 이름이 붙은 키는 새 이름으로 바꾼다.
+func legacyDefaultsToCopy(current: [String: Any], legacy: [String: Any]) -> [String: Any]? {
+    guard current.isEmpty, !legacy.isEmpty else { return nil }
+    return Dictionary(uniqueKeysWithValues: legacy.map { key, value in
+        (key.hasPrefix(legacyDefaultsKeyPrefix) ? "snikt." + key.dropFirst(legacyDefaultsKeyPrefix.count) : key, value)
+    })
+}
+
+/// 첫 실행(새 설정 영역이 비어 있음)에 옛 설정 영역과 설정 폴더의 파일을 새 자리로 복사한다. 옛 값·파일은 지우지 않고, 새 자리에 있는 것은 덮어쓰지 않는다.
+func migrateLegacySettings(defaults: UserDefaults, domain: String, legacyDomain: String,
+                           supportDir: URL, legacySupportDir: URL) throws {
+    let current = defaults.persistentDomain(forName: domain) ?? [:]
+    guard current.isEmpty else { return }
+    let fm = FileManager.default
+    if !fm.fileExists(atPath: supportDir.appending(path: "config.json").path) {
+        for name in ["config.json", "drawer.json", "dock-restore.json"] {
+            let from = legacySupportDir.appending(path: name), to = supportDir.appending(path: name)
+            guard fm.fileExists(atPath: from.path), !fm.fileExists(atPath: to.path) else { continue }
+            try fm.createDirectory(at: supportDir, withIntermediateDirectories: true)
+            try fm.copyItem(at: from, to: to)
+        }
+    }
+    if let next = legacyDefaultsToCopy(current: current, legacy: defaults.persistentDomain(forName: legacyDomain) ?? [:]) {
+        defaults.setPersistentDomain(next, forName: domain)
+    }
+}
+
 let accessibilityPromptedDefaultsKey = "accessibilityPrompted"
 let accessibilitySystemSettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
 
@@ -2884,10 +2918,10 @@ func requestAccessibilityPermissionOnceIfNeeded(
     )
 }
 
-/// 격리 실행(`DOCKLAB_SUPPORT_DIR`) 시 손쉬운 사용 허용 여부를 환경변수에서 해석한다.
+/// 격리 실행(`SNIKT_SUPPORT_DIR`) 시 손쉬운 사용 허용 여부를 환경변수에서 해석한다.
 /// 값이 없거나 비어 있으면 미허용(`false`)이다.
 func resolveIsolatedAccessibilityTrusted(env: [String: String]) -> Bool {
-    let raw = env["DOCKLAB_TEST_AX_TRUSTED"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let raw = env["SNIKT_TEST_AX_TRUSTED"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return raw == "1" || raw.lowercased() == "true"
 }
 
@@ -4043,8 +4077,8 @@ enum StartAtLoginSyncAction: Equatable, Sendable {
     case unregister
 }
 
-let startAtLoginAttemptedDefaultsKey = "docklab.startAtLoginAttempted"
-let startAtLoginErrorDefaultsKey = "docklab.startAtLoginLastError"
+let startAtLoginAttemptedDefaultsKey = "snikt.startAtLoginAttempted"
+let startAtLoginErrorDefaultsKey = "snikt.startAtLoginLastError"
 
 func loadPersistedStartAtLoginError(defaults: UserDefaults) -> String? {
     guard let msg = defaults.string(forKey: startAtLoginErrorDefaultsKey), !msg.isEmpty else { return nil }
@@ -4059,9 +4093,9 @@ func savePersistedStartAtLoginError(_ message: String?, defaults: UserDefaults) 
     }
 }
 
-/// `/Applications` 설치본이고 `DOCKLAB_SUPPORT_DIR` 격리 실행이 아닐 때만 로그인 항목을 다룬다.
+/// `/Applications` 설치본이고 `SNIKT_SUPPORT_DIR` 격리 실행이 아닐 때만 로그인 항목을 다룬다.
 func canManageStartAtLogin(bundlePath: String, env: [String: String]) -> Bool {
-    if let support = env["DOCKLAB_SUPPORT_DIR"], !support.isEmpty { return false }
+    if let support = env["SNIKT_SUPPORT_DIR"], !support.isEmpty { return false }
     let standardized = URL(fileURLWithPath: bundlePath).standardizedFileURL.path
     return standardized.hasPrefix("/Applications/") && standardized.hasSuffix(".app")
 }
@@ -4139,15 +4173,15 @@ func smartHideDockRect(visibleBarFrame: CGRect, headroom: NSEdgeInsets) -> CGRec
 }
 
 /// 주 화면의 현재 공간에서 일반 앱 창이 Dock 자리와 겹치는지(또는 전체 화면인지) 판정한다.
-/// 최소화·숨긴 앱·DockLab 자신·바탕화면 층(layer != 0)·다른 화면 창은 제외한다.
+/// 최소화·숨긴 앱·Snikt 자신·바탕화면 층(layer != 0)·다른 화면 창은 제외한다.
 func smartHideHasOverlappingWindow(windows: [SmartHideWindowInfo],
                                      dockFrame: CGRect,
                                      screen: CGRect,
-                                     dockLabPID: pid_t) -> Bool {
+                                     sniktPID: pid_t) -> Bool {
     guard dockFrame.width > 0, dockFrame.height > 0,
           screen.width > 0, screen.height > 0 else { return false }
     for w in windows {
-        guard w.ownerPID != dockLabPID else { continue }
+        guard w.ownerPID != sniktPID else { continue }
         guard !w.isMinimized, !w.isHiddenApp, w.isRegularApp, w.isOnScreen else { continue }
         guard w.layer == 0 else { continue }
         guard w.bounds.width > 0, w.bounds.height > 0 else { continue }

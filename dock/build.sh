@@ -7,16 +7,16 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp ../assets/icons/Snikt.icns ../assets/icons/claude.svg ../assets/icons/codex.svg ../assets/icons/gemini.svg ../assets/icons/grok.svg "$app/Contents/Resources/"
 swiftc -swift-version 6 -O -warnings-as-errors -target arm64-apple-macos26.0 \
-    Core.swift Usage.swift main.swift -o "$app/Contents/MacOS/DockLab"
+    Core.swift Usage.swift main.swift -o "$app/Contents/MacOS/Snikt"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-    <key>CFBundleIdentifier</key><string>lab.docklab</string>
+    <key>CFBundleIdentifier</key><string>io.github.lokihost.snikt</string>
     <key>CFBundleName</key><string>Snikt</string>
     <key>CFBundleDisplayName</key><string>Snikt</string>
     <key>CFBundleIconFile</key><string>Snikt</string>
-    <key>CFBundleExecutable</key><string>DockLab</string>
+    <key>CFBundleExecutable</key><string>Snikt</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$version</string>
@@ -27,10 +27,6 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 # 서명이 같아야 다시 설치해도 손쉬운 사용 같은 허가가 유지된다.
-sign_id="${SIGN_ID:-Baton Local Signing}"
-if [ "$sign_id" != - ] && ! security find-identity -v -p codesigning | grep -qF -- "\"$sign_id\""; then
-    echo "경고: 서명 인증서 '$sign_id' 가 없어 ad-hoc 으로 서명합니다(install.sh 는 설치를 거절합니다)." >&2
-    sign_id=-
-fi
-codesign --force --sign "$sign_id" "$app"
+# SNIKT_SIGN_ID 가 없으면 ad-hoc(-) 으로 서명한다.
+codesign --force --sign "${SNIKT_SIGN_ID:--}" "$app"
 echo "만듦: $app"

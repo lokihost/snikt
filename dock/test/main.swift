@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 
 let isolatedTestBackupRoot = FileManager.default.temporaryDirectory.appendingPathComponent("dock-test-backups-\(UUID().uuidString)")
-setenv("DOCKLAB_BACKUP_DIR", isolatedTestBackupRoot.path, 1)
+setenv("SNIKT_BACKUP_DIR", isolatedTestBackupRoot.path, 1)
 
 var failures = 0
 var checks = 0
@@ -1265,8 +1265,8 @@ let day = Date(timeIntervalSince1970: 1_798_416_000)  // 2026-12-28 00:00 UTC
 check("시각", timeText(nil) == "—" && timeText(day.addingTimeInterval(3600), now: day, calendar: utc) == "01:00"
     && timeText(day.addingTimeInterval(86400), now: day, calendar: utc) == "12월 29일 (화) 00:00")
 
-// 실제 baton usage --json 출력 모양(개인 정보 제거): billing 만 있음 / session·weekly 있음 / 셋 다 없음
-let batonUsageFixture = try parse("""
+// 실제 usageCommand 출력 모양(개인 정보 제거): billing 만 있음 / session·weekly 있음 / 셋 다 없음
+let usageCommandFixture = try parse("""
 [
   {
     "provider": "claude",
@@ -1345,24 +1345,24 @@ let batonUsageFixture = try parse("""
   }
 ]
 """)
-check("실제 baton usage 모양: available 공급자 4개만 남음",
-      batonUsageFixture.map(\.provider) == ["claude", "codex", "cursor", "gemini"])
+check("실제 usageCommand 출력 모양: available 공급자 4개만 남음",
+      usageCommandFixture.map(\.provider) == ["claude", "codex", "cursor", "gemini"])
 check("billing 만 있음(Grok): 한도 100−totalPercentUsed 및 cycleEnd 초기화 시각",
-      batonUsageFixture[2].meters.count == 1
-      && batonUsageFixture[2].meters[0].name == "한도"
-      && abs(batonUsageFixture[2].meters[0].leftPct - (100 - 4.85373781148429)) < 1e-9
-      && percentText(batonUsageFixture[2].meters[0].leftPct) == "95%"
-      && billingResetText(batonUsageFixture[2], now: day, calendar: utc) == "1월 5일 (화) 01:42")
+      usageCommandFixture[2].meters.count == 1
+      && usageCommandFixture[2].meters[0].name == "한도"
+      && abs(usageCommandFixture[2].meters[0].leftPct - (100 - 4.85373781148429)) < 1e-9
+      && percentText(usageCommandFixture[2].meters[0].leftPct) == "95%"
+      && billingResetText(usageCommandFixture[2], now: day, calendar: utc) == "1월 5일 (화) 01:42")
 check("session·weekly 있음: billing 이 같이 있어도 세션·주간만 쓰고 한도는 안 보임",
-      batonUsageFixture[0].meters.map(\.name) == ["주간"]
-      && billingResetText(batonUsageFixture[0], now: day, calendar: utc) == "—"
-      && batonUsageFixture[3].meters.map(\.name) == ["세션", "주간"]
-      && billingResetText(batonUsageFixture[3], now: day, calendar: utc) == "—")
+      usageCommandFixture[0].meters.map(\.name) == ["주간"]
+      && billingResetText(usageCommandFixture[0], now: day, calendar: utc) == "—"
+      && usageCommandFixture[3].meters.map(\.name) == ["세션", "주간"]
+      && billingResetText(usageCommandFixture[3], now: day, calendar: utc) == "—")
 check("셋 다 없음(Codex): 빈 meters 및 초기화 시각 —",
-      batonUsageFixture[1].meters.isEmpty
-      && resetText(batonUsageFixture[1].session, now: day, calendar: utc) == "—"
-      && resetText(batonUsageFixture[1].weekly, now: day, calendar: utc) == "—"
-      && billingResetText(batonUsageFixture[1], now: day, calendar: utc) == "—")
+      usageCommandFixture[1].meters.isEmpty
+      && resetText(usageCommandFixture[1].session, now: day, calendar: utc) == "—"
+      && resetText(usageCommandFixture[1].weekly, now: day, calendar: utc) == "—"
+      && billingResetText(usageCommandFixture[1], now: day, calendar: utc) == "—")
 let clampedBilling = try parse("""
 [{"provider":"x","label":"X","available":true,"billing":{"totalPercentUsed":125,"cycleEnd":0}},
  {"provider":"y","label":"Y","available":true,"billing":{"totalPercentUsed":-15,"cycleEnd":null}}]
@@ -1375,7 +1375,7 @@ check("billing 범위 밖 % 는 0~100 으로 자르고 cycleEnd<=0 은 — 처�
 
 // 설정
 let folder = FileManager.default.temporaryDirectory.appendingPathComponent("dock-test-\(UUID().uuidString)")
-let file = folder.appendingPathComponent("DockLab/config.json")
+let file = folder.appendingPathComponent("Snikt/config.json")
 check("없으면 기본값으로 만듦", try Config.load(from: file) == Config() && FileManager.default.fileExists(atPath: file.path))
 check("만든 파일을 다시 읽음", try Config.load(from: file) == Config())
 try Data(#"{"usageCommand":["/bin/x","--json"],"icons":{"a":"/a.png"},"unknown":1}"#.utf8).write(to: file)
@@ -1439,7 +1439,7 @@ for badJSON in [#"{"blocks":"#, #"{"blocks":[{"type":"clock"}]}"#, #"{"usageComm
 }
 
 // must 3 회귀: 복구 파일 원자적 저장 + 기존 정상 파일 비덮어쓰기 + 0바이트·깨진 복구 파일 시 숨김 중단 및 파일 보존
-let restoreFile = folder.appendingPathComponent("DockLab/dock-restore.json")
+let restoreFile = folder.appendingPathComponent("Snikt/dock-restore.json")
 let firstSaved = DockDefaults(autohide: false, autohideDelay: nil)
 check("복구 파일 첫 저장(임시 파일 정리 포함)",
       try saveDockRestore(firstSaved, to: restoreFile) == true
@@ -1760,7 +1760,7 @@ check("앱 서랍 끌기 판정(위=폴더·사이=순서 이동)·폴더 1개 �
       && drawerEdgePageTurn(x: 700, screenWidth: 1440, currentPage: 1, pageCount: 3) == nil)
 
 let drawerTempDir = FileManager.default.temporaryDirectory.appendingPathComponent("drawer-json-\(UUID().uuidString)")
-let drawerFile = drawerTempDir.appendingPathComponent("DockLab/drawer.json")
+let drawerFile = drawerTempDir.appendingPathComponent("Snikt/drawer.json")
 check("drawer.json 이 없으면 nil 반환", try DrawerConfig.load(from: drawerFile) == nil)
 try DrawerConfig.save(items: sampleDrawerItems, to: drawerFile)
 check("drawer.json 저장 및 재읽기", try DrawerConfig.load(from: drawerFile)?.items == sampleDrawerItems)
@@ -2322,9 +2322,9 @@ do {
           && evaluateAutoHideDecision(leftAllCtx) == .scheduleHide(delay: 0.40)
           && evaluateAutoHideDecision(disabledWhileHiddenCtx) == .showImmediately)
 
-    // 0.6 다중 apps 블록 단일 판 병합 + ~/.baton/backup/ 날짜 1회 백업 + 두 번째 apps 블록 생성 방지 검증
+    // 0.6 다중 apps 블록 단일 판 병합 + 백업 폴더에 날짜 1회 백업 + 두 번째 apps 블록 생성 방지 검증
     let mergeTempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("dock-merge-\(UUID().uuidString)")
-    let mergeConfigURL = mergeTempRoot.appendingPathComponent("DockLab/config.json")
+    let mergeConfigURL = mergeTempRoot.appendingPathComponent("Snikt/config.json")
     let mergeBackupDir = mergeTempRoot.appendingPathComponent("backup")
     try FileManager.default.createDirectory(at: mergeConfigURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     let multiAppsRawJSON = #"""
@@ -2333,7 +2333,7 @@ do {
         {"type": "usage", "uExtra": 9},
         {"type": "apps", "apps": ["com.apple.finder", {"folder": "도구", "apps": ["com.apple.Terminal", "com.apple.ActivityMonitor"], "fExtra": "ok"}, "com.apple.Safari"], "color": 1},
         {"type": "running", "rExtra": 7},
-        {"type": "apps", "title": "개발", "apps": ["com.apple.Safari", "com.apple.ActivityMonitor", "dev.baton.desktop", {"folder": "작업", "apps": ["com.apple.finder", "com.dev.one", "com.dev.two"]}, {"folder": "단일해제", "apps": ["com.apple.Safari", "com.dev.solo"]}]},
+        {"type": "apps", "title": "개발", "apps": ["com.apple.Safari", "com.apple.ActivityMonitor", "com.example.desktop", {"folder": "작업", "apps": ["com.apple.finder", "com.dev.one", "com.dev.two"]}, {"folder": "단일해제", "apps": ["com.apple.Safari", "com.dev.solo"]}]},
         {"type": "trash"}
       ],
       "customTop": "keep"
@@ -2358,7 +2358,7 @@ do {
         .app("com.apple.finder"),
         .folder(AppFolder(name: "도구", apps: ["com.apple.Terminal", "com.apple.ActivityMonitor"], extraFields: ["fExtra": .string("ok")])),
         .app("com.apple.Safari"),
-        .app("dev.baton.desktop"),
+        .app("com.example.desktop"),
         .folder(AppFolder(name: "작업", apps: ["com.dev.one", "com.dev.two"])),
         .folder(AppFolder(name: "단일해제", apps: ["com.dev.solo"])),
     ]
@@ -2371,7 +2371,7 @@ do {
           && reloadedMerged == mergedLoaded
           && backupFiles1.count == 1
           && backupFiles2.count == 1
-          && backupFiles1[0].lastPathComponent.hasPrefix("docklab-config-2026-12-")
+          && backupFiles1[0].lastPathComponent.hasPrefix("snikt-config-2026-12-")
           && savedBackupData == originalMultiData
           && (diskAfterMergeRaw?["customTop"] as? String) == "keep"
           && diskBlocksAfterMerge?.count == 3
@@ -2382,7 +2382,7 @@ do {
 
     // 0.6 단일 apps + 별도 trash 레거시 설정 마이그레이션(백업 1회) 및 [앱 서랍] → 고정 앱들 → [휴지통] 가로·세로/드래그 경계 검증
     let singleTrashRoot = FileManager.default.temporaryDirectory.appendingPathComponent("dock-single-trash-\(UUID().uuidString)")
-    let singleTrashConfigURL = singleTrashRoot.appendingPathComponent("DockLab/config.json")
+    let singleTrashConfigURL = singleTrashRoot.appendingPathComponent("Snikt/config.json")
     let singleTrashBackupDir = singleTrashRoot.appendingPathComponent("backup")
     try FileManager.default.createDirectory(at: singleTrashConfigURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     let legacySingleWithTrash = Data(#"{"blocks":[{"type":"apps","title":"고정","apps":["com.apple.finder","com.apple.Safari"]},{"type":"running"},{"type":"usage"},{"type":"trash"}]}"#.utf8)
@@ -2489,7 +2489,7 @@ do {
 
     // 리뷰 1 must 1 회귀: 다중 apps 병합 시 중복 제거 뒤 1개 남은 폴더(이름·추가 키), 원래 빈 폴더, 첫 블록 제목, 두 번째 블록의 비중복 추가 키 보존
     let r1Root = FileManager.default.temporaryDirectory.appendingPathComponent("dock-r1-must1-\(UUID().uuidString)")
-    let r1ConfigURL = r1Root.appendingPathComponent("DockLab/config.json")
+    let r1ConfigURL = r1Root.appendingPathComponent("Snikt/config.json")
     let r1BackupDir = r1Root.appendingPathComponent("backup")
     try FileManager.default.createDirectory(at: r1ConfigURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     let r1RawJSON = #"""
@@ -2559,7 +2559,7 @@ do {
 
     // 리뷰 1 should 3 회귀: 백업이나 저장이 실패해도 원본 파일은 보존하고 병합된 설정을 메모리에 돌려주며 migrationError 보고
     let r1FailRoot = FileManager.default.temporaryDirectory.appendingPathComponent("dock-r1-should3-\(UUID().uuidString)")
-    let r1FailConfigURL = r1FailRoot.appendingPathComponent("DockLab/config.json")
+    let r1FailConfigURL = r1FailRoot.appendingPathComponent("Snikt/config.json")
     let r1BlockedBackupFile = r1FailRoot.appendingPathComponent("not-a-directory")
     try FileManager.default.createDirectory(at: r1FailConfigURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     try Data("block".utf8).write(to: r1BlockedBackupFile) // 파일이 가로막아 백업 폴더 생성 실패 유도
@@ -2574,12 +2574,12 @@ do {
           && fallbackLoaded.migrationError != nil
           && diskStillOriginal)
 
-    // 리뷰 1 nit 4 회귀: DOCKLAB_SUPPORT_DIR 만 지정한 격리 실행은 실제 ~/.baton/backup 대신 지원 폴더 아래 backup 사용
-    let defaultHomeBackup = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".baton/backup")
-    check("리뷰 1 nit 4: DOCKLAB_SUPPORT_DIR 지정 시 백업 경로가 지원 폴더 하위 backup 으로 자동 격리됨",
-          Config.resolvedBackupDirectory(explicit: nil, env: ["DOCKLAB_SUPPORT_DIR": "/tmp/iso-dock"]) == URL(fileURLWithPath: "/tmp/iso-dock/backup")
-          && Config.resolvedBackupDirectory(explicit: nil, env: ["DOCKLAB_SUPPORT_DIR": "/tmp/iso-dock", "DOCKLAB_BACKUP_DIR": "/tmp/custom-bak"]) == URL(fileURLWithPath: "/tmp/custom-bak")
-          && Config.resolvedBackupDirectory(explicit: URL(fileURLWithPath: "/tmp/exp"), env: ["DOCKLAB_BACKUP_DIR": "/tmp/custom-bak"]) == URL(fileURLWithPath: "/tmp/exp")
+    // 리뷰 1 nit 4 회귀: SNIKT_SUPPORT_DIR 만 지정한 격리 실행은 실제 백업 폴더 대신 지원 폴더 아래 backup 사용
+    let defaultHomeBackup = URL.applicationSupportDirectory.appending(path: "Snikt/backup")
+    check("리뷰 1 nit 4: SNIKT_SUPPORT_DIR 지정 시 백업 경로가 지원 폴더 하위 backup 으로 자동 격리됨",
+          Config.resolvedBackupDirectory(explicit: nil, env: ["SNIKT_SUPPORT_DIR": "/tmp/iso-dock"]) == URL(fileURLWithPath: "/tmp/iso-dock/backup")
+          && Config.resolvedBackupDirectory(explicit: nil, env: ["SNIKT_SUPPORT_DIR": "/tmp/iso-dock", "SNIKT_BACKUP_DIR": "/tmp/custom-bak"]) == URL(fileURLWithPath: "/tmp/custom-bak")
+          && Config.resolvedBackupDirectory(explicit: URL(fileURLWithPath: "/tmp/exp"), env: ["SNIKT_BACKUP_DIR": "/tmp/custom-bak"]) == URL(fileURLWithPath: "/tmp/exp")
           && Config.resolvedBackupDirectory(explicit: nil, env: [:]) == defaultHomeBackup)
 
     // 0.7 회귀 A: 앱 서랍 페이지 넘김(고무줄·끌기 거리/속도·가로/세로 트랙패드·관성 차단·마우스 휠)
@@ -2666,7 +2666,7 @@ do {
 
     // 0.8 A: 로그인 시 자동 시작 (config 기본값·/Applications+격리 경계·동기화 판정·메뉴 표시)
     do {
-        let tmp08 = FileManager.default.temporaryDirectory.appending(path: "docklab-08-\(UUID().uuidString)")
+        let tmp08 = FileManager.default.temporaryDirectory.appending(path: "snikt-08-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tmp08, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp08) }
         let loginCfgURL = tmp08.appending(path: "login-config.json")
@@ -2679,9 +2679,9 @@ do {
               && updatedOff.startAtLogin == false
               && reloadedOff.startAtLogin == false)
 
-        check("0.8 A: /Applications + DOCKLAB_SUPPORT_DIR 격리 경계",
+        check("0.8 A: /Applications + SNIKT_SUPPORT_DIR 격리 경계",
               canManageStartAtLogin(bundlePath: "/Applications/Snikt.app", env: [:]) == true
-              && canManageStartAtLogin(bundlePath: "/Applications/Snikt.app", env: ["DOCKLAB_SUPPORT_DIR": "/tmp/test"]) == false
+              && canManageStartAtLogin(bundlePath: "/Applications/Snikt.app", env: ["SNIKT_SUPPORT_DIR": "/tmp/test"]) == false
               && canManageStartAtLogin(bundlePath: "/Users/example/build/Snikt.app", env: [:]) == false
               && canManageStartAtLogin(bundlePath: "/tmp/Snikt.app", env: [:]) == false)
 
@@ -2708,7 +2708,7 @@ do {
               && mError.enabled && !mError.checked && mError.title.contains("등록 실패")
               && mErrorNotFound.enabled && !mErrorNotFound.checked && mErrorNotFound.title.contains("등록 실패"))
 
-        let suiteName = "lab.docklab.test.startAtLogin.\(UUID().uuidString)"
+        let suiteName = "io.github.lokihost.snikt.test.startAtLogin.\(UUID().uuidString)"
         let isolatedDefaults = UserDefaults(suiteName: suiteName)!
         defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
         let initiallyNil = loadPersistedStartAtLoginError(defaults: isolatedDefaults) == nil
@@ -2732,7 +2732,7 @@ do {
 
     // 0.8 B: 스마트 가리기 (hideMode 호환·좌표 변환·4방향 겹침/살짝 닿음/제외/전체화면·유지 시간 판정)
     do {
-        let tmp08b = FileManager.default.temporaryDirectory.appending(path: "docklab-08b-\(UUID().uuidString)")
+        let tmp08b = FileManager.default.temporaryDirectory.appending(path: "snikt-08b-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tmp08b, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp08b) }
         let hideCfgURL = tmp08b.appending(path: "hidemode-config.json")
@@ -2770,20 +2770,20 @@ do {
         let visibleDockOnly = smartHideDockRect(visibleBarFrame: bottomWithHeadroom, headroom: bottomHeadroomInsets)
         check("0.8 B: 스마트 가리기 투명 여유 제외(y=85 창 미겹침·y=80 창 겹침)",
               visibleDockOnly == CGRect(x: 560, y: 8, width: 800, height: 73)
-              && !smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 85, width: 500, height: 400))], dockFrame: visibleDockOnly, screen: screen, dockLabPID: dockPID)
-              && smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 80, width: 500, height: 400))], dockFrame: visibleDockOnly, screen: screen, dockLabPID: dockPID))
+              && !smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 85, width: 500, height: 400))], dockFrame: visibleDockOnly, screen: screen, sniktPID: dockPID)
+              && smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 80, width: 500, height: 400))], dockFrame: visibleDockOnly, screen: screen, sniktPID: dockPID))
 
         check("0.8 B: 4방향 겹침·살짝 닿음(1pt)·바깥 경계 미겹침",
-              smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 80, width: 500, height: 400))], dockFrame: dockBottom, screen: screen, dockLabPID: dockPID)
-              && !smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 81, width: 500, height: 400))], dockFrame: dockBottom, screen: screen, dockLabPID: dockPID)
-              && smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 700, width: 500, height: 420))], dockFrame: dockTop, screen: screen, dockLabPID: dockPID)
-              && !smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 700, width: 500, height: 419))], dockFrame: dockTop, screen: screen, dockLabPID: dockPID)
-              && smartHideHasOverlappingWindow(windows: [win(CGRect(x: 80, y: 300, width: 500, height: 400))], dockFrame: dockLeft, screen: screen, dockLabPID: dockPID)
-              && !smartHideHasOverlappingWindow(windows: [win(CGRect(x: 81, y: 300, width: 500, height: 400))], dockFrame: dockLeft, screen: screen, dockLabPID: dockPID)
-              && smartHideHasOverlappingWindow(windows: [win(CGRect(x: 1400, y: 300, width: 440, height: 400))], dockFrame: dockRight, screen: screen, dockLabPID: dockPID)
-              && !smartHideHasOverlappingWindow(windows: [win(CGRect(x: 1400, y: 300, width: 439, height: 400))], dockFrame: dockRight, screen: screen, dockLabPID: dockPID))
+              smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 80, width: 500, height: 400))], dockFrame: dockBottom, screen: screen, sniktPID: dockPID)
+              && !smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 81, width: 500, height: 400))], dockFrame: dockBottom, screen: screen, sniktPID: dockPID)
+              && smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 700, width: 500, height: 420))], dockFrame: dockTop, screen: screen, sniktPID: dockPID)
+              && !smartHideHasOverlappingWindow(windows: [win(CGRect(x: 600, y: 700, width: 500, height: 419))], dockFrame: dockTop, screen: screen, sniktPID: dockPID)
+              && smartHideHasOverlappingWindow(windows: [win(CGRect(x: 80, y: 300, width: 500, height: 400))], dockFrame: dockLeft, screen: screen, sniktPID: dockPID)
+              && !smartHideHasOverlappingWindow(windows: [win(CGRect(x: 81, y: 300, width: 500, height: 400))], dockFrame: dockLeft, screen: screen, sniktPID: dockPID)
+              && smartHideHasOverlappingWindow(windows: [win(CGRect(x: 1400, y: 300, width: 440, height: 400))], dockFrame: dockRight, screen: screen, sniktPID: dockPID)
+              && !smartHideHasOverlappingWindow(windows: [win(CGRect(x: 1400, y: 300, width: 439, height: 400))], dockFrame: dockRight, screen: screen, sniktPID: dockPID))
 
-        check("0.8 B: 제외 대상(최소화·숨긴 앱·DockLab 자신·바탕화면 층·비정규·다른 화면) 및 전체 화면 창",
+        check("0.8 B: 제외 대상(최소화·숨긴 앱·Snikt 자신·바탕화면 층·비정규·다른 화면) 및 전체 화면 창",
               !smartHideHasOverlappingWindow(windows: [
                   win(dockBottom, min: true),
                   win(dockBottom, hid: true),
@@ -2793,11 +2793,11 @@ do {
                   win(dockBottom, reg: false),
                   win(dockBottom, on: false),
                   win(CGRect(x: 2000, y: 0, width: 1000, height: 800)),
-              ], dockFrame: dockBottom, screen: screen, dockLabPID: dockPID)
-              && smartHideHasOverlappingWindow(windows: [win(screen)], dockFrame: dockBottom, screen: screen, dockLabPID: dockPID)
-              && smartHideHasOverlappingWindow(windows: [win(screen)], dockFrame: dockTop, screen: screen, dockLabPID: dockPID)
-              && smartHideHasOverlappingWindow(windows: [win(screen)], dockFrame: dockLeft, screen: screen, dockLabPID: dockPID)
-              && smartHideHasOverlappingWindow(windows: [win(screen)], dockFrame: dockRight, screen: screen, dockLabPID: dockPID))
+              ], dockFrame: dockBottom, screen: screen, sniktPID: dockPID)
+              && smartHideHasOverlappingWindow(windows: [win(screen)], dockFrame: dockBottom, screen: screen, sniktPID: dockPID)
+              && smartHideHasOverlappingWindow(windows: [win(screen)], dockFrame: dockTop, screen: screen, sniktPID: dockPID)
+              && smartHideHasOverlappingWindow(windows: [win(screen)], dockFrame: dockLeft, screen: screen, sniktPID: dockPID)
+              && smartHideHasOverlappingWindow(windows: [win(screen)], dockFrame: dockRight, screen: screen, sniktPID: dockPID))
 
         let smartShownOverlap = AutoHideContext(
             hideMode: .smart, hasOverlappingWindow: true, isCurrentlyHidden: false,
@@ -3006,7 +3006,7 @@ try? FileManager.default.removeItem(at: isolatedTestBackupRoot)
 // MARK: - 0.9 위젯 4개 (설정 호환·자동 크기/페이지 분할·스마트 가리기·위젯별 판정)
 
 do {
-    let tmp09w = FileManager.default.temporaryDirectory.appending(path: "docklab-09w-\(UUID().uuidString)")
+    let tmp09w = FileManager.default.temporaryDirectory.appending(path: "snikt-09w-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: tmp09w, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tmp09w) }
 
@@ -3121,8 +3121,8 @@ do {
         layer: 0, ownerPID: 4321, isMinimized: false, isHiddenApp: false, isRegularApp: true, isOnScreen: true
     )
     check("0.9 위젯 스마트 가리기: 위젯 판 영역과만 겹치는 창도 가리기 판정에 반영",
-          !smartHideHasOverlappingWindow(windows: [winOverWidgetArea], dockFrame: appOnlyDock, screen: screenRect, dockLabPID: 999)
-          && smartHideHasOverlappingWindow(windows: [winOverWidgetArea], dockFrame: withWidgetsDock, screen: screenRect, dockLabPID: 999))
+          !smartHideHasOverlappingWindow(windows: [winOverWidgetArea], dockFrame: appOnlyDock, screen: screenRect, sniktPID: 999)
+          && smartHideHasOverlappingWindow(windows: [winOverWidgetArea], dockFrame: withWidgetsDock, screen: screenRect, sniktPID: 999))
 
     // 7. 음악 위젯 판정 (꺼진 앱 실행 방지·권한 거부 시 재요청 금지·분산 알림/AppleScript 해석)
     check("0.9 음악 위젯: 꺼진 위젯·미실행 앱·권한 거부된 앱에는 AppleScript 실행 안 함",
@@ -3420,13 +3420,13 @@ do {
           && snapBroken.startAtLoginTitle.contains("/Applications"))
 
     // 13. 리소스 표시 방식(defaults resourceStyle) 격리 저장·조회 (실제 defaults 미변경)
-    let resSuiteName = "lab.docklab.test.resourceStyle.\(UUID().uuidString)"
+    let resSuiteName = "io.github.lokihost.snikt.test.resourceStyle.\(UUID().uuidString)"
     let resDefaults = UserDefaults(suiteName: resSuiteName)!
     defer { resDefaults.removePersistentDomain(forName: resSuiteName) }
     let defaultRes = readPersistedResourceStyle(defaults: resDefaults, env: [:])
     savePersistedResourceStyle(.gauge, defaults: resDefaults)
     let savedGauge = readPersistedResourceStyle(defaults: resDefaults, env: [:])
-    let envOverridden = readPersistedResourceStyle(defaults: resDefaults, env: ["DOCKLAB_RESOURCE_STYLE": "hybrid"])
+    let envOverridden = readPersistedResourceStyle(defaults: resDefaults, env: ["SNIKT_RESOURCE_STYLE": "hybrid"])
     check("0.9 설정 창: resourceStyle 격리 defaults 저장·재조회 및 환경변수 우선순위",
           defaultRes == .number && savedGauge == .gauge && envOverridden == .hybrid)
 
@@ -3452,7 +3452,7 @@ do {
           && readmeText.contains("totalPercentUsed"))
 
     // 15. 0.9.1 세트당 위젯 설정: 기본값 2 · 저장 시 모르는 키 보존 · 잘못된 값 거부
-    let wpsDir = FileManager.default.temporaryDirectory.appending(path: "docklab-wps-\(UUID().uuidString)")
+    let wpsDir = FileManager.default.temporaryDirectory.appending(path: "snikt-wps-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: wpsDir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: wpsDir) }
     let wpsURL = wpsDir.appending(path: "config.json")
@@ -3832,7 +3832,7 @@ do {
     }
 
     // 21. 0.9.2 손쉬운 사용 권한 요청: 묻지 않는 조회 없이 hasPrompted 선확인 → 요청 반환값 판정 → 미허용만 기록
-    let axSuiteName = "lab.docklab.test.accessibility.\(UUID().uuidString)"
+    let axSuiteName = "io.github.lokihost.snikt.test.accessibility.\(UUID().uuidString)"
     let axDefaults = UserDefaults(suiteName: axSuiteName)!
     defer { axDefaults.removePersistentDomain(forName: axSuiteName) }
     var fakeTrusted = true
@@ -3913,13 +3913,13 @@ do {
 
     check("0.9.2 격리 기본값 순수 함수: 미지정·빈값·0·false 는 미허용, 1·true 만 허용",
           resolveIsolatedAccessibilityTrusted(env: [:]) == false
-          && resolveIsolatedAccessibilityTrusted(env: ["DOCKLAB_TEST_AX_TRUSTED": ""]) == false
-          && resolveIsolatedAccessibilityTrusted(env: ["DOCKLAB_TEST_AX_TRUSTED": "   "]) == false
-          && resolveIsolatedAccessibilityTrusted(env: ["DOCKLAB_TEST_AX_TRUSTED": "0"]) == false
-          && resolveIsolatedAccessibilityTrusted(env: ["DOCKLAB_TEST_AX_TRUSTED": "false"]) == false
-          && resolveIsolatedAccessibilityTrusted(env: ["DOCKLAB_TEST_AX_TRUSTED": "1"]) == true
-          && resolveIsolatedAccessibilityTrusted(env: ["DOCKLAB_TEST_AX_TRUSTED": "true"]) == true
-          && resolveIsolatedAccessibilityTrusted(env: ["DOCKLAB_TEST_AX_TRUSTED": " TRUE \n"]) == true)
+          && resolveIsolatedAccessibilityTrusted(env: ["SNIKT_TEST_AX_TRUSTED": ""]) == false
+          && resolveIsolatedAccessibilityTrusted(env: ["SNIKT_TEST_AX_TRUSTED": "   "]) == false
+          && resolveIsolatedAccessibilityTrusted(env: ["SNIKT_TEST_AX_TRUSTED": "0"]) == false
+          && resolveIsolatedAccessibilityTrusted(env: ["SNIKT_TEST_AX_TRUSTED": "false"]) == false
+          && resolveIsolatedAccessibilityTrusted(env: ["SNIKT_TEST_AX_TRUSTED": "1"]) == true
+          && resolveIsolatedAccessibilityTrusted(env: ["SNIKT_TEST_AX_TRUSTED": "true"]) == true
+          && resolveIsolatedAccessibilityTrusted(env: ["SNIKT_TEST_AX_TRUSTED": " TRUE \n"]) == true)
 
     // 22. 0.9.2 호출부 회귀 잠금: 두 화면 동일 enum 문구 · 되숨김 타이머 연결 · 권한 요청/설정 열기/앞으로 올 때 갱신
     let appInitBody = extractBody09("override init()")
@@ -4001,7 +4001,7 @@ do {
           && winBecomeKeyBody.contains("refreshControls()")
           && appActiveBody.contains("refreshSettingsWindowIfOpen()"))
 
-    // 23. 0.10.1 Snikt 브랜딩: Info.plist 값(표시 이름·번들 ID·실행 파일·아이콘) · 아이콘 파일 · 보이는 문구 DockLab 부재
+    // 23. 0.10.1 Snikt 브랜딩: Info.plist 값(표시 이름·번들 ID·실행 파일·아이콘) · 아이콘 파일 · 옛 이름 부재
     let buildSh = (try? String(contentsOf: dockDirURL.appending(path: "build.sh"), encoding: .utf8)) ?? ""
     var plistDict: [String: Any] = [:]
     if let xmlStart = buildSh.range(of: "<?xml")?.lowerBound,
@@ -4016,30 +4016,68 @@ do {
     check("0.11.1 Snikt Info.plist 및 아이콘: 표시 이름·번들 ID·실행 파일·아이콘·버전",
           (plistDict["CFBundleName"] as? String) == "Snikt"
           && (plistDict["CFBundleDisplayName"] as? String) == "Snikt"
-          && (plistDict["CFBundleIdentifier"] as? String) == "lab.docklab"
-          && (plistDict["CFBundleExecutable"] as? String) == "DockLab"
+          && (plistDict["CFBundleIdentifier"] as? String) == "io.github.lokihost.snikt"
+          && (plistDict["CFBundleExecutable"] as? String) == "Snikt"
           && (plistDict["CFBundleIconFile"] as? String) == "Snikt"
           && (plistDict["CFBundleShortVersionString"] as? String) == "0.11.1"
           && (plistDict["CFBundleVersion"] as? String) == "0.11.1"
           && buildSh.contains("Snikt.app")
           && buildSh.contains("Snikt.icns")
           && fm.fileExists(atPath: iconsDirURL.appending(path: "Snikt.icns").path)
-          && fm.fileExists(atPath: iconsDirURL.appending(path: "snikt.png").path)
-          && !fm.fileExists(atPath: iconsDirURL.appending(path: "DockLab.icns").path))
+          && fm.fileExists(atPath: iconsDirURL.appending(path: "snikt.png").path))
 
-    let strippedMainLines = stripComments09(mainSrc[...]).split(separator: "\n", omittingEmptySubsequences: false)
-    let strippedCoreLines = stripComments09(coreSrc[...]).split(separator: "\n", omittingEmptySubsequences: false)
-    let unexpectedMainDockLab = strippedMainLines.filter { line in
-        line.contains("DockLab")
-            && !line.contains("edgeSensorPanel.title = \"DockLabEdgeSensor\"")
-    }
-    let unexpectedCoreDockLab = strippedCoreLines.filter { $0.contains("DockLab") && !$0.contains("appending(path: \"DockLab\")") }
-    check("0.10.1 Snikt 보이는 문구: 창·메뉴가 Snikt 이고 사용자 표시 문자열에 DockLab 이 남지 않음",
+    let oldNameLines = (mainSrc + coreSrc + buildSh).split(separator: "\n")
+        .filter { $0.lowercased().contains("docklab") && !$0.hasPrefix("let legacy") }
+    check("Snikt 문구: 창·메뉴가 Snikt 이고 옛 이름은 설정 이전 상수에만 남음",
           mainSrc.contains("panel.title = \"Snikt\"")
           && mainSrc.contains("win.title = \"Snikt 설정\"")
           && mainSrc.contains("(\"Snikt 종료\", #selector(quit))")
-          && unexpectedMainDockLab.isEmpty
-          && unexpectedCoreDockLab.isEmpty)
+          && oldNameLines.isEmpty)
+
+    // 옛 설정 영역·폴더 이전 (임시 영역·임시 폴더만 사용)
+    let copied = legacyDefaultsToCopy(current: [:], legacy: ["docklab.startAtLoginAttempted": true, "resourceStyle": "gauge"])
+    check("설정 이전 판단: 새 영역이 비었고 옛 값이 있을 때만, 옛 이름 키는 새 이름으로",
+          copied?.count == 2
+          && copied?[startAtLoginAttemptedDefaultsKey] as? Bool == true
+          && copied?[resourceStyleDefaultsKey] as? String == "gauge"
+          && legacyDefaultsToCopy(current: ["resourceStyle": "number"], legacy: ["resourceStyle": "gauge"]) == nil
+          && legacyDefaultsToCopy(current: [:], legacy: [:]) == nil)
+
+    let migrateRoot = fm.temporaryDirectory.appending(path: "snikt-migrate-\(UUID().uuidString)")
+    let oldDir = migrateRoot.appending(path: "old"), newDir = migrateRoot.appending(path: "new")
+    let oldDomain = "snikt.test.migrate.old.\(UUID().uuidString)", newDomain = "snikt.test.migrate.new.\(UUID().uuidString)"
+    let std = UserDefaults.standard
+    defer {
+        try? fm.removeItem(at: migrateRoot)
+        std.removePersistentDomain(forName: oldDomain)
+        std.removePersistentDomain(forName: newDomain)
+    }
+    func text(_ dir: URL, _ name: String) -> String? { try? String(contentsOf: dir.appending(path: name), encoding: .utf8) }
+    func migrate() throws {
+        try migrateLegacySettings(defaults: std, domain: newDomain, legacyDomain: oldDomain, supportDir: newDir, legacySupportDir: oldDir)
+    }
+    try fm.createDirectory(at: oldDir.appending(path: "backup"), withIntermediateDirectories: true)
+    for name in ["config.json", "drawer.json", "dock-restore.json"] {
+        try Data("old \(name)".utf8).write(to: oldDir.appending(path: name))
+    }
+    // install.sh 가 첫 실행 전에 백업 폴더를 먼저 만들어 둔 상태에서도 옮겨야 한다.
+    try fm.createDirectory(at: newDir.appending(path: "backup/apps"), withIntermediateDirectories: true)
+    std.setPersistentDomain(["resourceStyle": "gauge"], forName: oldDomain)
+    try migrate()
+    let firstStyle = std.persistentDomain(forName: newDomain)?["resourceStyle"] as? String
+    check("설정 이전 실행: 설정 값과 파일 3개를 복사하고 옛 값·파일은 그대로 둠",
+          firstStyle == "gauge"
+          && text(newDir, "config.json") == "old config.json"
+          && text(newDir, "drawer.json") == "old drawer.json"
+          && text(newDir, "dock-restore.json") == "old dock-restore.json"
+          && text(oldDir, "config.json") == "old config.json"
+          && std.persistentDomain(forName: oldDomain)?["resourceStyle"] as? String == "gauge")
+    std.setPersistentDomain(["resourceStyle": "number"], forName: newDomain)
+    try fm.removeItem(at: newDir.appending(path: "config.json"))
+    try migrate()
+    check("설정 이전은 한 번만: 새 영역에 값이 있으면 값도 파일도 다시 복사하지 않음",
+          std.persistentDomain(forName: newDomain)?["resourceStyle"] as? String == "number"
+          && text(newDir, "config.json") == nil)
 
     // 24. 0.10.1 사용량·위젯 영역은 배경 판 없이 유리 위에 바로 놓이고 CPU·메모리 숫자와 같은 색을 쓴다
     let showUsageBody = extractBody09("func showUsage() {")
@@ -4112,7 +4150,7 @@ do {
           }
           && shadowTokens.allSatisfy { !coreSrc.contains($0) })
 
-    // 대장 화면 결함(라이트 외형 + 어두운 배경화면) 회귀: 막대 창에 준 외형을 그대로 적용한 창에서 색을 푼다.
+    // 화면 결함(라이트 외형 + 어두운 배경화면) 회귀: 막대 창에 준 외형을 그대로 적용한 창에서 색을 푼다.
     let darkPin = ".appearance = NSAppearance(named: .darkAqua)"
     let savedAppAppearance = NSApplication.shared.appearance
     NSApplication.shared.appearance = NSAppearance(named: .aqua)
@@ -4127,7 +4165,7 @@ do {
           mainSrc.components(separatedBy: darkPin).count == 5
           && ["p", "ghost", "fp"].allSatisfy { mainSrc.contains(" " + $0 + darkPin) }
           && ["targetMenu", "popover", "pop"].allSatisfy { mainSrc.contains(" " + $0 + ".appearance = NSApp.effectiveAppearance") }
-          && !mainSrc.contains("DOCKLAB_FORCE_LIGHT_APPEARANCE"))
+          && !mainSrc.contains("SNIKT_FORCE_LIGHT_APPEARANCE"))
 
     let scrimPlate = BlockPlateView(content: NSStackView(views: []), isVertical: false, opacity: 0.2)
     scrimPlate.applyMetrics(iconSize: 96, opacity: 0.2)

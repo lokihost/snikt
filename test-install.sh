@@ -1,12 +1,15 @@
 #!/bin/bash
-# install.sh 의 교체·백업·거절·복원·종료·재실행을 가짜 앱으로 검사한다. 실제 Snikt·DockLab 과 /Applications 는 건드리지 않는다.
+# install.sh 의 교체·백업·거절·복원·종료·재실행을 가짜 앱으로 검사한다. 실제 Snikt 와 /Applications 는 건드리지 않는다.
 set -euo pipefail
 cd "$(dirname "$0")"
+# install.sh 는 ad-hoc 서명 앱을 거절하므로 시험에도 진짜 코드 서명 인증서가 필요하다.
+[ "${SNIKT_SIGN_ID:--}" != - ] || { echo "SNIKT_SIGN_ID 에 코드 서명 인증서 이름을 지정하세요 (security find-identity -v -p codesigning)" >&2; exit 2; }
+export SNIKT_SIGN_ID
 tmp=$(cd "$(mktemp -d)" && pwd -P)
-pids() { /usr/bin/pgrep -f "^$tmp/$1/${2:-apps}/(Snikt|DockLab)\.app/" || true; }
+pids() { /usr/bin/pgrep -f "^$tmp/$1/${2:-apps}/Snikt\.app/" || true; }
 finish() {
     local p
-    for p in $(/usr/bin/pgrep -f "^$tmp/[a-z_]*/(apps|dock)/(Snikt|DockLab)\.app/" || true); do kill -TERM "$p" || true; done
+    for p in $(/usr/bin/pgrep -f "^$tmp/[a-z_]*/(apps|dock)/Snikt\.app/" || true); do kill -TERM "$p" || true; done
     rm -rf "$tmp"
 }
 trap finish EXIT
@@ -41,21 +44,21 @@ set -eu
 cd "\$(dirname "\$0")"
 app=\${APP_OUT:-Snikt.app}
 rm -rf "\$app"; mkdir -p "\$app/Contents/MacOS"
-cp "$tmp/fake" "\$app/Contents/MacOS/DockLab"
+cp "$tmp/fake" "\$app/Contents/MacOS/Snikt"
 cat > "\$app/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>lab.installtest.$1.$$</string>
 <key>CFBundleName</key><string>Snikt</string>
 <key>CFBundleDisplayName</key><string>Snikt</string>
-<key>CFBundleExecutable</key><string>DockLab</string>
+<key>CFBundleExecutable</key><string>Snikt</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>\$(cat VERSION)</string>
 <key>Stubborn</key><$2/>
 <key>LSUIElement</key><true/>
 </dict></plist>
 P
-codesign --force --sign "\${SIGN_ID:-Baton Local Signing}" "\$app"
+codesign --force --sign "\${SNIKT_SIGN_ID:--}" "\$app"
 B
     chmod +x "$d/dock/build.sh"
 }
@@ -67,23 +70,23 @@ dr() { codesign -dr - "$tmp/$1/apps/${2:-Snikt.app}" 2>/dev/null; }
 wait_up() { for _ in $(seq 20); do [ -z "$(pids "$1")" ] || return 0; sleep 0.5; done; return 1; }
 clean() { [ "$(ls -A "$tmp/$1/apps")" = "${2-Snikt.app}" ] || fail "$1" "임시 파일이 남았다: $(ls -A "$tmp/$1/apps")"; }
 fail() { echo "실패[$1]: $2" >&2; exit 1; }
-make_legacy() {
-    local app=$tmp/$1/apps/DockLab.app
+make_old() {
+    local app=$tmp/$1/apps/Snikt.app
     rm -rf "$app"; mkdir -p "$app/Contents/MacOS"
-    cp "$tmp/fake" "$app/Contents/MacOS/DockLab"
+    cp "$tmp/fake" "$app/Contents/MacOS/OldSnikt"
     cat > "$app/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>$2</string>
-<key>CFBundleName</key><string>DockLab</string>
-<key>CFBundleExecutable</key><string>DockLab</string>
+<key>CFBundleName</key><string>Snikt</string>
+<key>CFBundleExecutable</key><string>OldSnikt</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$3</string>
 <key>Stubborn</key><$4/>
 <key>LSUIElement</key><true/>
 </dict></plist>
 P
-    codesign --force --sign "${SIGN_ID:-Baton Local Signing}" "$app"
+    codesign --force --sign "${SNIKT_SIGN_ID:--}" "$app"
 }
 
 basic() {
@@ -97,7 +100,7 @@ basic() {
     mkdir "$tmp/basic/unzip"; ditto -x -k "$tmp"/basic/bk/Snikt-1-*.zip "$tmp/basic/unzip"
     codesign --verify --strict "$tmp/basic/unzip/Snikt.app" || fail basic "백업이 온전하지 않다"
     echo 3 > "$tmp/basic/dock/VERSION"
-    if SIGN_ID=- run basic; then fail basic "ad-hoc 을 설치했다"; fi
+    if (unset SNIKT_SIGN_ID; run basic); then fail basic "ad-hoc 을 설치했다"; fi
     [ "$(ver basic)" = 2 ] || fail basic "거절했는데 앱이 바뀌었다"
     clean basic
 }
@@ -188,77 +191,33 @@ workcopy() {  # 작업 폴더의 앱을 켜 둔 첫 설치
     open -g "$tmp/workcopy/dock/Snikt.app"
     for _ in $(seq 20); do [ -z "$(pids workcopy dock)" ] || break; sleep 0.5; done
     local was; was=$(pids workcopy dock); [ -n "$was" ] || fail workcopy "가짜 앱이 안 켜졌다"
-    local exe=$tmp/workcopy/dock/Snikt.app/Contents/MacOS/DockLab inode; inode=$(stat -f %i "$exe")
-    if SIGN_ID=- run workcopy; then fail workcopy "ad-hoc 을 설치했다"; fi
+    local exe=$tmp/workcopy/dock/Snikt.app/Contents/MacOS/Snikt inode; inode=$(stat -f %i "$exe")
+    if SNIKT_SIGN_ID=- run workcopy; then fail workcopy "ad-hoc 을 설치했다"; fi
     [ "$(pids workcopy dock)" = "$was" ] && [ "$(stat -f %i "$exe" 2>/dev/null)" = "$inode" ] || fail workcopy "거절했는데 켜져 있는 앱을 건드렸다"
     run workcopy
     wait_up workcopy && [ -z "$(pids workcopy dock)" ] || fail workcopy "설치된 앱으로 바뀌지 않았다"
     [ ! -e "$tmp/workcopy/dock/Snikt.app" ] || fail workcopy "작업 폴더에 앱이 남았다"
 }
-legacy_migrate() {  # 옛 DockLab.app(같은 번들 ID)만 있음 → 백업 후 Snikt.app 만 남고 재실행
-    setup legacy_migrate false
-    make_legacy legacy_migrate "lab.installtest.legacy_migrate.$$" 1 true
-    open -g "$tmp/legacy_migrate/apps/DockLab.app"; wait_up legacy_migrate || fail legacy_migrate "옛 앱이 안 켜졌다"
-    local was; was=$(pids legacy_migrate)
-    echo 2 > "$tmp/legacy_migrate/dock/VERSION"; run legacy_migrate
-    [ "$(ver legacy_migrate)" = 2 ] || fail legacy_migrate "새 앱이 설치되지 않았다"
-    [ ! -e "$tmp/legacy_migrate/apps/DockLab.app" ] || fail legacy_migrate "옛 앱이 남아 있다"
-    wait_up legacy_migrate && [ "$(pids legacy_migrate)" != "$was" ] || fail legacy_migrate "새 앱으로 다시 켜지지 않았다"
-    mkdir "$tmp/legacy_migrate/unzip"; ditto -x -k "$tmp"/legacy_migrate/bk/DockLab-1-*.zip "$tmp/legacy_migrate/unzip"
-    codesign --verify --strict "$tmp/legacy_migrate/unzip/DockLab.app" || fail legacy_migrate "옛 앱 백업이 온전하지 않다"
-    clean legacy_migrate
-}
-legacy_fail() {  # 옛 DockLab.app 교체 전 실패 → 옛 앱 그대로 남고 켜져 있었으면 다시 켬
-    setup legacy_fail false
-    make_legacy legacy_fail "lab.installtest.legacy_fail.$$" 1 false
-    open -g "$tmp/legacy_fail/apps/DockLab.app"; wait_up legacy_fail || fail legacy_fail "옛 앱이 안 켜졌다"
-    echo 2 > "$tmp/legacy_fail/dock/VERSION"
-    shim legacy_fail mv <<<'case "$1" in *.app.new) exit 1 ;; esac; exec /bin/mv "$@"'
-    if run legacy_fail; then fail legacy_fail "실패를 성공으로 알렸다"; fi
-    [ "$(ver legacy_fail DockLab.app)" = 1 ] || fail legacy_fail "옛 앱이 남아 있지 않다"
-    [ ! -e "$tmp/legacy_fail/apps/Snikt.app" ] || fail legacy_fail "새 앱이 남았다"
-    wait_up legacy_fail || fail legacy_fail "옛 앱이 다시 켜지지 않았다"
-    clean legacy_fail DockLab.app
-}
-legacy_other() {  # 번들 ID 가 다른 DockLab.app 은 건드리지 않는다
-    setup legacy_other false
-    make_legacy legacy_other "com.other.docklab.$$" 9 false
-    echo 2 > "$tmp/legacy_other/dock/VERSION"; run legacy_other
-    [ "$(ver legacy_other)" = 2 ] || fail legacy_other "새 앱이 설치되지 않았다"
-    [ "$(ver legacy_other DockLab.app)" = 9 ] || fail legacy_other "다른 번들 ID 의 DockLab.app 이 바뀌었다"
-    [ ! -d "$tmp/legacy_other/bk" ] || [ -z "$(ls -A "$tmp/legacy_other/bk")" ] || fail legacy_other "다른 번들 ID 의 앱을 백업했다"
-}
-legacy_rmfail() {  # 새 앱 배치 뒤 옛 앱 삭제만 실패해도 경고 후 새 앱을 켜고 종료 코드 0
-    setup legacy_rmfail false
-    make_legacy legacy_rmfail "lab.installtest.legacy_rmfail.$$" 1 false
-    open -g "$tmp/legacy_rmfail/apps/DockLab.app"; wait_up legacy_rmfail || fail legacy_rmfail "옛 앱이 안 켜졌다"
-    local was; was=$(pids legacy_rmfail)
-    echo 2 > "$tmp/legacy_rmfail/dock/VERSION"
-    shim legacy_rmfail rm <<<'case "$2" in */apps/DockLab.app) exit 1 ;; esac; exec /bin/rm "$@"'
-    run legacy_rmfail 2>"$tmp/legacy_rmfail/err" || fail legacy_rmfail "옛 앱 삭제 실패로 설치가 비정상 종료했다"
-    [ "$(ver legacy_rmfail)" = 2 ] || fail legacy_rmfail "새 앱이 설치되지 않았다"
-    [ -d "$tmp/legacy_rmfail/apps/DockLab.app" ] || fail legacy_rmfail "삭제 실패 시뮬레이션이 동작하지 않았다"
-    grep -qF "$tmp/legacy_rmfail/apps/DockLab.app" "$tmp/legacy_rmfail/err" || fail legacy_rmfail "경고에 남은 경로가 없다"
-    local now; now=$(/usr/bin/pgrep -f "^$tmp/legacy_rmfail/apps/Snikt\.app/" || true)
-    [ -n "$now" ] && [ "$now" != "$was" ] || fail legacy_rmfail "새 앱이 다시 켜지지 않았다"
-}
-legacy_both() {  # Snikt.app 과 같은 번들 ID 의 DockLab.app 이 둘 다 있음 → 둘 다 백업, Snikt 만 남음
-    setup legacy_both false; run legacy_both
-    make_legacy legacy_both "lab.installtest.legacy_both.$$" 1 false
-    echo 2 > "$tmp/legacy_both/dock/VERSION"; run legacy_both
-    [ "$(ver legacy_both)" = 2 ] || fail legacy_both "새 앱이 교체되지 않았다"
-    [ ! -e "$tmp/legacy_both/apps/DockLab.app" ] || fail legacy_both "옛 앱이 남아 있다"
-    ls "$tmp"/legacy_both/bk/Snikt-1-*.zip >/dev/null || fail legacy_both "Snikt 백업이 없다"
-    ls "$tmp"/legacy_both/bk/DockLab-1-*.zip >/dev/null || fail legacy_both "DockLab 백업이 없다"
-    clean legacy_both
+idchange() {  # 번들 ID·실행 파일 이름이 다른 옛 Snikt.app 이 켜져 있음 → 끄고 백업한 뒤 새 앱으로 교체·재실행
+    setup idchange false
+    make_old idchange "lab.installtest.old.$$" 1 true
+    open -g "$tmp/idchange/apps/Snikt.app"; wait_up idchange || fail idchange "옛 앱이 안 켜졌다"
+    local was; was=$(pids idchange)
+    echo 2 > "$tmp/idchange/dock/VERSION"; run idchange
+    [ "$(ver idchange)" = 2 ] || fail idchange "새 앱이 설치되지 않았다"
+    ! kill -0 "$was" 2>/dev/null || fail idchange "옛 앱이 계속 켜져 있다"
+    wait_up idchange || fail idchange "새 앱으로 다시 켜지지 않았다"
+    mkdir "$tmp/idchange/unzip"; ditto -x -k "$tmp"/idchange/bk/Snikt-1-*.zip "$tmp/idchange/unzip"
+    codesign --verify --strict "$tmp/idchange/unzip/Snikt.app" || fail idchange "옛 앱 백업이 온전하지 않다"
+    clean idchange
 }
 
 jobs_=()
 basic & jobs_+=($!)
 restart quit false & jobs_+=($!)
 restart stubborn true & jobs_+=($!)
-for c in rollback frombackup signals badcopy badzip leftover blind blindquit noopen badplist workcopy legacy_migrate legacy_fail legacy_other legacy_rmfail legacy_both; do $c & jobs_+=($!); done
+for c in rollback frombackup signals badcopy badzip leftover blind blindquit noopen badplist workcopy idchange; do $c & jobs_+=($!); done
 ok=1
 for j in "${jobs_[@]}"; do wait "$j" || ok=; done
 [ -n "$ok" ] || exit 1
-echo "install.sh 검사 통과: 설치·교체·백업·서명 유지·ad-hoc 거절·정상 종료·SIGTERM·재실행·복원·실패와 중단 뒤처리·조회 실패·작업 폴더 앱 보호·옛 DockLab 전환"
+echo "install.sh 검사 통과: 설치·교체·백업·서명 유지·ad-hoc 거절·정상 종료·SIGTERM·재실행·복원·실패와 중단 뒤처리·조회 실패·작업 폴더 앱 보호·옛 번들 ID 앱 교체"

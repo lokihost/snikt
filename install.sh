@@ -1,29 +1,28 @@
 #!/bin/bash
 # Snikt 를 빌드해 /Applications 에 설치·교체한다: install.sh
 #   DEST=<폴더>        설치할 곳(기본 /Applications). 지정하면 실행 중인 앱을 끄지도 켜지도 않는다(시험용).
-#   BACKUP_DIR=<폴더>  교체 전 앱을 zip 으로 보관할 곳(기본 ~/.baton/backup/apps).
+#   BACKUP_DIR=<폴더>  교체 전 앱을 zip 으로 보관할 곳(기본 ~/Library/Application Support/Snikt/backup/apps).
 set -euo pipefail
 cd "$(dirname "$0")"
 
 [ $# -eq 0 ] || { echo "사용법: $0" >&2; exit 2; }
-# 실행 파일과 옛 앱 이름은 DockLab 그대로다.
-name=Snikt exec_name=DockLab legacy_name=DockLab built=dock/Snikt.app
+name=Snikt built=dock/Snikt.app
 
 manage=1; [ -z "${DEST:-}" ] || manage=
 dest=${DEST:-/Applications}
-backup_dir=${BACKUP_DIR:-$HOME/.baton/backup/apps}
+backup_dir=${BACKUP_DIR:-$HOME/Library/Application Support/Snikt/backup/apps}
 target=$dest/$name.app
 new=$dest/.$name.app.new
 old=$dest/.$name.app.old
-backup= part= stage= pids= from= swapping= swapped= legacy= last_backup=
+backup= part= stage= pids= from= swapping= swapped= old_id=
 
 die() { echo "설치 실패($name): $*" >&2; exit 1; }
 plist() { /usr/bin/plutil -extract "$2" raw -o - "$1/Contents/Info.plist"; }
 backup_existing() {
-    local src=$1 label=$2 old_version zip
+    local src=$target old_version zip
     mkdir -p "$backup_dir"
     old_version=$(plist "$src" CFBundleShortVersionString 2>/dev/null) || old_version=unknown
-    zip=$backup_dir/$label-$old_version-$(date +%Y%m%d-%H%M%S).zip
+    zip=$backup_dir/$name-$old_version-$(date +%Y%m%d-%H%M%S).zip
     part=$zip.part
     ditto -c -k --keepParent "$src" "$part"
     mv "$part" "$zip"
@@ -32,24 +31,27 @@ backup_existing() {
     if [ "$(codesign -dr - "$src" 2>/dev/null)" != "$(codesign -dr - "$new" 2>/dev/null)" ]; then
         echo "경고: 기존 앱과 서명이 달라 손쉬운 사용 허가를 다시 켜야 할 수 있습니다" >&2
     fi
-    last_backup=$zip
+    backup=$zip
 }
 
-# 번들 ID 로 실행 중인 앱의 PID 를 찍는다. 첫째 인자가 quit 이면 정상 종료도 요청한다.
+# 새 앱과 (번들 ID 가 다르면) 교체될 기존 앱의 번들 ID 로 실행 중인 앱의 PID 를 찍는다. 첫째 인자가 quit 이면 정상 종료도 요청한다.
 # 조회 실패와 "실행 중 아님"은 출력이 똑같이 비므로 부르는 쪽이 종료 코드를 꼭 확인한다.
 running() {
     osascript -l JavaScript -e '
         ObjC.import("AppKit");
         function run(argv) {
-            const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(argv[0]);
             const pids = [];
-            for (let i = 0; i < apps.count; i++) {
-                const app = apps.objectAtIndex(i);
-                pids.push(app.processIdentifier);
-                if (argv[1] === "quit") app.terminate;
+            for (const id of [argv[0], argv[2]]) {
+                if (!id) continue;
+                const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(id);
+                for (let i = 0; i < apps.count; i++) {
+                    const app = apps.objectAtIndex(i);
+                    pids.push(app.processIdentifier);
+                    if (argv[1] === "quit") app.terminate;
+                }
             }
             return pids.join("\n");
-        }' "$bundle_id" "${1:-}"
+        }' "$bundle_id" "${1:-}" "$old_id"
 }
 
 # 처음에 켜져 있던 프로세스가 하나라도 살아 있는가
@@ -70,7 +72,7 @@ wait_quit() {
     return 1
 }
 
-# Snikt(구 DockLab) 은 정상 종료·SIGTERM 때 원래 Dock 을 되돌린다. SIGKILL 은 그 복구를 건너뛰므로 쓰지 않는다.
+# Snikt 는 정상 종료·SIGTERM 때 원래 Dock 을 되돌린다. SIGKILL 은 그 복구를 건너뛰므로 쓰지 않는다.
 quit_app() {
     local pid now status=0
     running quit >/dev/null || return 1
@@ -79,8 +81,7 @@ quit_app() {
     now=$(running) || return 1
     for pid in $now; do
         case "$(ps -p "$pid" -o comm=)" in
-            */"$name.app/Contents/MacOS/$exec_name") kill -TERM "$pid" || true ;;
-            */"$legacy_name.app/Contents/MacOS/$exec_name") kill -TERM "$pid" || true ;;
+            */"$name.app/Contents/MacOS/"*) kill -TERM "$pid" || true ;;
         esac
     done
     wait_quit 45
@@ -128,25 +129,17 @@ bundle_id=$(plist "$app" CFBundleIdentifier)
 version=$(plist "$app" CFBundleShortVersionString)
 signature=$(codesign -dv "$app" 2>&1) || die "서명을 읽지 못했습니다"
 case "$signature" in
-    *Signature=adhoc*) die "ad-hoc 서명입니다. 설치하면 이미 준 허가가 풀리므로 거절합니다" ;;
+    *Signature=adhoc*) die "ad-hoc 서명입니다. 설치하면 이미 준 허가가 풀리므로 거절합니다. SNIKT_SIGN_ID 에 코드 서명 인증서 이름을 지정하세요" ;;
 esac
 
 rm -rf "$new"
 ditto "$app" "$new"
 codesign --verify --strict "$new" || die "복사본의 서명이 깨졌습니다"
 
-if [ -d "$dest/$legacy_name.app" ]; then
-    if [ "$(plist "$dest/$legacy_name.app" CFBundleIdentifier 2>/dev/null || true)" = "$bundle_id" ]; then
-        legacy=$dest/$legacy_name.app
-    fi
-fi
-
 if [ -d "$target" ]; then
-    backup_existing "$target" "$name"
-    backup=$last_backup
-fi
-if [ -n "$legacy" ]; then
-    backup_existing "$legacy" "$legacy_name"
+    backup_existing
+    old_id=$(plist "$target" CFBundleIdentifier 2>/dev/null) || old_id=
+    [ "$old_id" != "$bundle_id" ] || old_id=
 fi
 
 if [ -n "$manage" ]; then
@@ -164,9 +157,6 @@ mv "$new" "$target"
 swapped=1 swapping=
 relaunch=$from from=  # 여기부터는 새 앱이 제자리에 있으므로 되돌리지 않는다
 rm -rf "$old" || echo "경고: 기존 임시 앱을 지우지 못했습니다(직접 삭제하세요): $old" >&2
-if [ -n "$legacy" ]; then
-    rm -rf "$legacy" || echo "경고: 옛 앱을 지우지 못했습니다(직접 삭제하세요): $legacy" >&2
-fi
 [ -z "$manage" ] || rm -rf "$built"  # Spotlight 에 두 벌 뜨지 않게
 echo "설치: $target ($version)"
 

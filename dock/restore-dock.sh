@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-support_dir="${DOCKLAB_SUPPORT_DIR:-$HOME/Library/Application Support/DockLab}"
+support_dir="${SNIKT_SUPPORT_DIR:-$HOME/Library/Application Support/Snikt}"
 restore_file="$support_dir/dock-restore.json"
 
 if [ ! -f "$restore_file" ]; then

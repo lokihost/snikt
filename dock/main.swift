@@ -154,8 +154,8 @@ private func unminimizeAllAXWindowsOffMain(pid: pid_t, timeout: Float = 0.3) {
 
 private func runOsascriptOffMain(source: String, timeout: TimeInterval = 3.0) -> (output: String?, errorText: String?) {
     let tempDir = FileManager.default.temporaryDirectory
-    let outURL = tempDir.appendingPathComponent("docklab-osa-out-\(UUID().uuidString)")
-    let errURL = tempDir.appendingPathComponent("docklab-osa-err-\(UUID().uuidString)")
+    let outURL = tempDir.appendingPathComponent("snikt-osa-out-\(UUID().uuidString)")
+    let errURL = tempDir.appendingPathComponent("snikt-osa-err-\(UUID().uuidString)")
     guard FileManager.default.createFile(atPath: outURL.path, contents: nil, attributes: [.posixPermissions: 0o600]),
           FileManager.default.createFile(atPath: errURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
         try? FileManager.default.removeItem(at: outURL)
@@ -966,7 +966,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var musicDistributedObservers: [NSObjectProtocol] = []
     var musicSnapshots: [String: MusicTrackSnapshot] = [:]
     var deniedMusicAutomationBundleIDs: Set<String> = []
-    let musicScriptQueue = DispatchQueue(label: "lab.docklab.music", qos: .utility)
+    let musicScriptQueue = DispatchQueue(label: "io.github.lokihost.snikt.music", qos: .utility)
     var musicScriptInFlight: Set<String> = []
     var batteryRunLoopSource: CFRunLoopSource?
     var batteryTimer: Timer?
@@ -1019,9 +1019,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var pointerLocalMonitor: Any?
     var isMagnified = false
     var knownLoginItemPaths: Set<String>?
-    let axQueue = DispatchQueue(label: "lab.docklab.ax", qos: .utility)
+    let axQueue = DispatchQueue(label: "io.github.lokihost.snikt.ax", qos: .utility)
     var axPollInFlight = false
-    let resourceQueue = DispatchQueue(label: "lab.docklab.resource", qos: .utility)
+    let resourceQueue = DispatchQueue(label: "io.github.lokihost.snikt.resource", qos: .utility)
     let resourceSampler = ProcessResourceSampler()
     var resourcePollInFlight = false
     var lastResourceSampleUptime: TimeInterval?
@@ -1088,7 +1088,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     var folderGlobalMonitor: Any?
     var folderLocalMonitor: Any?
     var suppressNextFolderToggle: FolderLocation?
-    let signalQueue = DispatchQueue(label: "lab.docklab.signal")
+    let signalQueue = DispatchQueue(label: "io.github.lokihost.snikt.signal")
     var signalSources: [DispatchSourceSignal] = []
 
     override init() {
@@ -1098,7 +1098,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         drawerURL = dir.appending(path: "drawer.json")
         dockController = SystemDockController(restoreURL: dir.appending(path: "dock-restore.json"))
         let env = ProcessInfo.processInfo.environment
-        if let rawInjected = env["DOCKLAB_TEST_RESOURCES"], !rawInjected.isEmpty {
+        if let rawInjected = env["SNIKT_TEST_RESOURCES"], !rawInjected.isEmpty {
             let data: Data? = rawInjected.hasPrefix("/")
                 ? (try? Data(contentsOf: URL(fileURLWithPath: rawInjected)))
                 : Data(rawInjected.utf8)
@@ -1109,9 +1109,9 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             injectedTestResources = nil
             injectedRunningAppOrder = []
         }
-        testOnlyInjectedRunning = env["DOCKLAB_TEST_ONLY_INJECTED_RUNNING"] == "1"
-        testPointerFilePath = env["DOCKLAB_TEST_POINTER_FILE"].flatMap { $0.isEmpty ? nil : $0 }
-        let isolatedSupport = !(env["DOCKLAB_SUPPORT_DIR"] ?? "").isEmpty
+        testOnlyInjectedRunning = env["SNIKT_TEST_ONLY_INJECTED_RUNNING"] == "1"
+        testPointerFilePath = env["SNIKT_TEST_POINTER_FILE"].flatMap { $0.isEmpty ? nil : $0 }
+        let isolatedSupport = !(env["SNIKT_SUPPORT_DIR"] ?? "").isEmpty
         if isolatedSupport {
             let trusted = resolveIsolatedAccessibilityTrusted(env: env)
             isAccessibilityTrusted = { trusted }
@@ -1127,18 +1127,18 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     static func readActiveResourceStyle() -> ResourceStyle {
-        let domain = "lab.docklab" as CFString
+        let domain = sniktDefaultsDomain as CFString
         CFPreferencesAppSynchronize(domain)
         let cfVal = CFPreferencesCopyAppValue("resourceStyle" as CFString, domain) as? String
         let stdVal = UserDefaults.standard.string(forKey: "resourceStyle")
         return resolveResourceStyle(
-            envValue: ProcessInfo.processInfo.environment["DOCKLAB_RESOURCE_STYLE"],
+            envValue: ProcessInfo.processInfo.environment["SNIKT_RESOURCE_STYLE"],
             defaultsValue: stdVal ?? cfVal
         )
     }
 
     static func readPersistedAccessibilityPromptFlag() -> Bool {
-        let domain = dockLabDefaultsDomain as CFString
+        let domain = sniktDefaultsDomain as CFString
         CFPreferencesAppSynchronize(domain)
         if let cfVal = CFPreferencesCopyAppValue(accessibilityPromptedDefaultsKey as CFString, domain) as? Bool {
             return cfVal
@@ -1148,13 +1148,13 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
 
     static func writePersistedAccessibilityPromptFlag(_ value: Bool) {
         savePersistedAccessibilityPrompted(value, defaults: .standard)
-        let domain = dockLabDefaultsDomain as CFString
+        let domain = sniktDefaultsDomain as CFString
         CFPreferencesSetAppValue(accessibilityPromptedDefaultsKey as CFString, value as CFBoolean, domain)
         CFPreferencesAppSynchronize(domain)
     }
 
     func promptAccessibilityOnLaunchIfNeeded() {
-        let isolatedSupport = !(ProcessInfo.processInfo.environment["DOCKLAB_SUPPORT_DIR"] ?? "").isEmpty
+        let isolatedSupport = !(ProcessInfo.processInfo.environment["SNIKT_SUPPORT_DIR"] ?? "").isEmpty
         guard !isolatedSupport else { return }
         requestAccessibilityPermissionOnceIfNeeded(
             hasPrompted: Self.readPersistedAccessibilityPromptFlag,
@@ -1197,10 +1197,10 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         let resTimer = Timer.scheduledTimer(timeInterval: 3, target: self, selector: #selector(refreshAppResources), userInfo: nil, repeats: true)
         resTimer.tolerance = 0.5
         startWatchingTrash()
-        let lockedHoverEnv = env["DOCKLAB_TEST_HOVER_APP_ID"]
+        let lockedHoverEnv = env["SNIKT_TEST_HOVER_APP_ID"]
         let isolatedCapturePath: String? = {
-            guard !(env["DOCKLAB_SUPPORT_DIR"] ?? "").isEmpty,
-                  let path = env["DOCKLAB_CAPTURE_SETTINGS_PNG"], !path.isEmpty else { return nil }
+            guard !(env["SNIKT_SUPPORT_DIR"] ?? "").isEmpty,
+                  let path = env["SNIKT_CAPTURE_SETTINGS_PNG"], !path.isEmpty else { return nil }
             return path
         }()
         if lockedHoverEnv == nil && testPointerFilePath == nil && isolatedCapturePath == nil {
@@ -1315,7 +1315,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         panel.appearance = NSAppearance(named: .darkAqua)  // 시스템 외형과 상관없이 어두운 유리 + 밝은 글자
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        let customLevel = ProcessInfo.processInfo.environment["DOCKLAB_TEST_WINDOW_LEVEL"].flatMap(Int.init)
+        let customLevel = ProcessInfo.processInfo.environment["SNIKT_TEST_WINDOW_LEVEL"].flatMap(Int.init)
         panel.level = NSWindow.Level(rawValue: customLevel ?? (NSWindow.Level.floating.rawValue + 1))
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
@@ -1335,7 +1335,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
         edgeSensorPanel.level = panel.level
         edgeSensorPanel.hidesOnDeactivate = false
         edgeSensorPanel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-        edgeSensorPanel.title = "DockLabEdgeSensor"
+        edgeSensorPanel.title = "SniktEdgeSensor"
     }
 
     func blockPlates() -> [BlockPlateView] {
@@ -2092,7 +2092,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
                 panel.setFrame(NSRect(origin: startOrigin, size: baseSize), display: false)
             }
             panel.alphaValue = 1.0
-            panel.ignoresMouseEvents = (ProcessInfo.processInfo.environment["DOCKLAB_TEST_HOVER_APP_ID"] != nil)
+            panel.ignoresMouseEvents = (ProcessInfo.processInfo.environment["SNIKT_TEST_HOVER_APP_ID"] != nil)
             panel.orderFrontRegardless()
             performLayoutBar(animatedDuration: dur, timingFunction: autoHideEaseOut)
             // 자동 가리기에서 복귀 시 숨어 있던 구간을 평균내지 않도록 기준을 초기화하고 즉시 재수집 + 1.6초 뒤 CPU 차분 확정.
@@ -2158,7 +2158,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
             windows: windows,
             dockFrame: dockRect,
             screen: screen.frame,
-            dockLabPID: ProcessInfo.processInfo.processIdentifier
+            sniktPID: ProcessInfo.processInfo.processIdentifier
         )
     }
 
@@ -2976,7 +2976,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     // MARK: 이름 풍선
 
     func handleButtonHover(_ button: BarButton, entered: Bool) {
-        guard ProcessInfo.processInfo.environment["DOCKLAB_TEST_HOVER_APP_ID"] == nil else { return }
+        guard ProcessInfo.processInfo.environment["SNIKT_TEST_HOVER_APP_ID"] == nil else { return }
         if entered {
             showNameBalloon(for: button)
         } else if hoveredBalloonButton === button {
@@ -6803,7 +6803,7 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     // MARK: 설정 창 연동 (우클릭 메뉴와 동일 저장소·적용 경로)
 
     func makeSettingsSnapshot() -> SettingsWindowSnapshot {
-        let envOverride = ResourceStyle.parse(ProcessInfo.processInfo.environment["DOCKLAB_RESOURCE_STYLE"]) != nil
+        let envOverride = ResourceStyle.parse(ProcessInfo.processInfo.environment["SNIKT_RESOURCE_STYLE"]) != nil
         return buildSettingsWindowSnapshot(
             config: config,
             configError: configError,
@@ -6848,15 +6848,15 @@ func makeSignalSources(for controller: SystemDockController, queue: DispatchQueu
     }
 
     func applyResourceStyleFromSettings(_ nextStyle: ResourceStyle) {
-        let envOverride = ResourceStyle.parse(ProcessInfo.processInfo.environment["DOCKLAB_RESOURCE_STYLE"]) != nil
+        let envOverride = ResourceStyle.parse(ProcessInfo.processInfo.environment["SNIKT_RESOURCE_STYLE"]) != nil
         guard !envOverride, nextStyle != resourceStyle else {
             refreshSettingsWindowIfOpen()
             return
         }
-        let isolatedSupport = !(ProcessInfo.processInfo.environment["DOCKLAB_SUPPORT_DIR"] ?? "").isEmpty
+        let isolatedSupport = !(ProcessInfo.processInfo.environment["SNIKT_SUPPORT_DIR"] ?? "").isEmpty
         if !isolatedSupport {
             savePersistedResourceStyle(nextStyle, defaults: .standard)
-            let domain = "lab.docklab" as CFString
+            let domain = sniktDefaultsDomain as CFString
             CFPreferencesSetAppValue(resourceStyleDefaultsKey as CFString, nextStyle.rawValue as CFString, domain)
             CFPreferencesAppSynchronize(domain)
         }
@@ -8810,6 +8810,18 @@ if CommandLine.arguments.contains("--usage-dump") {
         print("\(provider.provider) session=\(formatWindow(provider.session)) weekly=\(formatWindow(provider.weekly)) billing=\(billing) note=\(note)")
     }
     exit(0)
+}
+
+if (ProcessInfo.processInfo.environment["SNIKT_SUPPORT_DIR"] ?? "").isEmpty {
+    do {
+        try migrateLegacySettings(
+            defaults: .standard, domain: sniktDefaultsDomain, legacyDomain: legacyDefaultsDomain,
+            supportDir: appSupportDirectory(),
+            legacySupportDir: URL.applicationSupportDirectory.appending(path: legacySupportFolderName)
+        )
+    } catch {
+        NSLog("옛 설정을 옮기지 못했습니다: %@", error.localizedDescription)
+    }
 }
 
 let app = NSApplication.shared
